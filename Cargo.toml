@@ -1,6 +1,6 @@
 [package]
 name = "vktiny"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "VK Tiny - ultra-lightweight native Windows player for VK Music (~2-15 MB RAM, zero WebView2/browser dependencies)"
 
@@ -16,6 +16,7 @@ windows = { version = "0.62", features = [
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

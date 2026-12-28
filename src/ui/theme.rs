@@ -1,9 +1,9 @@
 //! Dark theme palette, crisp GDI vector icons, custom dark resizable header, splitters, and sliders.
 
 use super::{
-    get_text, relayout_now, to_wide, APP, ID_BTN_CLEAR_QUEUE_SEARCH, ID_BTN_CLEAR_SEARCH,
-    ID_BTN_LIB_ACTION, ID_BTN_NEXT, ID_BTN_PLAY_PAUSE, ID_BTN_PREV, ID_BTN_REPEAT, ID_BTN_SHUFFLE,
-    ID_BTN_SHUFFLE_ALL, INTERACT, THEME,
+    get_text, relayout_now, to_wide, APP, ID_BTN_ACCOUNT, ID_BTN_CLEAR_QUEUE_SEARCH,
+    ID_BTN_CLEAR_SEARCH, ID_BTN_LIB_ACTION, ID_BTN_NEXT, ID_BTN_PLAY_PAUSE, ID_BTN_PREV,
+    ID_BTN_REPEAT, ID_BTN_SHUFFLE, ID_BTN_SHUFFLE_ALL, INTERACT, THEME,
 };
 use crate::config;
 use std::sync::atomic::Ordering;
@@ -25,25 +25,116 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WM_CAPTURECHANGED: u32 = 0x0215;
 
-// Dark theme palette (Windows COLORREF = 0x00BBGGRR)
-pub const CLR_BG: u32 = 0x00141211;
-pub const CLR_PANEL: u32 = 0x001C1917;
-pub const CLR_HDR_BG: u32 = 0x00221E1B;
-pub const CLR_EDIT_BG: u32 = 0x0024211E;
-pub const CLR_BTN_BG: u32 = 0x002A2622;
-pub const CLR_BTN_PRESS: u32 = 0x003B342E;
-pub const CLR_BTN_ACTIVE: u32 = 0x00B85A18;
-pub const CLR_BTN_BORDER: u32 = 0x00463F39;
-pub const CLR_TEXT: u32 = 0x00F2EFEA;
-pub const CLR_MUTED: u32 = 0x009E978F;
-pub const CLR_ACCENT: u32 = 0x00FF771E;
-pub const CLR_ACCENT_ROW: u32 = 0x003D2A19;
-pub const CLR_ROW_SEL: u32 = 0x00312B26;
-pub const CLR_ACCENT_TXT: u32 = 0x00FFA84D;
+// Cohesive obsidian dark theme palette (Windows COLORREF = 0x00BBGGRR)
+pub const CLR_BG: u32 = 0x00110E0D;         // #0D0E11 deep obsidian canvas
+pub const CLR_PANEL: u32 = 0x00110E0D;      // #0D0E11 seamless canvas matching window bg (zero gray slab!)
+pub const CLR_HDR_BG: u32 = 0x00161311;     // #111316 subtle header strip
+pub const CLR_EDIT_BG: u32 = 0x001C1815;    // #15181C recessed search pill
+pub const CLR_BTN_BG: u32 = 0x00221D19;     // #191D22 refined slate button
+pub const CLR_BTN_PRESS: u32 = 0x002E2722;  // #22272E
+pub const CLR_BTN_ACTIVE: u32 = 0x00B85A18; // #185AB8 fallback VK blue active button
+pub const CLR_BTN_BORDER: u32 = 0x00332B25; // #252B33 subtle hairline border
+pub const CLR_TEXT: u32 = 0x00F4EFEA;       // #EAEFF4 crisp soft white
+pub const CLR_MUTED: u32 = 0x008E8178;      // #78818E calm slate muted text
+pub const CLR_ACCENT: u32 = 0x00FF8B2E;     // #2E8BFF fallback VK blue accent
+pub const CLR_ACCENT_ROW: u32 = 0x00332419; // #192433 subtle row tint
+pub const CLR_ACCENT_TXT: u32 = 0x00FFB36B; // #6BB3FF bright pastel accent text
 pub const CLR_MANUAL_Q_TXT: u32 = 0x00F0C27B;
-pub const CLR_TRACK_BG: u32 = 0x003C3631;
-pub const CLR_SPLITTER: u32 = 0x00332C27;
-pub const CLR_DIVIDER: u32 = 0x003A332D;
+pub const CLR_TRACK_BG: u32 = 0x002A231E;   // #1E232A sleek slider track
+pub const CLR_DIVIDER: u32 = 0x0026201C;    // #1C2026 soft hairline divider
+
+#[derive(Clone, Copy)]
+pub struct AccentPalette {
+    pub accent: u32,
+    pub btn_active: u32,
+    pub accent_row: u32,
+    pub accent_txt: u32,
+}
+
+impl Default for AccentPalette {
+    fn default() -> Self {
+        Self {
+            accent: CLR_ACCENT,
+            btn_active: CLR_BTN_ACTIVE,
+            accent_row: CLR_ACCENT_ROW,
+            accent_txt: CLR_ACCENT_TXT,
+        }
+    }
+}
+
+/// Reads the live Windows system accent color via `DwmGetColorizationColor` (zero registry parsing).
+/// Returns `COLORREF` (`0x00BBGGRR`) or `None` if DWM is unavailable.
+pub fn windows_accent_color() -> Option<u32> {
+    unsafe {
+        let mut argb: u32 = 0;
+        let mut opaque = windows::core::BOOL(0);
+        if windows::Win32::Graphics::Dwm::DwmGetColorizationColor(&mut argb, &mut opaque).is_ok() {
+            let r = (argb >> 16) & 0xFF;
+            let g = (argb >> 8) & 0xFF;
+            let b = argb & 0xFF;
+            // Ignore completely grayscale system accents so we keep a clean blue default
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            if max_c.saturating_sub(min_c) >= 18 {
+                return Some((b << 16) | (g << 8) | r);
+            }
+        }
+    }
+    None
+}
+
+/// Derives a contrast-safe accent palette from Windows accent `COLORREF` (`0x00BBGGRR`).
+pub fn accent_from_color(colorref: Option<u32>) -> AccentPalette {
+    let Some(c) = colorref else {
+        return AccentPalette::default();
+    };
+    let r = (c & 0xFF) as f32;
+    let g = ((c >> 8) & 0xFF) as f32;
+    let b = ((c >> 16) & 0xFF) as f32;
+    let max_c = r.max(g).max(b).max(1.0);
+
+    // 1. Seek/volume bar & active border: vibrant mid-high luminance
+    let s_acc = (210.0 / max_c).clamp(0.75, 1.35);
+    let accent = pack_rgb(r * s_acc, g * s_acc, b * s_acc);
+
+    // 2. Active button fill: clamped dark enough so white text/icons ALWAYS pop cleanly
+    let s_btn = (148.0 / max_c).clamp(0.45, 0.90);
+    let btn_active = pack_rgb(r * s_btn, g * s_btn, b * s_btn);
+
+    // 3. Playing row tint: calm 22% blend over CLR_PANEL (#121417)
+    let (pr, pg, pb) = (
+        (CLR_PANEL & 0xFF) as f32,
+        ((CLR_PANEL >> 8) & 0xFF) as f32,
+        ((CLR_PANEL >> 16) & 0xFF) as f32,
+    );
+    let accent_row = pack_rgb(
+        pr * 0.78 + r * 0.22,
+        pg * 0.78 + g * 0.22,
+        pb * 0.78 + b * 0.22,
+    );
+
+    // 4. Playing row text: lifted bright pastel tint for high legibility
+    let accent_txt = pack_rgb(
+        r * 0.55 + 255.0 * 0.45,
+        g * 0.55 + 255.0 * 0.45,
+        b * 0.55 + 255.0 * 0.45,
+    );
+
+    AccentPalette {
+        accent,
+        btn_active,
+        accent_row,
+        accent_txt,
+    }
+}
+
+#[inline]
+fn pack_rgb(r: f32, g: f32, b: f32) -> u32 {
+    let rb = r.clamp(0.0, 255.0) as u32;
+    let gb = g.clamp(0.0, 255.0) as u32;
+    let bb = b.clamp(0.0, 255.0) as u32;
+    (bb << 16) | (gb << 8) | rb
+}
 
 pub fn create_app_icon() -> HICON {
     let w: i32 = 16;
@@ -226,7 +317,9 @@ pub unsafe extern "system" fn header_wnd_proc(
             SetTextColor(hdc, COLORREF(CLR_MUTED));
 
             let cols = INTERACT.with(|s| s.get().col_widths);
-            let labels = ["#", "Исполнитель", "Название", "Время"];
+            let en = APP.with(|a| a.try_borrow().ok().is_some_and(|b| b.as_ref().is_some_and(|app| app.cfg.english)));
+            let s = super::i18n::tr(en);
+            let labels = ["#", s.col_artist, s.col_title, s.col_time];
             let aligns = [DT_RIGHT, DT_LEFT, DT_LEFT, DT_RIGHT];
 
             let pen = CreatePen(PS_SOLID, 1, COLORREF(CLR_DIVIDER));
@@ -369,6 +462,7 @@ pub unsafe extern "system" fn splitter_wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
+            // Invisible seamless splitter gap — no extra double vertical line next to scrollbars!
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
@@ -376,18 +470,6 @@ pub unsafe extern "system" fn splitter_wnd_proc(
             let bg = CreateSolidBrush(COLORREF(CLR_BG));
             FillRect(hdc, &rc, bg);
             let _ = DeleteObject(bg.into());
-
-            let cx = (rc.left + rc.right) / 2;
-            let grip = RECT {
-                left: cx - 1,
-                top: rc.top + 8,
-                right: cx + 1,
-                bottom: (rc.bottom - 8).max(rc.top + 10),
-            };
-            let gb = CreateSolidBrush(COLORREF(CLR_SPLITTER));
-            FillRect(hdc, &grip, gb);
-            let _ = DeleteObject(gb.into());
-
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -547,8 +629,9 @@ pub unsafe extern "system" fn slider_wnd_proc(
             let old_b = SelectObject(hdc, track_brush.into());
             let _ = RoundRect(hdc, left, cy - 3, right, cy + 3, 4, 4);
 
-            let fill_pen = CreatePen(PS_SOLID, 1, COLORREF(CLR_ACCENT));
-            let fill_brush = CreateSolidBrush(COLORREF(CLR_ACCENT));
+            let acc = THEME.with(|t| t.get().palette.accent);
+            let fill_pen = CreatePen(PS_SOLID, 1, COLORREF(acc));
+            let fill_brush = CreateSolidBrush(COLORREF(acc));
             SelectObject(hdc, fill_pen.into());
             SelectObject(hdc, fill_brush.into());
             if knob_x > left + 1 {
@@ -684,16 +767,17 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
             .unwrap_or((false, id == ID_BTN_SHUFFLE_ALL, false))
     });
 
+    let pal = THEME.with(|t| t.get().palette);
     let fill_clr = if is_disabled {
         CLR_PANEL
     } else if is_pressed {
         CLR_BTN_PRESS
     } else if is_accent {
-        CLR_BTN_ACTIVE
+        pal.btn_active
     } else {
         CLR_BTN_BG
     };
-    let border_clr = if is_accent { CLR_ACCENT } else { CLR_BTN_BORDER };
+    let border_clr = if is_accent { pal.accent } else { CLR_BTN_BORDER };
     let fg_clr = if is_disabled { CLR_MUTED } else { CLR_TEXT };
 
     let bg = CreateSolidBrush(COLORREF(CLR_BG));
@@ -727,7 +811,8 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
         | ID_BTN_NEXT
         | ID_BTN_SHUFFLE
         | ID_BTN_REPEAT
-        | ID_BTN_LIB_ACTION => {
+        | ID_BTN_LIB_ACTION
+        | ID_BTN_ACCOUNT => {
             let ipen = CreatePen(PS_SOLID, 2, COLORREF(fg_clr));
             let ipen1 = CreatePen(PS_SOLID, 1, COLORREF(fg_clr));
             let ibrush = CreateSolidBrush(COLORREF(fg_clr));
@@ -859,6 +944,36 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
                     let _ = LineTo(dis.hDC, cx, cy + 3);
                     let _ = MoveToEx(dis.hDC, cx - 1, cy - 1, None);
                     let _ = LineTo(dis.hDC, cx, cy - 2);
+                }
+                ID_BTN_ACCOUNT => {
+                    // Crisp centered vector gear (settings) icon
+                    let tooth_r = 7.0f32;
+                    let inner_r = 4.6f32;
+                    for i in 0..8 {
+                        let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                        let tx = cx + (ang.cos() * tooth_r).round() as i32;
+                        let ty = cy + (ang.sin() * tooth_r).round() as i32;
+                        FillRect(
+                            dis.hDC,
+                            &RECT {
+                                left: tx - 1,
+                                top: ty - 1,
+                                right: tx + 2,
+                                bottom: ty + 2,
+                            },
+                            ibrush,
+                        );
+                    }
+                    let ring_pen = CreatePen(PS_SOLID, 2, COLORREF(fg_clr));
+                    let ring_fill = CreateSolidBrush(COLORREF(fill_clr));
+                    let rop = SelectObject(dis.hDC, ring_pen.into());
+                    let rob = SelectObject(dis.hDC, ring_fill.into());
+                    let ir = inner_r.round() as i32;
+                    let _ = Ellipse(dis.hDC, cx - ir, cy - ir, cx + ir + 1, cy + ir + 1);
+                    SelectObject(dis.hDC, rop);
+                    SelectObject(dis.hDC, rob);
+                    let _ = DeleteObject(ring_pen.into());
+                    let _ = DeleteObject(ring_fill.into());
                 }
                 ID_BTN_LIB_ACTION => {
                     if cur_in_lib {

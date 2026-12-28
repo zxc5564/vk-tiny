@@ -711,6 +711,90 @@ impl VkClient {
         Err("Не удалось удалить трек из Моей музыки.".into())
     }
 
+    /// Downloads the currently playing track directly to a user-chosen file (on-demand export, zero cache).
+    pub fn download_track_to_file(&self, track: &Track, dest: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        let url = self.resolve_track(track)?;
+        let seg_agent = build_segment_http_agent();
+
+        let mut file = std::fs::File::create(dest)
+            .map_err(|e| format!("Не удалось создать файл: {e}"))?;
+
+        if url.contains(".m3u8") {
+            let mut pl_url = url.clone();
+            let mut resp = seg_agent
+                .get(&pl_url)
+                .header("User-Agent", &self.user_agent)
+                .header("Referer", "https://vk.ru/")
+                .call()
+                .map_err(|e| format!("GET m3u8: {e}"))?;
+            let text = resp.body_mut().read_to_string().map_err(|e| format!("Read m3u8: {e}"))?;
+            let mut pl = crate::hls::parse_m3u8(&pl_url, &text)?;
+            if let Some(variant) = pl.variant_url.take() {
+                pl_url = variant;
+                let mut r2 = seg_agent
+                    .get(&pl_url)
+                    .header("User-Agent", &self.user_agent)
+                    .header("Referer", "https://vk.ru/")
+                    .call()
+                    .map_err(|e| format!("GET variant: {e}"))?;
+                let t2 = r2.body_mut().read_to_string().map_err(|e| format!("Read variant: {e}"))?;
+                pl = crate::hls::parse_m3u8(&pl_url, &t2)?;
+            }
+            let mut key_cache: HashMap<String, Vec<u8>> = HashMap::new();
+            for seg in &pl.segments {
+                let sr = seg_agent
+                    .get(&seg.url)
+                    .header("User-Agent", &self.user_agent)
+                    .header("Referer", "https://vk.ru/")
+                    .call()
+                    .map_err(|e| format!("GET segment: {e}"))?;
+                let mut raw = Vec::new();
+                sr.into_body().into_reader().read_to_end(&mut raw).map_err(|e| format!("Read seg: {e}"))?;
+                let dec = if let Some(ref ku) = seg.key_uri {
+                    let key = match key_cache.get(ku) {
+                        Some(k) => k.clone(),
+                        None => {
+                            let kr = seg_agent
+                                .get(ku)
+                                .header("User-Agent", &self.user_agent)
+                                .header("Referer", "https://vk.ru/")
+                                .call()
+                                .map_err(|e| format!("GET key: {e}"))?;
+                            let mut kb = Vec::new();
+                            kr.into_body().into_reader().read_to_end(&mut kb).map_err(|e| format!("Read key: {e}"))?;
+                            key_cache.insert(ku.clone(), kb.clone());
+                            kb
+                        }
+                    };
+                    crate::hls::decrypt_aes128_cbc_smart(&key, seg.iv, seg.seq, &raw)?
+                } else {
+                    raw
+                };
+                let (_codec, es) = crate::hls::demux_ts_audio(&dec);
+                if !es.is_empty() {
+                    file.write_all(&es).map_err(|e| format!("Write: {e}"))?;
+                }
+            }
+        } else {
+            let stream_agent = build_streaming_http_agent();
+            let resp = stream_agent
+                .get(&url)
+                .header("User-Agent", &self.user_agent)
+                .header("Referer", "https://vk.ru/")
+                .call()
+                .map_err(|e| format!("GET stream: {e}"))?;
+            if !(200..300).contains(&resp.status().as_u16()) {
+                return Err(format!("HTTP {}", resp.status().as_u16()));
+            }
+            let mut reader = resp.into_body().into_reader();
+            std::io::copy(&mut reader, &mut file)
+                .map_err(|e| format!("Ошибка записи: {e}"))?;
+        }
+        file.flush().map_err(|e| format!("Flush: {e}"))?;
+        Ok(())
+    }
+
     /// Incremental sync for cached playlists:
     /// fetches page 0 (newest tracks first) and stops as soon as a page contains 0 new tracks.
     /// Usually finishes in 1 HTTP request instead of reloading all 3,000+ tracks!
@@ -1628,6 +1712,49 @@ pub fn clean_html_text(raw: &str) -> String {
     }
 
     out.trim().to_string()
+}
+
+fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
+    let clean = tag.trim().trim_start_matches('v').trim_start_matches('V');
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+/// On-demand check for a newer release on GitHub. Never sends any VK data or cookies.
+/// Returns `Ok(Some((latest_tag, html_url)))` when a newer version is available.
+pub fn check_github_update(current_ver: &str) -> Result<Option<(String, String)>, String> {
+    let agent = build_http_agent(10, true);
+    let resp = agent
+        .get("https://api.github.com/repos/zxc5564/vkmusicSUPERLITE/releases/latest")
+        .header("User-Agent", "VKTiny")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("GitHub: {e}"))?;
+    let mut body = String::new();
+    resp.into_body()
+        .into_reader()
+        .read_to_string(&mut body)
+        .map_err(|e| format!("Read: {e}"))?;
+    let val: Value = serde_json::from_str(&body).map_err(|e| format!("JSON: {e}"))?;
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Не удалось определить версию релиза.".to_string())?;
+    let html_url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/zxc5564/vkmusicSUPERLITE/releases/latest")
+        .to_string();
+    let cur = parse_semver(current_ver).unwrap_or((0, 0, 0));
+    let remote = parse_semver(tag).unwrap_or((0, 0, 0));
+    if remote > cur {
+        Ok(Some((tag.to_string(), html_url)))
+    } else {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

@@ -4,6 +4,7 @@ mod audio;
 mod cache;
 mod config;
 mod cover;
+mod discord_rpc;
 mod hls;
 mod queue;
 mod ui;

@@ -28,6 +28,7 @@ pub struct LayoutPlan {
     hdr_tracks: HWND,
     btn_shuffle_all: HWND,
     shuffle_all_compact: bool,
+    english: bool,
 }
 
 /// Pure geometry computation — never invokes Win32 move/redraw while `APP` is borrowed.
@@ -162,21 +163,23 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             hdr_tracks: ctrl.hdr_tracks,
             btn_shuffle_all: ctrl.btn_shuffle_all,
             shuffle_all_compact: false,
+            english: cfg.english,
         };
     }
 
     // Compact height (170..260): HIDE top bar so Queue gets all extra height while 48x48 cover stays visible!
     let show_top = h >= 260;
+    let show_tracks = w >= 440;
     let mut shuffle_all_compact = false;
     let hdr_y = if show_top {
         let y0 = pad;
         let bh = 28;
         let tray_w = if w < 380 { 56 } else { 68 };
-        let acc_w = if w < 380 { 72 } else { 82 };
+        let gear_w = 30;
         let right_x = w - pad - tray_w;
         put(ctrl.btn_tray, right_x, y0, tray_w, bh, true);
-        let acc_x = right_x - 5 - acc_w;
-        put(ctrl.btn_account, acc_x, y0, acc_w, bh, true);
+        let acc_x = right_x - 5 - gear_w;
+        put(ctrl.btn_account, acc_x, y0, gear_w, bh, true);
 
         shuffle_all_compact = w < 420;
         let shuf_all_w = if shuffle_all_compact { 54 } else { 126 };
@@ -194,6 +197,28 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         }
 
         let search_w = acc_x - 8 - x;
+        // When ONLY Queue is visible (`!show_tracks`), put the Queue search right in the top bar slot!
+        let (active_edit, active_clear, inactive_edit, inactive_clear, has_txt) = if show_tracks {
+            (
+                ctrl.edit_search,
+                ctrl.btn_clear_search,
+                ctrl.edit_queue_search,
+                ctrl.btn_clear_queue_search,
+                top_has_text,
+            )
+        } else {
+            (
+                ctrl.edit_queue_search,
+                ctrl.btn_clear_queue_search,
+                ctrl.edit_search,
+                ctrl.btn_clear_search,
+                q_has_text,
+            )
+        };
+        if !show_tracks {
+            put(inactive_edit, 0, 0, 4, 4, false);
+            put(inactive_clear, 0, 0, 4, 4, false);
+        }
         if search_w >= 40 {
             let box_rc = RECT {
                 left: x,
@@ -202,21 +227,20 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
                 bottom: y0 + bh - 1,
             };
             search_box_rc = Some(box_rc);
-            let clear_w = if top_has_text { 20 } else { 0 };
-            // Vertically centered borderless single-line EDIT inside 26px dark pill
+            let clear_w = if has_txt { 20 } else { 0 };
             let edit_h = 18;
             let edit_y = box_rc.top + ((box_rc.bottom - box_rc.top) - edit_h) / 2;
             put(
-                ctrl.edit_search,
+                active_edit,
                 box_rc.left + 8,
                 edit_y,
                 (search_w - 14 - clear_w).max(16),
                 edit_h,
                 true,
             );
-            if top_has_text {
+            if has_txt {
                 put(
-                    ctrl.btn_clear_search,
+                    active_clear,
                     box_rc.right - 22,
                     box_rc.top + ((box_rc.bottom - box_rc.top) - 18) / 2,
                     18,
@@ -224,11 +248,11 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
                     true,
                 );
             } else {
-                put(ctrl.btn_clear_search, 0, 0, 4, 4, false);
+                put(active_clear, 0, 0, 4, 4, false);
             }
         } else {
-            put(ctrl.edit_search, 0, 0, 4, 4, false);
-            put(ctrl.btn_clear_search, 0, 0, 4, 4, false);
+            put(active_edit, 0, 0, 4, 4, false);
+            put(active_clear, 0, 0, 4, 4, false);
         }
         y0 + bh + 8
     } else {
@@ -255,9 +279,8 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
     let mid_y = hdr_y + hdr_h;
     let mid_h = (h - mid_y - bottom_h - pad).max(40);
 
-    let split_w = 7;
+    let split_w = 4;
     let show_pl = w >= 680;
-    let show_tracks = w >= 440;
     let mut pl_col_w = None;
     let mut tr_cols = None;
     let mut vk_cols = None;
@@ -272,7 +295,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             put(ctrl.lbl_pl_hdr, pad + 2, hdr_y + 2, pl_w - 4, hdr_h - 2, true);
             put(ctrl.lv_playlists, pad, mid_y, pl_w, mid_h, true);
             put(ctrl.splitter_left, pad + pl_w, mid_y, split_w, mid_h, true);
-            pl_col_w = Some((pl_w - 18).max(70));
+            pl_col_w = Some((pl_w - 2).max(70));
             tracks_x = pad + pl_w + split_w;
         } else {
             put(ctrl.lbl_pl_hdr, 0, 0, 4, 4, false);
@@ -325,13 +348,13 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             put(ctrl.btn_clear_queue_search, 0, 0, 4, 4, false);
         }
         put(ctrl.lv_queue, q_x, mid_y, q_w, mid_h, true);
-        q_col_w = Some((q_w - 18).max(70));
+        q_col_w = Some((q_w - 17).max(70));
         tracks_right = q_x - split_w;
 
         let tracks_w = (tracks_right - tracks_x).max(160);
         put(ctrl.hdr_tracks, tracks_x, hdr_y, tracks_w, hdr_h, true);
 
-        let inner_w = (tracks_w - 18).max(140);
+        let inner_w = (tracks_w - 17).max(140);
         let col_num = cfg.col_num_w.clamp(32, (inner_w / 3).max(36));
         let col_time = cfg.col_time_w.clamp(46, (inner_w / 3).max(50));
         let rem = (inner_w - col_num - col_time).max(80);
@@ -378,10 +401,12 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         }
         let full_w = w - pad * 2;
         put(ctrl.lbl_q_hdr, pad + 2, hdr_y + 2, full_w - 4, hdr_h - 2, true);
-        put(ctrl.edit_queue_search, 0, 0, 4, 4, false);
-        put(ctrl.btn_clear_queue_search, 0, 0, 4, 4, false);
+        if !show_top {
+            put(ctrl.edit_queue_search, 0, 0, 4, 4, false);
+            put(ctrl.btn_clear_queue_search, 0, 0, 4, 4, false);
+        }
         put(ctrl.lv_queue, pad, mid_y, full_w, mid_h, true);
-        q_col_w = Some((full_w - 18).max(70));
+        q_col_w = Some((full_w - 17).max(70));
     }
 
     // Bottom bar: [48x48 cover] + Row 1 (now playing + RAM) + Row 2 (seek + time) + Row 3 (buttons + vol)
@@ -397,7 +422,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
 
     // Hide track count & RAM label earlier (< 580px) so track title stays cleanly readable
     if w >= 580 {
-        let ram_w = (w / 3).clamp(160, 250);
+        let ram_w = (w / 3).clamp(170, 300);
         put(
             ctrl.lbl_now_playing,
             text_x,
@@ -477,6 +502,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         hdr_tracks: ctrl.hdr_tracks,
         btn_shuffle_all: ctrl.btn_shuffle_all,
         shuffle_all_compact,
+        english: cfg.english,
     }
 }
 
@@ -540,10 +566,11 @@ pub fn apply(plan: &LayoutPlan) {
             }
         }
 
+        let t = super::i18n::tr(plan.english);
         let want = if plan.shuffle_all_compact {
-            "Микс"
+            t.mix_short
         } else {
-            "Перемешать всё"
+            t.shuffle_all
         };
         if get_text(plan.btn_shuffle_all) != want {
             set_text(plan.btn_shuffle_all, want);

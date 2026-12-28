@@ -29,10 +29,27 @@ pub struct AppConfig {
     pub col_artist_w: i32,
     #[serde(default = "default_col_time_w")]
     pub col_time_w: i32,
+    #[serde(default)]
+    pub discord_rpc: bool,
+    #[serde(default = "default_true")]
+    pub use_windows_accent: bool,
+    #[serde(default)]
+    pub discord_client_id: String,
+    #[serde(default)]
+    pub english: bool,
+    #[serde(default)]
+    pub last_track_owner_id: i64,
+    #[serde(default)]
+    pub last_track_id: i64,
+    #[serde(default)]
+    pub last_position_ms: u64,
 }
 
 fn default_volume() -> f32 {
     0.8
+}
+fn default_true() -> bool {
+    true
 }
 fn default_playlist_width() -> i32 {
     180
@@ -62,6 +79,13 @@ impl Default for AppConfig {
             col_num_w: default_col_num_w(),
             col_artist_w: default_col_artist_w(),
             col_time_w: default_col_time_w(),
+            discord_rpc: false,
+            use_windows_accent: true,
+            discord_client_id: String::new(),
+            english: false,
+            last_track_owner_id: 0,
+            last_track_id: 0,
+            last_position_ms: 0,
         }
     }
 }
