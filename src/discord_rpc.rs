@@ -1,58 +1,166 @@
 //! Minimal zero-dependency Discord Rich Presence over Windows named pipe (`\\.\pipe\discord-ipc-0..9`).
-//! Completely inert (0 threads, 0 handles, 0 RAM) when disabled or when `discord_client_id` is empty.
+//! - Completely inert (0 threads, 0 handles, 0 RAM) when disabled.
+//! - Runs all pipe I/O on a lazy background worker thread with state coalescing so the Win32 UI
+//!   thread NEVER blocks even if Discord is starting, updating, or hung.
 
 use serde_json::json;
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Read, Write};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_CLIENT_ID: &str = "1587216775005872130";
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
+const OP_CLOSE: u32 = 2;
+
+enum RpcCmd {
+    Set {
+        client_id: String,
+        artist: String,
+        title: String,
+        cover_url: Option<String>,
+        duration_sec: u32,
+        pos_ms: u64,
+    },
+    Disconnect,
+    Shutdown,
+}
+
+struct RpcSlot {
+    pending: Option<RpcCmd>,
+}
 
 pub struct DiscordRpc {
-    pipe: Option<File>,
-    client_id: String,
+    shared: Option<Arc<(Mutex<RpcSlot>, Condvar)>>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl DiscordRpc {
     pub fn new() -> Self {
+        Self {
+            shared: None,
+            worker: None,
+        }
+    }
+
+    fn ensure_worker(&mut self) -> &Arc<(Mutex<RpcSlot>, Condvar)> {
+        if self.shared.is_none() {
+            let shared = Arc::new((Mutex::new(RpcSlot { pending: None }), Condvar::new()));
+            let bg = shared.clone();
+            let handle = thread::Builder::new()
+                .name("vk-discord-rpc".into())
+                .spawn(move || rpc_worker_loop(bg))
+                .ok();
+            self.shared = Some(shared);
+            self.worker = handle;
+        }
+        self.shared.as_ref().expect("worker initialized")
+    }
+
+    fn send_cmd(&mut self, cmd: RpcCmd) {
+        if let Some(ref shared) = self.shared {
+            if let Ok(mut slot) = shared.0.lock() {
+                // Never overwrite a Shutdown command
+                if !matches!(slot.pending, Some(RpcCmd::Shutdown)) {
+                    slot.pending = Some(cmd);
+                    shared.1.notify_one();
+                }
+            }
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        // If worker was never spawned, there's nothing to disconnect (stay 0 threads / 0 RAM).
+        if self.shared.is_some() {
+            self.send_cmd(RpcCmd::Disconnect);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_track(
+        &mut self,
+        client_id: &str,
+        artist: &str,
+        title: &str,
+        cover_url: Option<&str>,
+        duration_sec: u32,
+        pos_ms: u64,
+        playing: bool,
+    ) {
+        if !playing {
+            self.disconnect();
+            return;
+        }
+        let _ = self.ensure_worker();
+        self.send_cmd(RpcCmd::Set {
+            client_id: client_id.to_string(),
+            artist: artist.to_string(),
+            title: title.to_string(),
+            cover_url: cover_url.map(|s| s.to_string()),
+            duration_sec,
+            pos_ms,
+        });
+    }
+}
+
+impl Drop for DiscordRpc {
+    fn drop(&mut self) {
+        if let Some(ref shared) = self.shared {
+            if let Ok(mut slot) = shared.0.lock() {
+                slot.pending = Some(RpcCmd::Shutdown);
+                shared.1.notify_one();
+            }
+        }
+        // Detach without blocking UI exit in case Discord's pipe is hung
+        let _ = self.worker.take();
+    }
+}
+
+struct PipeClient {
+    pipe: Option<File>,
+    client_id: String,
+}
+
+impl PipeClient {
+    fn new() -> Self {
         Self {
             pipe: None,
             client_id: String::new(),
         }
     }
 
-    pub fn disconnect(&mut self) {
+    fn disconnect(&mut self) {
         if let Some(mut p) = self.pipe.take() {
-            let pid = std::process::id();
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0);
             let clear = json!({
                 "cmd": "SET_ACTIVITY",
-                "args": { "pid": pid, "activity": null },
-                "nonce": nonce.to_string(),
+                "args": { "pid": std::process::id(), "activity": null },
+                "nonce": now_nonce(),
             });
             let _ = write_packet(&mut p, OP_FRAME, &clear.to_string());
         }
     }
 
     fn ensure_connected(&mut self, client_id: &str) -> bool {
-        if client_id.trim().is_empty() {
-            self.disconnect();
-            return false;
-        }
-        if self.pipe.is_some() && self.client_id == client_id {
+        let cid = if client_id.trim().is_empty() {
+            DEFAULT_CLIENT_ID
+        } else {
+            client_id.trim()
+        };
+        if self.pipe.is_some() && self.client_id == cid {
             return true;
         }
         self.pipe = None;
         for i in 0..10 {
             let path = format!(r"\\.\pipe\discord-ipc-{i}");
             if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) {
-                let hs = json!({ "v": 1, "client_id": client_id.trim() });
-                if write_packet(&mut f, OP_HANDSHAKE, &hs.to_string()).is_ok() {
-                    self.client_id = client_id.trim().to_string();
+                let hs = json!({ "v": 1, "client_id": cid });
+                if write_packet(&mut f, OP_HANDSHAKE, &hs.to_string()).is_ok()
+                    && read_packet_discard(&mut f).is_ok()
+                {
+                    self.client_id = cid.to_string();
                     self.pipe = Some(f);
                     return true;
                 }
@@ -61,57 +169,138 @@ impl DiscordRpc {
         false
     }
 
-    pub fn set_track(&mut self, client_id: &str, artist: &str, title: &str, duration_sec: u32, pos_ms: u64, playing: bool) {
-        if !playing {
-            self.disconnect();
-            return;
-        }
+    fn apply_track(
+        &mut self,
+        client_id: &str,
+        artist: &str,
+        title: &str,
+        cover_url: Option<&str>,
+        duration_sec: u32,
+        pos_ms: u64,
+    ) {
         if !self.ensure_connected(client_id) {
             return;
         }
+
         let now_sec = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let start_sec = now_sec.saturating_sub(pos_ms / 1000);
+
+        let combined = format!("{artist} — {title}");
         let mut activity = json!({
             "type": 2, // Listening
-            "details": title,
-            "state": artist,
+            "name": "VK Tiny",
+            "status_display_type": 2, // Show `details` (Artist — Title) in compact member list
+            "details": clamp_discord_field(&combined),
+            "state": "VK Tiny",
+            "buttons": [
+                {
+                    "label": "VK Tiny on GitHub",
+                    "url": "https://github.com/zxc5564/vkmusicSUPERLITE"
+                }
+            ],
         });
+        if let Some(url) = cover_url {
+            if url.starts_with("https://") {
+                activity["assets"] = json!({
+                    "large_image": url,
+                    "large_text": "VK Tiny",
+                });
+            }
+        }
         if duration_sec > 0 {
             activity["timestamps"] = json!({
                 "start": start_sec,
                 "end": start_sec.saturating_add(duration_sec as u64),
             });
         }
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
+
         let frame = json!({
             "cmd": "SET_ACTIVITY",
             "args": {
                 "pid": std::process::id(),
                 "activity": activity,
             },
-            "nonce": nonce.to_string(),
+            "nonce": now_nonce(),
         });
-        if let Some(ref mut p) = self.pipe {
-            if write_packet(p, OP_FRAME, &frame.to_string()).is_err() {
-                self.pipe = None;
+
+        let ok = if let Some(ref mut p) = self.pipe {
+            write_packet(p, OP_FRAME, &frame.to_string()).is_ok()
+                && read_packet_discard(p).is_ok()
+        } else {
+            false
+        };
+        if !ok {
+            self.pipe = None;
+        }
+    }
+}
+
+fn rpc_worker_loop(shared: Arc<(Mutex<RpcSlot>, Condvar)>) {
+    let mut client = PipeClient::new();
+    loop {
+        let cmd = {
+            let Ok(mut slot) = shared.0.lock() else {
+                break;
+            };
+            while slot.pending.is_none() {
+                match shared.1.wait(slot) {
+                    Ok(s) => slot = s,
+                    Err(_) => return,
+                }
+            }
+            slot.pending.take()
+        };
+        match cmd {
+            Some(RpcCmd::Set {
+                client_id,
+                artist,
+                title,
+                cover_url,
+                duration_sec,
+                pos_ms,
+            }) => {
+                client.apply_track(
+                    &client_id,
+                    &artist,
+                    &title,
+                    cover_url.as_deref(),
+                    duration_sec,
+                    pos_ms,
+                );
+            }
+            Some(RpcCmd::Disconnect) => client.disconnect(),
+            Some(RpcCmd::Shutdown) | None => {
+                client.disconnect();
+                break;
             }
         }
     }
 }
 
-impl Drop for DiscordRpc {
-    fn drop(&mut self) {
-        self.disconnect();
+/// Discord requires activity `details`/`state` strings to be 2..=128 chars.
+fn clamp_discord_field(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return "VK Tiny".to_string();
     }
+    let mut out: String = trimmed.chars().take(128).collect();
+    if out.chars().count() == 1 {
+        out.push(' ');
+    }
+    out
 }
 
-fn write_packet(file: &mut File, op: u32, json_body: &str) -> std::io::Result<()> {
+fn now_nonce() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().to_string())
+        .unwrap_or_else(|_| "0".to_string())
+}
+
+fn write_packet(file: &mut File, op: u32, json_body: &str) -> io::Result<()> {
     let payload = json_body.as_bytes();
     let mut header = [0u8; 8];
     header[..4].copy_from_slice(&op.to_le_bytes());
@@ -119,4 +308,25 @@ fn write_packet(file: &mut File, op: u32, json_body: &str) -> std::io::Result<()
     file.write_all(&header)?;
     file.write_all(payload)?;
     file.flush()
+}
+
+fn read_packet_discard(file: &mut File) -> io::Result<()> {
+    let mut header = [0u8; 8];
+    file.read_exact(&mut header)?;
+    let op = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+    let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+    if op == OP_CLOSE || len > 1024 * 64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Discord IPC closed or oversized frame",
+        ));
+    }
+    let mut remaining = len;
+    let mut scratch = [0u8; 1024];
+    while remaining > 0 {
+        let take = remaining.min(scratch.len());
+        file.read_exact(&mut scratch[..take])?;
+        remaining -= take;
+    }
+    Ok(())
 }

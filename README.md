@@ -2,7 +2,7 @@
 
 **Лёгкий десктопный плеер для VK Музыки (ВК Музыка) на ПК с Windows** — полностью открытый код на чистом Rust (Win32 GDI + WASAPI), без браузера, Electron и WebView2.
 
-- **ОЗУ:** ~2 МБ на старте, ~10–15 МБ при воспроизведении (как в Диспетчере задач).
+- **ОЗУ:** ~2 МБ на старте, ~7–12 МБ при воспроизведении (как в Диспетчере задач).
 - **CPU:** ~0% в простое.
 - **Размер `.exe`:** ~1.9 МБ — один файл со встроенной иконкой, без установки.
 - **Без аудиокэша на диске:** MP3 и HLS идут потоком прямо в ОЗУ, SSD/HDD не расходуется.
@@ -10,7 +10,7 @@
 | | ОЗУ | Размер |
 | --- | :---: | :---: |
 | Chrome / Electron | ~500–700 МБ | 150–400 МБ |
-| **VK Tiny** | **~2–15 МБ** | **~1.9 МБ** |
+| **VK Tiny** | **~2–12 МБ** | **~1.9 МБ** |
 
 ## Скриншоты
 
@@ -26,8 +26,8 @@
 - **Библиотека и миксы:** быстрый локальный кэш списка треков (догружает только новые), «Моя музыка», плейлисты и персональные подборки ВК (*Для вас*, *Открытия*, *Новинки*).
 - **Поиск:** одновременно ищет по вашей библиотеке и по всему ВК; для очереди свой фильтр (в узком режиме переносится в верхнюю строку).
 - **Очередь:** история прослушанного, добавление и удаление по ПКМ (повторы сохраняются), drag-and-drop перестановка, перемешивание (Fisher–Yates) и повтор.
-- **Интеграция с Windows:** кнопки управления в превью панели задач (`ITaskbarList3`), глобальные медиа-клавиши, акцент цвета темы Windows (переключаемый), сворачивание в трей, режим «Поверх всех окон».
-- **Настройки (⚙):** Discord Rich Presence (через named pipe, без лишних библиотек), русский и английский интерфейс, восстановление последнего трека и позиции, проверка обновлений на GitHub по запросу.
+- **Интеграция с Windows:** кнопки управления в превью панели задач (`ITaskbarList3`), глобальные медиа-клавиши, акцент цвета темы Windows (переключаемый), бегущая строка для длинных названий, сворачивание в трей, режим «Поверх всех окон».
+- **Настройки (⚙):** Discord Rich Presence (через named pipe, без лишних библиотек), русский и английский интерфейс, запоминание размера окна, восстановление последнего трека и позиции, проверка обновлений на GitHub по запросу.
 
 ## Вход в аккаунт
 
@@ -57,8 +57,8 @@ cargo build --release
 
 **VK Tiny** is a lightweight, open-source native **VK Music desktop player for Windows** (minimal VK audio client) written in pure Rust (Win32 GDI + WASAPI + Windows WIC, no Electron or WebView2). Built as a fast, low-RAM alternative to running VK Music in a browser tab.
 
-- **~2 MB RAM idle**, **~10–15 MB streaming**, **~0% idle CPU**, **~1.9 MB standalone `.exe`**, zero audio disk cache.
-- Direct MP3 & HLS `.m3u8` (AES-128-CBC), next-track prefetch, `48×48` album covers, incremental playlist cache, VK algorithmic mixes, split local + global VK search, queue with history & drag-and-drop, add/delete library tracks, MP3 export, taskbar thumbnail controls, Windows accent color, Discord Rich Presence, session restore, RU/EN interface, on-demand update check, system tray, and global media keys.
+- **~2 MB RAM idle**, **~7–12 MB streaming**, **~0% idle CPU**, **~1.9 MB standalone `.exe`**, zero audio disk cache.
+- Direct MP3 & HLS `.m3u8` (AES-128-CBC), next-track prefetch, `48×48` album covers, incremental playlist cache, VK algorithmic mixes, split local + global VK search, queue with history & drag-and-drop, add/delete library tracks, MP3 export, taskbar thumbnail controls, Windows accent color, scrolling title, Discord Rich Presence, session & window-size restore, RU/EN interface, on-demand update check, system tray, and global media keys.
 
 ## Лицензия
 

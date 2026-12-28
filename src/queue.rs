@@ -2,7 +2,7 @@
 //! - Zero Win32 dependencies, O(1) virtual row lookup for 3,000+ track playlists
 //! - Clicking ANY track in the Queue NEVER reorders or moves it — just moves `current_pos`!
 //! - Manual queue items (`is_manual=true`) accumulate right after current (duplicates allowed, FIFO)
-//! - Memory: ~8 bytes per track (~25 KB for 3,200 tracks)
+//! - Memory: packed `u32` (4 bytes per track = ~12.8 KB for 3,200 tracks!)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueItemKind {
@@ -12,10 +12,46 @@ pub enum QueueItemKind {
     Auto,
 }
 
+const MANUAL_BIT: u32 = 1 << 31;
+const INDEX_MASK: u32 = !MANUAL_BIT;
+
+/// Compact 4-byte packed queue entry (`track_idx: u31` + `is_manual: 1 bit`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QueueEntry {
-    pub track_idx: usize,
-    pub is_manual: bool,
+#[repr(transparent)]
+pub struct QueueEntry(u32);
+
+impl QueueEntry {
+    #[inline]
+    pub fn new(track_idx: usize, is_manual: bool) -> Self {
+        let idx = (track_idx as u32) & INDEX_MASK;
+        Self(if is_manual { idx | MANUAL_BIT } else { idx })
+    }
+
+    #[inline]
+    pub fn track_idx(self) -> usize {
+        (self.0 & INDEX_MASK) as usize
+    }
+
+    #[inline]
+    pub fn is_manual(self) -> bool {
+        (self.0 & MANUAL_BIT) != 0
+    }
+
+    #[inline]
+    fn set_manual(&mut self, manual: bool) {
+        if manual {
+            self.0 |= MANUAL_BIT;
+        } else {
+            self.0 &= INDEX_MASK;
+        }
+    }
+
+    #[inline]
+    fn shift(&mut self, delta: usize) {
+        let manual = self.is_manual();
+        let next = self.track_idx().saturating_add(delta);
+        *self = Self::new(next, manual);
+    }
 }
 
 pub struct PlayQueue {
@@ -40,18 +76,17 @@ impl PlayQueue {
 
     pub fn clear_all(&mut self) {
         self.entries.clear();
+        if self.entries.capacity() > 4096 {
+            self.entries.shrink_to(1024);
+        }
         self.current_pos = None;
         self.upcoming_manual_count = 0;
-    }
-
-    pub fn clear_for_playlist_change(&mut self) {
-        self.clear_all();
     }
 
     #[inline]
     pub fn current(&self) -> Option<usize> {
         self.current_pos
-            .and_then(|p| self.entries.get(p).map(|e| e.track_idx))
+            .and_then(|p| self.entries.get(p).map(|e| e.track_idx()))
     }
 
     #[inline]
@@ -68,6 +103,16 @@ impl PlayQueue {
     #[inline]
     pub fn display_len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub fn export_entries(&self) -> (&[QueueEntry], Option<usize>) {
+        (&self.entries, self.current_pos)
+    }
+
+    pub fn restore_entries(&mut self, entries: Vec<QueueEntry>, current_pos: Option<usize>) {
+        self.entries = entries;
+        self.current_pos = current_pos.filter(|&p| p < self.entries.len());
+        self.recompute_manual_count();
     }
 
     /// Display row index of the currently playing track inside the Queue panel.
@@ -90,7 +135,7 @@ impl PlayQueue {
         self.upcoming_manual_count = self
             .entries
             .get(start..)
-            .map(|slice| slice.iter().filter(|e| e.is_manual).count())
+            .map(|slice| slice.iter().filter(|e| e.is_manual()).count())
             .unwrap_or(0);
     }
 
@@ -100,7 +145,7 @@ impl PlayQueue {
             return;
         }
         for e in &mut self.entries {
-            e.track_idx += delta;
+            e.shift(delta);
         }
     }
 
@@ -112,16 +157,13 @@ impl PlayQueue {
         let insert_at = self.upcoming_insert_pos_after_manual();
         self.entries.splice(
             insert_at..insert_at,
-            (0..count).map(|track_idx| QueueEntry {
-                track_idx,
-                is_manual: false,
-            }),
+            (0..count).map(|track_idx| QueueEntry::new(track_idx, false)),
         );
     }
 
     fn upcoming_insert_pos_after_manual(&self) -> usize {
         let mut pos = self.upcoming_start_row();
-        while pos < self.entries.len() && self.entries[pos].is_manual {
+        while pos < self.entries.len() && self.entries[pos].is_manual() {
             pos += 1;
         }
         pos
@@ -144,7 +186,8 @@ impl PlayQueue {
         let mut item = self.entries.remove(from_row);
         // Promote/demote cleanly when crossing the manual/auto boundary.
         let manual_end = self.upcoming_insert_pos_after_manual();
-        item.is_manual = target < manual_end || (item.is_manual && target <= manual_end);
+        let was_manual = item.is_manual();
+        item.set_manual(target < manual_end || (was_manual && target <= manual_end));
         self.entries.insert(target, item);
         self.recompute_manual_count();
 
@@ -157,28 +200,23 @@ impl PlayQueue {
         let kind = match self.current_pos {
             Some(cur) if row < cur => QueueItemKind::Played,
             Some(cur) if row == cur => QueueItemKind::Current,
-            _ if e.is_manual => QueueItemKind::Manual,
+            _ if e.is_manual() => QueueItemKind::Manual,
             _ => QueueItemKind::Auto,
         };
-        Some((e.track_idx, kind))
+        Some((e.track_idx(), kind))
     }
 
     pub fn peek_next(&self) -> Option<usize> {
         self.entries
             .get(self.upcoming_start_row())
-            .map(|e| e.track_idx)
+            .map(|e| e.track_idx())
     }
 
     /// Appends a track to the manual queue (duplicates allowed, accumulates in order right after current).
     pub fn add_manual(&mut self, track_idx: usize) {
         let insert_at = self.upcoming_insert_pos_after_manual();
-        self.entries.insert(
-            insert_at,
-            QueueEntry {
-                track_idx,
-                is_manual: true,
-            },
-        );
+        self.entries
+            .insert(insert_at, QueueEntry::new(track_idx, true));
         self.upcoming_manual_count += 1;
     }
 
@@ -193,10 +231,10 @@ impl PlayQueue {
         if let Some(ref mut cur) = self.current_pos {
             if row < *cur {
                 *cur -= 1;
-            } else if removed.is_manual {
+            } else if removed.is_manual() {
                 self.upcoming_manual_count = self.upcoming_manual_count.saturating_sub(1);
             }
-        } else if removed.is_manual {
+        } else if removed.is_manual() {
             self.upcoming_manual_count = self.upcoming_manual_count.saturating_sub(1);
         }
         Some(row == next_row)
@@ -207,7 +245,7 @@ impl PlayQueue {
         let mut new_cur = None;
         let mut kept = Vec::with_capacity(self.entries.len());
         for (i, e) in self.entries.iter().copied().enumerate() {
-            if e.track_idx < max_len {
+            if e.track_idx() < max_len {
                 if cur_pos == Some(i) {
                     new_cur = Some(kept.len());
                 }
@@ -231,14 +269,13 @@ impl PlayQueue {
 
         let cur = exclude_current.or_else(|| self.current());
         if shuffle {
+            // Mix fresh entropy ONCE per shuffle instead of 3,200 SystemTime syscalls in a loop!
+            self.rng_state ^= fresh_entropy_seed();
             let start = self.entries.len();
             self.entries.reserve(filtered.len());
             for &idx in filtered {
                 if Some(idx) != cur {
-                    self.entries.push(QueueEntry {
-                        track_idx: idx,
-                        is_manual: false,
-                    });
+                    self.entries.push(QueueEntry::new(idx, false));
                 }
             }
             let n = self.entries.len() - start;
@@ -249,31 +286,19 @@ impl PlayQueue {
         } else if let Some(c) = cur {
             if let Some(pos) = filtered.iter().position(|&i| i == c) {
                 for &idx in &filtered[pos + 1..] {
-                    self.entries.push(QueueEntry {
-                        track_idx: idx,
-                        is_manual: false,
-                    });
+                    self.entries.push(QueueEntry::new(idx, false));
                 }
                 for &idx in &filtered[..pos] {
-                    self.entries.push(QueueEntry {
-                        track_idx: idx,
-                        is_manual: false,
-                    });
+                    self.entries.push(QueueEntry::new(idx, false));
                 }
             } else {
                 for &idx in filtered {
-                    self.entries.push(QueueEntry {
-                        track_idx: idx,
-                        is_manual: false,
-                    });
+                    self.entries.push(QueueEntry::new(idx, false));
                 }
             }
         } else {
             for &idx in filtered {
-                self.entries.push(QueueEntry {
-                    track_idx: idx,
-                    is_manual: false,
-                });
+                self.entries.push(QueueEntry::new(idx, false));
             }
         }
         self.recompute_manual_count();
@@ -296,10 +321,7 @@ impl PlayQueue {
     /// Selects a track clicked in the main Tracks list, building a fresh upcoming queue.
     pub fn select_from_list(&mut self, track_idx: usize, filtered: &[usize], shuffle: bool) {
         self.entries.clear();
-        self.entries.push(QueueEntry {
-            track_idx,
-            is_manual: false,
-        });
+        self.entries.push(QueueEntry::new(track_idx, false));
         self.current_pos = Some(0);
         self.upcoming_manual_count = 0;
         self.rebuild_auto(filtered, shuffle, Some(track_idx));
@@ -312,7 +334,7 @@ impl PlayQueue {
         }
         self.current_pos = Some(row);
         self.recompute_manual_count();
-        Some(self.entries[row].track_idx)
+        Some(self.entries[row].track_idx())
     }
 
     pub fn advance_next(
@@ -336,10 +358,10 @@ impl PlayQueue {
         };
         if next_pos < self.entries.len() {
             self.current_pos = Some(next_pos);
-            if self.entries[next_pos].is_manual {
+            if self.entries[next_pos].is_manual() {
                 self.upcoming_manual_count = self.upcoming_manual_count.saturating_sub(1);
             }
-            return Some(self.entries[next_pos].track_idx);
+            return Some(self.entries[next_pos].track_idx());
         }
 
         // Reached end of queue: start a fresh cycle from filtered list
@@ -362,7 +384,7 @@ impl PlayQueue {
             if p > 0 {
                 self.current_pos = Some(p - 1);
                 self.recompute_manual_count();
-                return Some(self.entries[p - 1].track_idx);
+                return Some(self.entries[p - 1].track_idx());
             }
         }
         if filtered.is_empty() {
@@ -381,15 +403,10 @@ impl PlayQueue {
         Some(prev_idx)
     }
 
+    /// Pure SplitMix64 generator (full 2^64 period, 0 syscalls per swap).
+    #[inline]
     fn next_rand(&mut self) -> u64 {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        let mut z = self
-            .rng_state
-            .wrapping_add(0x9E3779B97F4A7C15)
-            .wrapping_add(t);
+        let mut z = self.rng_state.wrapping_add(0x9E3779B97F4A7C15);
         self.rng_state = z;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);

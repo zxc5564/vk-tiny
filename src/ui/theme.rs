@@ -1,4 +1,5 @@
-//! Dark theme palette, crisp GDI vector icons, custom dark resizable header, splitters, and sliders.
+//! Dark theme palette, cached GDI brushes/pens (0 per-frame kernel GDI allocations!),
+//! zero-alloc text drawing, crisp GDI vector icons, custom dark resizable header, splitters, and sliders.
 
 use super::{
     get_text, relayout_now, to_wide, APP, ID_BTN_ACCOUNT, ID_BTN_CLEAR_QUEUE_SEARCH,
@@ -6,21 +7,27 @@ use super::{
     ID_BTN_REPEAT, ID_BTN_SHUFFLE, ID_BTN_SHUFFLE_ALL, INTERACT, THEME,
 };
 use crate::config;
+use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateBitmap, CreateCompatibleDC, CreatePen, CreateSolidBrush, DeleteDC,
-    DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx,
-    Polygon, RoundRect, ScreenToClient, SelectObject, SetBkMode, SetTextColor, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP,
-    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Polygon, RoundRect, ScreenToClient,
+    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HPEN, PAINTSTRUCT, PS_SOLID,
+    SRCCOPY, TRANSPARENT,
 };
+use windows::Win32::Foundation::SIZE;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DefWindowProcW, GetClientRect, GetCursorPos, LoadCursorW, SetCursor, HICON,
-    ICONINFO, IDC_ARROW, IDC_SIZEWE, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_SETCURSOR,
+    CreateIconIndirect, DefWindowProcW, GetClientRect, GetCursorPos, IsIconic, IsWindowVisible,
+    KillTimer, LoadCursorW, SendMessageW, SetCursor, SetTimer, HICON, ICONINFO, IDC_ARROW,
+    IDC_SIZEWE, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SETTEXT, WM_SIZE, WM_TIMER,
 };
 
 const WM_CAPTURECHANGED: u32 = 0x0215;
@@ -62,8 +69,250 @@ impl Default for AccentPalette {
     }
 }
 
+/// Cached UI-thread GDI brushes and pens — cuts per-frame GDI kernel handle churn by >95%.
+#[derive(Clone, Copy, Default)]
+struct GdiCache {
+    initialized: bool,
+    br_bg: HBRUSH,
+    br_hdr: HBRUSH,
+    br_edit: HBRUSH,
+    br_btn: HBRUSH,
+    br_btn_press: HBRUSH,
+    br_track: HBRUSH,
+    br_text: HBRUSH,
+    br_muted: HBRUSH,
+    pen_divider: HPEN,
+    pen_btn_border: HPEN,
+    pen_track: HPEN,
+    pen_text_1: HPEN,
+    pen_text_2: HPEN,
+    pen_muted_1: HPEN,
+    pen_muted_2: HPEN,
+    // Dynamic accent handles (rebuilt only on Windows accent change)
+    br_accent: HBRUSH,
+    pen_accent: HPEN,
+    br_btn_active: HBRUSH,
+    pen_btn_active: HPEN,
+    br_accent_row: HBRUSH,
+    pen_accent_row: HPEN,
+}
+
+struct MarqueeState {
+    text_w16: Vec<u16>,
+    text_w: i32,
+    offset_px: i32,
+    dir: i32, // +1 = scrolling left (showing end), -1 = returning right (showing start)
+    pause_ticks: u32,
+    timer_active: bool,
+    mem_dc: HDC,
+    mem_bmp: HBITMAP,
+    buf_w: i32,
+    buf_h: i32,
+}
+
+impl Default for MarqueeState {
+    fn default() -> Self {
+        Self {
+            text_w16: Vec::new(),
+            text_w: 0,
+            offset_px: 0,
+            dir: 1,
+            pause_ticks: MARQUEE_PAUSE_SHORT_OFF,
+            timer_active: false,
+            mem_dc: HDC::default(),
+            mem_bmp: HBITMAP::default(),
+            buf_w: 0,
+            buf_h: 0,
+        }
+    }
+}
+
+const MARQUEE_TIMER_ID: usize = 1;
+const MARQUEE_INTERVAL_MS: u32 = 30;
+const MARQUEE_PAUSE_SHORT_OFF: u32 = 100; // ~3.0s pause when only a small tail overflows (never annoying!)
+const MARQUEE_PAUSE_LONG_OFF: u32 = 50;   // ~1.5s pause for long scrolling titles
+const MARQUEE_MIN_OVERFLOW: i32 = 6;
+
+/// Adaptive pause: short overflow waits longer (~3.0s), long overflow waits ~1.5s.
+#[inline]
+fn marquee_pause_for_overflow(overflow_px: i32) -> u32 {
+    if overflow_px <= 50 {
+        MARQUEE_PAUSE_SHORT_OFF
+    } else if overflow_px >= 180 {
+        MARQUEE_PAUSE_LONG_OFF
+    } else {
+        let t = (overflow_px - 50) as f32 / 130.0;
+        let ticks = (MARQUEE_PAUSE_SHORT_OFF as f32) * (1.0 - t)
+            + (MARQUEE_PAUSE_LONG_OFF as f32) * t;
+        ticks.round() as u32
+    }
+}
+
+thread_local! {
+    static GDI: Cell<GdiCache> = Cell::new(GdiCache::default());
+    static PAINT_WBUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    static MARQUEE: RefCell<MarqueeState> = RefCell::new(MarqueeState::default());
+}
+
+pub unsafe fn init_gdi_cache(pal: AccentPalette) {
+    let mut c = GDI.with(|g| g.get());
+    if c.initialized {
+        update_gdi_accent(pal);
+        return;
+    }
+    c.br_bg = CreateSolidBrush(COLORREF(CLR_BG));
+    c.br_hdr = CreateSolidBrush(COLORREF(CLR_HDR_BG));
+    c.br_edit = CreateSolidBrush(COLORREF(CLR_EDIT_BG));
+    c.br_btn = CreateSolidBrush(COLORREF(CLR_BTN_BG));
+    c.br_btn_press = CreateSolidBrush(COLORREF(CLR_BTN_PRESS));
+    c.br_track = CreateSolidBrush(COLORREF(CLR_TRACK_BG));
+    c.br_text = CreateSolidBrush(COLORREF(CLR_TEXT));
+    c.br_muted = CreateSolidBrush(COLORREF(CLR_MUTED));
+    c.pen_divider = CreatePen(PS_SOLID, 1, COLORREF(CLR_DIVIDER));
+    c.pen_btn_border = CreatePen(PS_SOLID, 1, COLORREF(CLR_BTN_BORDER));
+    c.pen_track = CreatePen(PS_SOLID, 1, COLORREF(CLR_TRACK_BG));
+    c.pen_text_1 = CreatePen(PS_SOLID, 1, COLORREF(CLR_TEXT));
+    c.pen_text_2 = CreatePen(PS_SOLID, 2, COLORREF(CLR_TEXT));
+    c.pen_muted_1 = CreatePen(PS_SOLID, 1, COLORREF(CLR_MUTED));
+    c.pen_muted_2 = CreatePen(PS_SOLID, 2, COLORREF(CLR_MUTED));
+    c.br_accent = CreateSolidBrush(COLORREF(pal.accent));
+    c.pen_accent = CreatePen(PS_SOLID, 1, COLORREF(pal.accent));
+    c.br_btn_active = CreateSolidBrush(COLORREF(pal.btn_active));
+    c.pen_btn_active = CreatePen(PS_SOLID, 1, COLORREF(pal.btn_active));
+    c.br_accent_row = CreateSolidBrush(COLORREF(pal.accent_row));
+    c.pen_accent_row = CreatePen(PS_SOLID, 1, COLORREF(pal.accent_row));
+    c.initialized = true;
+    GDI.with(|g| g.set(c));
+}
+
+pub unsafe fn update_gdi_accent(pal: AccentPalette) {
+    let mut c = GDI.with(|g| g.get());
+    if !c.initialized {
+        init_gdi_cache(pal);
+        return;
+    }
+    for obj in [
+        c.br_accent.into(),
+        c.pen_accent.into(),
+        c.br_btn_active.into(),
+        c.pen_btn_active.into(),
+        c.br_accent_row.into(),
+        c.pen_accent_row.into(),
+    ] {
+        let _ = DeleteObject(obj);
+    }
+    c.br_accent = CreateSolidBrush(COLORREF(pal.accent));
+    c.pen_accent = CreatePen(PS_SOLID, 1, COLORREF(pal.accent));
+    c.br_btn_active = CreateSolidBrush(COLORREF(pal.btn_active));
+    c.pen_btn_active = CreatePen(PS_SOLID, 1, COLORREF(pal.btn_active));
+    c.br_accent_row = CreateSolidBrush(COLORREF(pal.accent_row));
+    c.pen_accent_row = CreatePen(PS_SOLID, 1, COLORREF(pal.accent_row));
+    GDI.with(|g| g.set(c));
+}
+
+pub unsafe fn destroy_gdi_cache() {
+    MARQUEE.with(|m| {
+        let mut st = m.borrow_mut();
+        if !st.mem_bmp.is_invalid() {
+            let _ = DeleteObject(st.mem_bmp.into());
+            st.mem_bmp = HBITMAP::default();
+        }
+        if !st.mem_dc.is_invalid() {
+            let _ = DeleteDC(st.mem_dc);
+            st.mem_dc = HDC::default();
+        }
+        st.buf_w = 0;
+        st.buf_h = 0;
+    });
+    let c = GDI.with(|g| g.replace(GdiCache::default()));
+    if !c.initialized {
+        return;
+    }
+    for obj in [
+        c.br_bg.into(),
+        c.br_hdr.into(),
+        c.br_edit.into(),
+        c.br_btn.into(),
+        c.br_btn_press.into(),
+        c.br_track.into(),
+        c.br_text.into(),
+        c.br_muted.into(),
+        c.pen_divider.into(),
+        c.pen_btn_border.into(),
+        c.pen_track.into(),
+        c.pen_text_1.into(),
+        c.pen_text_2.into(),
+        c.pen_muted_1.into(),
+        c.pen_muted_2.into(),
+        c.br_accent.into(),
+        c.pen_accent.into(),
+        c.br_btn_active.into(),
+        c.pen_btn_active.into(),
+        c.br_accent_row.into(),
+        c.pen_accent_row.into(),
+    ] {
+        let _ = DeleteObject(obj);
+    }
+}
+
+/// Zero-allocation wide text draw reusing thread-local `PAINT_WBUF`.
+#[inline]
+unsafe fn draw_text_cached(
+    hdc: HDC,
+    text: &str,
+    rc: &mut RECT,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    if text.is_empty() {
+        return;
+    }
+    PAINT_WBUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.extend(OsStr::new(text).encode_wide());
+        DrawTextW(hdc, &mut buf, rc, flags);
+    });
+}
+
+/// Paints a recessed dark rounded search box border using cached GDI objects.
+pub unsafe fn paint_search_pill(hdc: HDC, rc: &RECT) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized {
+        return;
+    }
+    let op = SelectObject(hdc, g.pen_divider.into());
+    let ob = SelectObject(hdc, g.br_edit.into());
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+    SelectObject(hdc, op);
+    SelectObject(hdc, ob);
+}
+
+/// Paints a crisp 1px horizontal divider line using the cached hairline border pen.
+pub unsafe fn paint_h_divider(hdc: HDC, rc: &RECT) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized || rc.right <= rc.left {
+        return;
+    }
+    let op = SelectObject(hdc, g.pen_btn_border.into());
+    let _ = MoveToEx(hdc, rc.left, rc.top, None);
+    let _ = LineTo(hdc, rc.right, rc.top);
+    SelectObject(hdc, op);
+}
+
+/// Paints a sidebar section header row (`ПЛЕЙЛИСТЫ`, `ДЛЯ ВАС`) with a crisp 1px hairline divider above it.
+pub unsafe fn paint_sidebar_header_row(hdc: HDC, rc: &RECT, text: &str) {
+    paint_rounded_single_row(hdc, rc, RowPill::None, CLR_MUTED, text);
+    let g = GDI.with(|c| c.get());
+    if g.initialized && rc.right > rc.left + 2 {
+        let op = SelectObject(hdc, g.pen_btn_border.into());
+        let y = rc.top;
+        let _ = MoveToEx(hdc, rc.left, y, None);
+        let _ = LineTo(hdc, rc.right, y);
+        SelectObject(hdc, op);
+    }
+}
+
 /// Reads the live Windows system accent color via `DwmGetColorizationColor` (zero registry parsing).
-/// Returns `COLORREF` (`0x00BBGGRR`) or `None` if DWM is unavailable.
 pub fn windows_accent_color() -> Option<u32> {
     unsafe {
         let mut argb: u32 = 0;
@@ -72,7 +321,6 @@ pub fn windows_accent_color() -> Option<u32> {
             let r = (argb >> 16) & 0xFF;
             let g = (argb >> 8) & 0xFF;
             let b = argb & 0xFF;
-            // Ignore completely grayscale system accents so we keep a clean blue default
             let max_c = r.max(g).max(b);
             let min_c = r.min(g).min(b);
             if max_c.saturating_sub(min_c) >= 18 {
@@ -93,15 +341,12 @@ pub fn accent_from_color(colorref: Option<u32>) -> AccentPalette {
     let b = ((c >> 16) & 0xFF) as f32;
     let max_c = r.max(g).max(b).max(1.0);
 
-    // 1. Seek/volume bar & active border: vibrant mid-high luminance
     let s_acc = (210.0 / max_c).clamp(0.75, 1.35);
     let accent = pack_rgb(r * s_acc, g * s_acc, b * s_acc);
 
-    // 2. Active button fill: clamped dark enough so white text/icons ALWAYS pop cleanly
     let s_btn = (148.0 / max_c).clamp(0.45, 0.90);
     let btn_active = pack_rgb(r * s_btn, g * s_btn, b * s_btn);
 
-    // 3. Playing row tint: calm 22% blend over CLR_PANEL (#121417)
     let (pr, pg, pb) = (
         (CLR_PANEL & 0xFF) as f32,
         ((CLR_PANEL >> 8) & 0xFF) as f32,
@@ -113,7 +358,6 @@ pub fn accent_from_color(colorref: Option<u32>) -> AccentPalette {
         pb * 0.78 + b * 0.22,
     );
 
-    // 4. Playing row text: lifted bright pastel tint for high legibility
     let accent_txt = pack_rgb(
         r * 0.55 + 255.0 * 0.45,
         g * 0.55 + 255.0 * 0.45,
@@ -139,7 +383,7 @@ fn pack_rgb(r: f32, g: f32, b: f32) -> u32 {
 pub fn create_app_icon() -> HICON {
     let w: i32 = 16;
     let h: i32 = 16;
-    let mut pixels = vec![0u32; (w * h) as usize];
+    let mut pixels = [0u32; 256];
     for y in 0..h {
         for x in 0..w {
             let dx = x as f32 - 7.5;
@@ -153,7 +397,7 @@ pub fn create_app_icon() -> HICON {
             }
         }
     }
-    let mask_bits = vec![0u8; ((w * h) / 8) as usize];
+    let mask_bits = [0u8; 32];
     unsafe {
         let color_bmp = CreateBitmap(w, h, 1, 32, Some(pixels.as_ptr() as _));
         let mask_bmp = CreateBitmap(w, h, 1, 1, Some(mask_bits.as_ptr() as _));
@@ -171,15 +415,224 @@ pub fn create_app_icon() -> HICON {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum RowPill {
+    None,
+    AccentRow,
+    DragActive,
+}
+
+/// Paints a smooth full-row rounded pill (0 heap allocations, 0 kernel GDI allocations!).
+pub unsafe fn paint_rounded_single_row(
+    hdc: HDC,
+    rc: &RECT,
+    pill: RowPill,
+    fg_clr: u32,
+    text: &str,
+) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized {
+        return;
+    }
+    FillRect(hdc, rc, g.br_bg);
+
+    if pill != RowPill::None && rc.right > rc.left + 4 {
+        let (br, pen) = match pill {
+            RowPill::AccentRow => (g.br_accent_row, g.pen_accent_row),
+            RowPill::DragActive => (g.br_btn_active, g.pen_btn_active),
+            RowPill::None => unreachable!(),
+        };
+        let op = SelectObject(hdc, pen.into());
+        let ob = SelectObject(hdc, br.into());
+        let _ = RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 10, 10);
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+    }
+
+    let font = THEME.with(|t| t.get().font_normal);
+    let old_font = SelectObject(hdc, font.into());
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, COLORREF(fg_clr));
+    let mut cell = RECT {
+        left: rc.left + 8,
+        top: rc.top,
+        right: (rc.right - 8).max(rc.left + 8),
+        bottom: rc.bottom,
+    };
+    draw_text_cached(
+        hdc,
+        text,
+        &mut cell,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    SelectObject(hdc, old_font);
+}
+
+/// Fits 4 column widths into `avail_w` so `#` and `Время` can NEVER clip past the right edge
+/// even if the OS scrollbar width differs from 17 px or during rapid window resizing.
+#[inline]
+fn fit_cols_to_width(mut cols: [i32; 4], avail_w: i32) -> [i32; 4] {
+    let sum: i32 = cols.iter().sum();
+    if avail_w > 0 && sum > avail_w {
+        let mut excess = sum - avail_w;
+        // Shrink Title first, then Artist, preserving `#` and `Время` intact whenever possible.
+        for i in [2usize, 1, 0, 3] {
+            let take = excess.min(cols[i]);
+            cols[i] -= take;
+            excess -= take;
+            if excess == 0 {
+                break;
+            }
+        }
+    }
+    cols
+}
+
+/// Paints a smooth 4-column track row with ZERO vertical lines slicing through the rounded highlight pill
+/// and ZERO heap/GDI allocations per row!
+pub unsafe fn paint_rounded_track_row(
+    hdc: HDC,
+    rc: &RECT,
+    cols: [i32; 4],
+    pill: RowPill,
+    fg_clr: u32,
+    cells: [&str; 4],
+) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized {
+        return;
+    }
+    FillRect(hdc, rc, g.br_bg);
+
+    let fitted = fit_cols_to_width(cols, rc.right - rc.left);
+
+    // Draw crisp 1px vertical column dividers (# | Artist | Title | Time) BEFORE the active pill
+    // so regular rows align directly under the header while the active rounded pill sits cleanly on top.
+    if pill == RowPill::None {
+        let div_pen = SelectObject(hdc, g.pen_divider.into());
+        let mut dx = rc.left;
+        for i in 0..4 {
+            let cw = fitted[i];
+            if cw <= 0 {
+                continue;
+            }
+            dx += cw;
+            if fitted[i + 1..].iter().any(|&w| w > 0) {
+                let _ = MoveToEx(hdc, dx, rc.top, None);
+                let _ = LineTo(hdc, dx, rc.bottom);
+            }
+        }
+        SelectObject(hdc, div_pen);
+    }
+
+    if pill != RowPill::None && rc.right > rc.left + 4 {
+        let (br, pen) = match pill {
+            RowPill::AccentRow => (g.br_accent_row, g.pen_accent_row),
+            RowPill::DragActive => (g.br_btn_active, g.pen_btn_active),
+            RowPill::None => unreachable!(),
+        };
+        let op = SelectObject(hdc, pen.into());
+        let ob = SelectObject(hdc, br.into());
+        let _ = RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 10, 10);
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+    }
+
+    let font = THEME.with(|t| t.get().font_normal);
+    let old_font = SelectObject(hdc, font.into());
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, COLORREF(fg_clr));
+    let aligns = [DT_LEFT, DT_LEFT, DT_LEFT, DT_RIGHT];
+
+    let mut x = rc.left;
+    for i in 0..4 {
+        let cw = fitted[i];
+        if cw <= 0 {
+            continue;
+        }
+        let mut cell = RECT {
+            left: x + 6,
+            top: rc.top,
+            right: (x + cw - 6).max(x + 6),
+            bottom: rc.bottom,
+        };
+        draw_text_cached(
+            hdc,
+            cells[i],
+            &mut cell,
+            aligns[i] | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        x += cw;
+    }
+    SelectObject(hdc, old_font);
+}
+
+/// Erases Win32 `DarkMode_Explorer` stray vertical column/edge lines in empty areas below items.
+pub unsafe fn clear_listview_postpaint(hdc: HDC, hwnd: HWND, is_single_col: bool) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized {
+        return;
+    }
+    let mut cli = RECT::default();
+    if GetClientRect(hwnd, &mut cli).is_err() || cli.right <= 0 || cli.bottom <= 0 {
+        return;
+    }
+    let edge = RECT {
+        left: (cli.right - 1).max(0),
+        top: 0,
+        right: cli.right,
+        bottom: cli.bottom,
+    };
+    FillRect(hdc, &edge, g.br_bg);
+
+    let count = SendMessageW(hwnd, 0x1004 /* LVM_GETITEMCOUNT */, None, None).0 as isize;
+    if count <= 0 {
+        FillRect(hdc, &cli, g.br_bg);
+    } else {
+        // NEVER call LVM_GETITEMRECT(count - 1) on off-screen rows in a 3,000+ item virtual list
+        // (16-bit coordinate wraparound can yield negative `ir.bottom` and wipe the ENTIRE list!).
+        let top_idx = SendMessageW(hwnd, 0x1027 /* LVM_GETTOPINDEX */, None, None).0 as isize;
+        let per_page = SendMessageW(hwnd, 0x1028 /* LVM_GETCOUNTPERPAGE */, None, None).0 as isize;
+        if top_idx >= 0 && per_page > 0 && top_idx + per_page >= count {
+            let mut ir = RECT::default();
+            let ok = SendMessageW(
+                hwnd,
+                0x100E, // LVM_GETITEMRECT
+                Some(WPARAM((count - 1) as usize)),
+                Some(LPARAM(&mut ir as *mut _ as isize)),
+            )
+            .0;
+            if ok != 0 && ir.bottom >= 0 && ir.bottom < cli.bottom {
+                let empty = RECT {
+                    left: 0,
+                    top: ir.bottom,
+                    right: cli.right,
+                    bottom: cli.bottom,
+                };
+                FillRect(hdc, &empty, g.br_bg);
+            }
+        }
+    }
+    if is_single_col {
+        let left_e = RECT {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: cli.bottom,
+        };
+        FillRect(hdc, &left_e, g.br_bg);
+    }
+}
+
 fn header_hit_divider(x: i32, cols: [i32; 4]) -> i32 {
     let d0 = cols[0];
     let d1 = d0 + cols[1];
     let d2 = d1 + cols[2];
-    if (x - d0).abs() <= 5 {
+    if cols[0] > 0 && (x - d0).abs() <= 5 {
         0
     } else if (x - d1).abs() <= 5 {
         1
-    } else if (x - d2).abs() <= 5 {
+    } else if cols[3] > 0 && (x - d2).abs() <= 5 {
         2
     } else {
         -1
@@ -301,60 +754,93 @@ pub unsafe extern "system" fn header_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CONTEXTMENU => {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                AppendMenuW, CreatePopupMenu, DestroyMenu, SetForegroundWindow, TrackPopupMenu,
+                MF_CHECKED, MF_STRING, MF_UNCHECKED, TPM_LEFTALIGN, TPM_TOPALIGN,
+            };
+            let (show_num, show_time, en, main_hwnd) = APP.with(|a| {
+                a.try_borrow()
+                    .ok()
+                    .and_then(|b| {
+                        let app = b.as_ref()?;
+                        Some((app.cfg.show_col_num, app.cfg.show_col_time, app.cfg.english, app.ctrl.hwnd))
+                    })
+                    .unwrap_or((true, true, false, THEME.with(|t| t.get().main_hwnd)))
+            });
+            let s = super::i18n::tr(en);
+            if let Ok(menu) = CreatePopupMenu() {
+                let f_num = if show_num { MF_STRING | MF_CHECKED } else { MF_STRING | MF_UNCHECKED };
+                let f_time = if show_time { MF_STRING | MF_CHECKED } else { MF_STRING | MF_UNCHECKED };
+                let w_num = to_wide("#");
+                let w_time = to_wide(s.col_time);
+                let _ = AppendMenuW(menu, f_num, super::IDM_COL_NUM, windows::core::PCWSTR(w_num.as_ptr()));
+                let _ = AppendMenuW(menu, f_time, super::IDM_COL_TIME, windows::core::PCWSTR(w_time.as_ptr()));
+                let mut pt = POINT::default();
+                let _ = GetCursorPos(&mut pt);
+                let _ = SetForegroundWindow(main_hwnd);
+                let _ = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, None, main_hwnd, None);
+                let _ = DestroyMenu(menu);
+            }
+            LRESULT(0)
+        }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
+            let g = GDI.with(|c| c.get());
+            if g.initialized {
+                FillRect(hdc, &rc, g.br_bg);
+                let old_pen = SelectObject(hdc, g.pen_btn_border.into());
+                let old_br = SelectObject(hdc, g.br_hdr.into());
+                let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
 
-            let bg = CreateSolidBrush(COLORREF(CLR_HDR_BG));
-            FillRect(hdc, &rc, bg);
-            let _ = DeleteObject(bg.into());
+                let theme = THEME.with(|t| t.get());
+                let old_font = SelectObject(hdc, theme.font_normal.into());
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, COLORREF(CLR_MUTED));
 
-            let theme = THEME.with(|t| t.get());
-            let old_font = SelectObject(hdc, theme.font_normal.into());
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(CLR_MUTED));
+                let cols = INTERACT.with(|s| s.get().col_widths);
+                let en = APP.with(|a| {
+                    a.try_borrow()
+                        .ok()
+                        .is_some_and(|b| b.as_ref().is_some_and(|app| app.cfg.english))
+                });
+                let s = super::i18n::tr(en);
+                let labels = ["#", s.col_artist, s.col_title, s.col_time];
+                let aligns = [DT_LEFT, DT_LEFT, DT_LEFT, DT_RIGHT];
 
-            let cols = INTERACT.with(|s| s.get().col_widths);
-            let en = APP.with(|a| a.try_borrow().ok().is_some_and(|b| b.as_ref().is_some_and(|app| app.cfg.english)));
-            let s = super::i18n::tr(en);
-            let labels = ["#", s.col_artist, s.col_title, s.col_time];
-            let aligns = [DT_RIGHT, DT_LEFT, DT_LEFT, DT_RIGHT];
-
-            let pen = CreatePen(PS_SOLID, 1, COLORREF(CLR_DIVIDER));
-            let old_pen = SelectObject(hdc, pen.into());
-
-            let mut x = 0;
-            for i in 0..4 {
-                let cw = cols[i].max(8);
-                let mut cell = RECT {
-                    left: x + 6,
-                    top: rc.top,
-                    right: (x + cw - 6).max(x + 6),
-                    bottom: rc.bottom,
-                };
-                let mut wtxt = to_wide(labels[i]);
-                let len = wtxt.len().saturating_sub(1);
-                DrawTextW(
-                    hdc,
-                    &mut wtxt[..len],
-                    &mut cell,
-                    aligns[i] | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                );
-                x += cw;
-                if i < 3 {
-                    let _ = MoveToEx(hdc, x, rc.top + 4, None);
-                    let _ = LineTo(hdc, x, rc.bottom - 4);
+                let _ = SelectObject(hdc, g.pen_divider.into());
+                let mut x = 0;
+                for i in 0..4 {
+                    let cw = cols[i];
+                    if cw <= 0 {
+                        continue;
+                    }
+                    let mut cell = RECT {
+                        left: x + 6,
+                        top: rc.top,
+                        right: (x + cw - 6).max(x + 6),
+                        bottom: rc.bottom,
+                    };
+                    draw_text_cached(
+                        hdc,
+                        labels[i],
+                        &mut cell,
+                        aligns[i] | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    );
+                    x += cw;
+                    if cols[i + 1..].iter().any(|&w| w > 0) {
+                        let _ = MoveToEx(hdc, x, rc.top + 3, None);
+                        let _ = LineTo(hdc, x, rc.bottom);
+                    }
                 }
+
+                SelectObject(hdc, old_font);
+                SelectObject(hdc, old_pen);
+                SelectObject(hdc, old_br);
             }
-
-            let _ = MoveToEx(hdc, rc.left, rc.bottom - 1, None);
-            let _ = LineTo(hdc, rc.right, rc.bottom - 1);
-
-            SelectObject(hdc, old_pen);
-            SelectObject(hdc, old_font);
-            let _ = DeleteObject(pen.into());
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -462,14 +948,22 @@ pub unsafe extern "system" fn splitter_wnd_proc(
             LRESULT(0)
         }
         WM_PAINT => {
-            // Invisible seamless splitter gap — no extra double vertical line next to scrollbars!
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let bg = CreateSolidBrush(COLORREF(CLR_BG));
-            FillRect(hdc, &rc, bg);
-            let _ = DeleteObject(bg.into());
+            let g = GDI.with(|c| c.get());
+            if g.initialized {
+                FillRect(hdc, &rc, g.br_bg);
+                if is_left || is_right {
+                    // Full-height 1px hairline connecting seamlessly to the bottom player divider.
+                    let op = SelectObject(hdc, g.pen_btn_border.into());
+                    let x = rc.left.max(0);
+                    let _ = MoveToEx(hdc, x, 0, None);
+                    let _ = LineTo(hdc, x, rc.bottom);
+                    SelectObject(hdc, op);
+                }
+            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -478,6 +972,7 @@ pub unsafe extern "system" fn splitter_wnd_proc(
 }
 
 /// Custom pixel-accurate dark slider window procedure (Seek + Volume with built-in speaker icon).
+/// Zero per-paint GDI allocations!
 pub unsafe extern "system" fn slider_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -553,9 +1048,10 @@ pub unsafe extern "system" fn slider_wnd_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP | WM_CAPTURECHANGED => {
-            let was = INTERACT.with(|s| {
+            let (was, saved_r) = INTERACT.with(|s| {
                 let mut st = s.get();
                 let d = (is_seek && st.seek_dragging) || (is_vol && st.vol_dragging);
+                let r = if is_seek { st.seek_ratio } else { st.vol_ratio };
                 if is_seek {
                     st.seek_dragging = false;
                 }
@@ -563,13 +1059,16 @@ pub unsafe extern "system" fn slider_wnd_proc(
                     st.vol_dragging = false;
                 }
                 s.set(st);
-                d
+                (d, r)
             });
             if msg == WM_LBUTTONUP {
                 let _ = ReleaseCapture();
                 if was {
                     apply_ratio(ratio_from_x(lparam.0), true);
                 }
+            } else if was {
+                // Commit/save cleanly even if focus/capture was stolen mid-drag
+                apply_ratio(saved_r, true);
             }
             LRESULT(0)
         }
@@ -578,86 +1077,303 @@ pub unsafe extern "system" fn slider_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
+            let g = GDI.with(|c| c.get());
+            if g.initialized {
+                FillRect(hdc, &rc, g.br_bg);
 
-            let bg = CreateSolidBrush(COLORREF(CLR_BG));
-            FillRect(hdc, &rc, bg);
-            let _ = DeleteObject(bg.into());
+                let ratio = INTERACT.with(|s| {
+                    let st = s.get();
+                    if is_seek { st.seek_ratio } else { st.vol_ratio }
+                });
+                let cy = (rc.top + rc.bottom) / 2;
 
-            let ratio = INTERACT.with(|s| {
-                let st = s.get();
-                if is_seek { st.seek_ratio } else { st.vol_ratio }
-            });
-            let cy = (rc.top + rc.bottom) / 2;
+                let old_p = SelectObject(hdc, g.pen_muted_1.into());
+                let old_b = SelectObject(hdc, g.br_muted.into());
 
-            if is_vol {
-                let sp_pen = CreatePen(PS_SOLID, 1, COLORREF(CLR_MUTED));
-                let sp_brush = CreateSolidBrush(COLORREF(CLR_MUTED));
-                let op = SelectObject(hdc, sp_pen.into());
-                let ob = SelectObject(hdc, sp_brush.into());
-                let pts = [
-                    POINT { x: 2, y: cy - 2 },
-                    POINT { x: 6, y: cy - 2 },
-                    POINT { x: 10, y: cy - 6 },
-                    POINT { x: 10, y: cy + 6 },
-                    POINT { x: 6, y: cy + 2 },
-                    POINT { x: 2, y: cy + 2 },
-                ];
-                let _ = Polygon(hdc, &pts);
-                if ratio > 0.02 {
-                    let _ = MoveToEx(hdc, 13, cy - 3, None);
-                    let _ = LineTo(hdc, 14, cy);
-                    let _ = LineTo(hdc, 13, cy + 3);
+                if is_vol {
+                    let pts = [
+                        POINT { x: 2, y: cy - 2 },
+                        POINT { x: 6, y: cy - 2 },
+                        POINT { x: 10, y: cy - 6 },
+                        POINT { x: 10, y: cy + 6 },
+                        POINT { x: 6, y: cy + 2 },
+                        POINT { x: 2, y: cy + 2 },
+                    ];
+                    let _ = Polygon(hdc, &pts);
+                    if ratio > 0.02 {
+                        let _ = MoveToEx(hdc, 13, cy - 3, None);
+                        let _ = LineTo(hdc, 14, cy);
+                        let _ = LineTo(hdc, 13, cy + 3);
+                    }
+                    if ratio > 0.45 {
+                        let _ = MoveToEx(hdc, 16, cy - 5, None);
+                        let _ = LineTo(hdc, 17, cy);
+                        let _ = LineTo(hdc, 16, cy + 5);
+                    }
                 }
-                if ratio > 0.45 {
-                    let _ = MoveToEx(hdc, 16, cy - 5, None);
-                    let _ = LineTo(hdc, 17, cy);
-                    let _ = LineTo(hdc, 16, cy + 5);
+
+                let left = rc.left + if is_vol { 24 } else { 7 };
+                let right = (rc.right - 7).max(left + 4);
+                let knob_x = left + ((right - left) as f64 * ratio.clamp(0.0, 1.0)).round() as i32;
+
+                SelectObject(hdc, g.pen_track.into());
+                SelectObject(hdc, g.br_track.into());
+                let _ = RoundRect(hdc, left, cy - 3, right, cy + 3, 6, 6);
+
+                SelectObject(hdc, g.pen_accent.into());
+                SelectObject(hdc, g.br_accent.into());
+                if knob_x > left + 1 {
+                    let _ = RoundRect(hdc, left, cy - 3, knob_x, cy + 3, 6, 6);
                 }
-                SelectObject(hdc, op);
-                SelectObject(hdc, ob);
-                let _ = DeleteObject(sp_pen.into());
-                let _ = DeleteObject(sp_brush.into());
+
+                SelectObject(hdc, g.pen_text_1.into());
+                SelectObject(hdc, g.br_text.into());
+                let _ = Ellipse(hdc, knob_x - 6, cy - 6, knob_x + 6, cy + 6);
+
+                SelectObject(hdc, old_p);
+                SelectObject(hdc, old_b);
             }
-
-            let left = rc.left + if is_vol { 24 } else { 7 };
-            let right = (rc.right - 7).max(left + 4);
-            let knob_x = left + ((right - left) as f64 * ratio.clamp(0.0, 1.0)).round() as i32;
-
-            let track_pen = CreatePen(PS_SOLID, 1, COLORREF(CLR_TRACK_BG));
-            let track_brush = CreateSolidBrush(COLORREF(CLR_TRACK_BG));
-            let old_p = SelectObject(hdc, track_pen.into());
-            let old_b = SelectObject(hdc, track_brush.into());
-            let _ = RoundRect(hdc, left, cy - 3, right, cy + 3, 4, 4);
-
-            let acc = THEME.with(|t| t.get().palette.accent);
-            let fill_pen = CreatePen(PS_SOLID, 1, COLORREF(acc));
-            let fill_brush = CreateSolidBrush(COLORREF(acc));
-            SelectObject(hdc, fill_pen.into());
-            SelectObject(hdc, fill_brush.into());
-            if knob_x > left + 1 {
-                let _ = RoundRect(hdc, left, cy - 3, knob_x, cy + 3, 4, 4);
-            }
-
-            let knob_pen = CreatePen(PS_SOLID, 1, COLORREF(CLR_TEXT));
-            let knob_brush = CreateSolidBrush(COLORREF(CLR_TEXT));
-            SelectObject(hdc, knob_pen.into());
-            SelectObject(hdc, knob_brush.into());
-            let _ = Ellipse(hdc, knob_x - 6, cy - 6, knob_x + 6, cy + 6);
-
-            SelectObject(hdc, old_p);
-            SelectObject(hdc, old_b);
-            for obj in [
-                track_pen.into(),
-                track_brush.into(),
-                fill_pen.into(),
-                fill_brush.into(),
-                knob_pen.into(),
-                knob_brush.into(),
-            ] {
-                let _ = DeleteObject(obj);
-            }
-
             let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Starts or stops the marquee timer based on setting, overflow, and window visibility.
+pub unsafe fn sync_marquee_timer(hwnd: HWND) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let enabled = APP.with(|a| {
+        a.try_borrow()
+            .ok()
+            .is_some_and(|b| b.as_ref().is_some_and(|app| app.cfg.marquee_title))
+    });
+    let main_hwnd = THEME.with(|t| t.get().main_hwnd);
+    let visible = !main_hwnd.is_invalid()
+        && IsWindowVisible(main_hwnd).as_bool()
+        && !IsIconic(main_hwnd).as_bool();
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let cw = rc.right - rc.left;
+
+    MARQUEE.with(|m| {
+        let mut st = m.borrow_mut();
+        let overflow = st.text_w - cw;
+        let should_run = enabled && visible && cw > 10 && overflow >= MARQUEE_MIN_OVERFLOW;
+        let pause = marquee_pause_for_overflow(overflow + 4);
+        if should_run && !st.timer_active {
+            st.offset_px = 0;
+            st.dir = 1;
+            st.pause_ticks = pause;
+            SetTimer(Some(hwnd), MARQUEE_TIMER_ID, MARQUEE_INTERVAL_MS, None);
+            st.timer_active = true;
+        } else if !should_run {
+            let was = st.timer_active;
+            if was {
+                let _ = KillTimer(Some(hwnd), MARQUEE_TIMER_ID);
+                st.timer_active = false;
+            }
+            if st.offset_px != 0 || was {
+                st.offset_px = 0;
+                st.dir = 1;
+                st.pause_ticks = pause;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+        }
+    });
+}
+
+/// Double-buffered dark ping-pong marquee track title control (`VkMusicLiteMarquee`).
+/// - Smoothly pans left only as far as needed to reveal the hidden end (zero empty gap / zero duplicate text)
+/// - Pauses cleanly at both edges and glides back to start
+/// - Toggleable via Settings (`cfg.marquee_title`); 0% CPU when disabled, fits, or hidden/minimized.
+pub unsafe extern "system" fn marquee_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_SETTEXT => {
+            let res = DefWindowProcW(hwnd, msg, wparam, lparam);
+            let txt = get_text(hwnd);
+            let font = THEME.with(|t| t.get().font_bold);
+            MARQUEE.with(|m| {
+                let mut st = m.borrow_mut();
+                st.text_w16.clear();
+                st.text_w16.extend(OsStr::new(&txt).encode_wide());
+                st.offset_px = 0;
+                st.dir = 1;
+                st.pause_ticks = MARQUEE_PAUSE_SHORT_OFF;
+                if st.text_w16.is_empty() {
+                    st.text_w = 0;
+                } else {
+                    let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(hwnd));
+                    if !hdc.is_invalid() {
+                        let old = SelectObject(hdc, font.into());
+                        let mut sz = SIZE::default();
+                        let _ = GetTextExtentPoint32W(hdc, &st.text_w16, &mut sz);
+                        SelectObject(hdc, old);
+                        windows::Win32::Graphics::Gdi::ReleaseDC(Some(hwnd), hdc);
+                        st.text_w = sz.cx;
+                    }
+                }
+            });
+            sync_marquee_timer(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            res
+        }
+        WM_SIZE => {
+            MARQUEE.with(|m| {
+                let mut st = m.borrow_mut();
+                st.offset_px = 0;
+                st.dir = 1;
+                st.pause_ticks = MARQUEE_PAUSE_SHORT_OFF;
+            });
+            sync_marquee_timer(hwnd);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == MARQUEE_TIMER_ID => {
+            let enabled = APP.with(|a| {
+                a.try_borrow()
+                    .ok()
+                    .is_some_and(|b| b.as_ref().is_some_and(|app| app.cfg.marquee_title))
+            });
+            let main_hwnd = THEME.with(|t| t.get().main_hwnd);
+            let visible = !main_hwnd.is_invalid()
+                && IsWindowVisible(main_hwnd).as_bool()
+                && !IsIconic(main_hwnd).as_bool();
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let cw = rc.right - rc.left;
+
+            let mut need_kill = false;
+            let mut need_paint = false;
+            MARQUEE.with(|m| {
+                let mut st = m.borrow_mut();
+                let overflow = st.text_w - cw;
+                let max_off = (overflow + 4).max(0);
+                let pause = marquee_pause_for_overflow(max_off);
+                if !enabled || !visible || cw <= 10 || overflow < MARQUEE_MIN_OVERFLOW {
+                    st.offset_px = 0;
+                    st.dir = 1;
+                    st.pause_ticks = pause;
+                    st.timer_active = false;
+                    need_kill = true;
+                    need_paint = true;
+                    return;
+                }
+                if st.pause_ticks > 0 {
+                    st.pause_ticks -= 1;
+                } else {
+                    st.offset_px = (st.offset_px + st.dir).clamp(0, max_off);
+                    if st.offset_px >= max_off {
+                        st.dir = -1;
+                        st.pause_ticks = pause;
+                    } else if st.offset_px <= 0 {
+                        st.dir = 1;
+                        st.pause_ticks = pause;
+                    }
+                    need_paint = true;
+                }
+            });
+            if need_kill {
+                let _ = KillTimer(Some(hwnd), MARQUEE_TIMER_ID);
+            }
+            if need_paint {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let cw = (rc.right - rc.left).max(1);
+            let ch = (rc.bottom - rc.top).max(1);
+            let g = GDI.with(|c| c.get());
+            let font = THEME.with(|t| t.get().font_bold);
+            let marquee_on = APP.with(|a| {
+                a.try_borrow()
+                    .ok()
+                    .is_some_and(|b| b.as_ref().is_some_and(|app| app.cfg.marquee_title))
+            });
+
+            if g.initialized {
+                MARQUEE.with(|m| {
+                    let mut st = m.borrow_mut();
+                    if st.mem_dc.is_invalid() {
+                        st.mem_dc = CreateCompatibleDC(Some(hdc));
+                    }
+                    if st.buf_w != cw || st.buf_h != ch || st.mem_bmp.is_invalid() {
+                        if !st.mem_bmp.is_invalid() {
+                            let _ = DeleteObject(st.mem_bmp.into());
+                        }
+                        st.mem_bmp = CreateCompatibleBitmap(hdc, cw, ch);
+                        st.buf_w = cw;
+                        st.buf_h = ch;
+                    }
+                    let old_bmp = SelectObject(st.mem_dc, st.mem_bmp.into());
+                    let fill_rc = RECT {
+                        left: 0,
+                        top: 0,
+                        right: cw,
+                        bottom: ch,
+                    };
+                    FillRect(st.mem_dc, &fill_rc, g.br_bg);
+                    let old_font = SelectObject(st.mem_dc, font.into());
+                    SetBkMode(st.mem_dc, TRANSPARENT);
+                    SetTextColor(st.mem_dc, COLORREF(CLR_TEXT));
+
+                    if !st.text_w16.is_empty() {
+                        if st.text_w - cw < MARQUEE_MIN_OVERFLOW || !marquee_on {
+                            let mut trc = fill_rc;
+                            DrawTextW(
+                                st.mem_dc,
+                                &mut st.text_w16,
+                                &mut trc,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            );
+                        } else {
+                            let x = -st.offset_px;
+                            let mut trc = RECT {
+                                left: x,
+                                top: 0,
+                                right: x + st.text_w + 4,
+                                bottom: ch,
+                            };
+                            DrawTextW(
+                                st.mem_dc,
+                                &mut st.text_w16,
+                                &mut trc,
+                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                            );
+                        }
+                    }
+
+                    SelectObject(st.mem_dc, old_font);
+                    let _ = BitBlt(hdc, 0, 0, cw, ch, Some(st.mem_dc), 0, 0, SRCCOPY);
+                    SelectObject(st.mem_dc, old_bmp);
+                });
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let active = MARQUEE.with(|m| {
+                let mut st = m.borrow_mut();
+                let a = st.timer_active;
+                st.timer_active = false;
+                a
+            });
+            if active {
+                let _ = KillTimer(Some(hwnd), MARQUEE_TIMER_ID);
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -679,37 +1395,35 @@ pub unsafe extern "system" fn cover_wnd_proc(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
 
-            let bmp_raw = THEME.with(|t| t.get().cover_bmp);
-            if bmp_raw != 0 {
+            let theme = THEME.with(|t| t.get());
+            if theme.cover_bmp != 0 {
                 let mem = CreateCompatibleDC(Some(hdc));
                 if !mem.is_invalid() {
-                    let hbmp = HBITMAP(bmp_raw as *mut _);
+                    let hbmp = HBITMAP(theme.cover_bmp as *mut _);
                     let old = SelectObject(mem, hbmp.into());
                     let _ = BitBlt(hdc, 0, 0, 48, 48, Some(mem), 0, 0, SRCCOPY);
                     SelectObject(mem, old);
                     let _ = DeleteDC(mem);
                 }
             } else {
-                let bg = CreateSolidBrush(COLORREF(CLR_HDR_BG));
-                let pen = CreatePen(PS_SOLID, 1, COLORREF(CLR_DIVIDER));
-                let op = SelectObject(hdc, pen.into());
-                let ob = SelectObject(hdc, bg.into());
-                let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
-                SelectObject(hdc, op);
-                SelectObject(hdc, ob);
-                let _ = DeleteObject(bg.into());
-                let _ = DeleteObject(pen.into());
-
+                let g = GDI.with(|c| c.get());
+                if g.initialized {
+                    let op = SelectObject(hdc, g.pen_divider.into());
+                    let ob = SelectObject(hdc, g.br_hdr.into());
+                    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+                    SelectObject(hdc, op);
+                    SelectObject(hdc, ob);
+                }
+                let old_font = SelectObject(hdc, theme.font_normal.into());
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, COLORREF(CLR_MUTED));
-                let mut note = to_wide("♪");
-                let len = note.len().saturating_sub(1);
-                DrawTextW(
+                draw_text_cached(
                     hdc,
-                    &mut note[..len],
+                    "♪",
                     &mut rc,
                     DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                 );
+                SelectObject(hdc, old_font);
             }
 
             let _ = EndPaint(hwnd, &ps);
@@ -719,30 +1433,28 @@ pub unsafe extern "system" fn cover_wnd_proc(
     }
 }
 
-/// Draws dark rounded buttons; bottom playback buttons use crisp GDI vector icons (zero text).
+/// Draws dark rounded buttons using cached GDI handles (0 per-draw kernel GDI allocations!).
 pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized {
+        return;
+    }
     let id = dis.CtlID as usize;
     let is_pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
     let is_disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
 
-    // Subtle borderless '×' clear button seated inside dark rounded search boxes
     if id == ID_BTN_CLEAR_SEARCH || id == ID_BTN_CLEAR_QUEUE_SEARCH {
-        let bg = CreateSolidBrush(COLORREF(CLR_EDIT_BG));
-        FillRect(dis.hDC, &dis.rcItem, bg);
-        let _ = DeleteObject(bg.into());
-
+        FillRect(dis.hDC, &dis.rcItem, g.br_edit);
         let cx = (dis.rcItem.left + dis.rcItem.right) / 2;
         let cy = (dis.rcItem.top + dis.rcItem.bottom) / 2;
         let r = if id == ID_BTN_CLEAR_SEARCH { 4 } else { 3 };
-        let clr = if is_pressed { CLR_TEXT } else { CLR_MUTED };
-        let pen = CreatePen(PS_SOLID, 2, COLORREF(clr));
+        let pen = if is_pressed { g.pen_text_2 } else { g.pen_muted_2 };
         let op = SelectObject(dis.hDC, pen.into());
         let _ = MoveToEx(dis.hDC, cx - r, cy - r, None);
         let _ = LineTo(dis.hDC, cx + r + 1, cy + r + 1);
         let _ = MoveToEx(dis.hDC, cx + r, cy - r, None);
         let _ = LineTo(dis.hDC, cx - r - 1, cy + r + 1);
         SelectObject(dis.hDC, op);
-        let _ = DeleteObject(pen.into());
         return;
     }
 
@@ -767,40 +1479,39 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
             .unwrap_or((false, id == ID_BTN_SHUFFLE_ALL, false))
     });
 
-    let pal = THEME.with(|t| t.get().palette);
-    let fill_clr = if is_disabled {
-        CLR_PANEL
+    let fill_br = if is_disabled {
+        g.br_bg
     } else if is_pressed {
-        CLR_BTN_PRESS
+        g.br_btn_press
     } else if is_accent {
-        pal.btn_active
+        g.br_btn_active
     } else {
-        CLR_BTN_BG
+        g.br_btn
     };
-    let border_clr = if is_accent { pal.accent } else { CLR_BTN_BORDER };
+    let border_pen = if is_accent {
+        g.pen_accent
+    } else {
+        g.pen_btn_border
+    };
     let fg_clr = if is_disabled { CLR_MUTED } else { CLR_TEXT };
+    let ipen = if is_disabled { g.pen_muted_2 } else { g.pen_text_2 };
+    let ipen1 = if is_disabled { g.pen_muted_1 } else { g.pen_text_1 };
+    let ibrush = if is_disabled { g.br_muted } else { g.br_text };
 
-    let bg = CreateSolidBrush(COLORREF(CLR_BG));
-    FillRect(dis.hDC, &dis.rcItem, bg);
-    let _ = DeleteObject(bg.into());
-
-    let pen = CreatePen(PS_SOLID, 1, COLORREF(border_clr));
-    let brush = CreateSolidBrush(COLORREF(fill_clr));
-    let old_p = SelectObject(dis.hDC, pen.into());
-    let old_b = SelectObject(dis.hDC, brush.into());
+    FillRect(dis.hDC, &dis.rcItem, g.br_bg);
+    let old_p = SelectObject(dis.hDC, border_pen.into());
+    let old_b = SelectObject(dis.hDC, fill_br.into());
     let _ = RoundRect(
         dis.hDC,
         dis.rcItem.left,
         dis.rcItem.top,
         dis.rcItem.right,
         dis.rcItem.bottom,
-        6,
-        6,
+        8,
+        8,
     );
     SelectObject(dis.hDC, old_p);
     SelectObject(dis.hDC, old_b);
-    let _ = DeleteObject(pen.into());
-    let _ = DeleteObject(brush.into());
 
     let cx = (dis.rcItem.left + dis.rcItem.right) / 2;
     let cy = (dis.rcItem.top + dis.rcItem.bottom) / 2;
@@ -813,9 +1524,6 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
         | ID_BTN_REPEAT
         | ID_BTN_LIB_ACTION
         | ID_BTN_ACCOUNT => {
-            let ipen = CreatePen(PS_SOLID, 2, COLORREF(fg_clr));
-            let ipen1 = CreatePen(PS_SOLID, 1, COLORREF(fg_clr));
-            let ibrush = CreateSolidBrush(COLORREF(fg_clr));
             let op = SelectObject(dis.hDC, ipen1.into());
             let ob = SelectObject(dis.hDC, ibrush.into());
 
@@ -946,9 +1654,8 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
                     let _ = LineTo(dis.hDC, cx, cy - 2);
                 }
                 ID_BTN_ACCOUNT => {
-                    // Crisp centered vector gear (settings) icon
                     let tooth_r = 7.0f32;
-                    let inner_r = 4.6f32;
+                    let ir = 5;
                     for i in 0..8 {
                         let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
                         let tx = cx + (ang.cos() * tooth_r).round() as i32;
@@ -964,21 +1671,12 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
                             ibrush,
                         );
                     }
-                    let ring_pen = CreatePen(PS_SOLID, 2, COLORREF(fg_clr));
-                    let ring_fill = CreateSolidBrush(COLORREF(fill_clr));
-                    let rop = SelectObject(dis.hDC, ring_pen.into());
-                    let rob = SelectObject(dis.hDC, ring_fill.into());
-                    let ir = inner_r.round() as i32;
+                    SelectObject(dis.hDC, ipen.into());
+                    SelectObject(dis.hDC, fill_br.into());
                     let _ = Ellipse(dis.hDC, cx - ir, cy - ir, cx + ir + 1, cy + ir + 1);
-                    SelectObject(dis.hDC, rop);
-                    SelectObject(dis.hDC, rob);
-                    let _ = DeleteObject(ring_pen.into());
-                    let _ = DeleteObject(ring_fill.into());
                 }
                 ID_BTN_LIB_ACTION => {
                     if cur_in_lib {
-                        // Crisp mathematically centered trash can (delete from Моя музыка)
-                        // Lid bar
                         FillRect(
                             dis.hDC,
                             &RECT {
@@ -989,7 +1687,6 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
                             },
                             ibrush,
                         );
-                        // Lid handle
                         FillRect(
                             dis.hDC,
                             &RECT {
@@ -1000,7 +1697,6 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
                             },
                             ibrush,
                         );
-                        // Can body (symmetric left/right/bottom walls + center stripe)
                         FillRect(
                             dis.hDC,
                             &RECT {
@@ -1042,7 +1738,6 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
                             ibrush,
                         );
                     } else {
-                        // Crisp mathematically centered '+' icon (exact 2px bars around (cx, cy))
                         FillRect(
                             dis.hDC,
                             &RECT {
@@ -1070,20 +1765,15 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
 
             SelectObject(dis.hDC, op);
             SelectObject(dis.hDC, ob);
-            let _ = DeleteObject(ipen.into());
-            let _ = DeleteObject(ipen1.into());
-            let _ = DeleteObject(ibrush.into());
         }
         _ => {
             let txt = get_text(dis.hwndItem);
-            let mut wtxt = to_wide(&txt);
-            let len = wtxt.len().saturating_sub(1);
             SetBkMode(dis.hDC, TRANSPARENT);
             SetTextColor(dis.hDC, COLORREF(fg_clr));
             let mut rc = dis.rcItem;
-            DrawTextW(
+            draw_text_cached(
                 dis.hDC,
-                &mut wtxt[..len],
+                &txt,
                 &mut rc,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );

@@ -1,9 +1,9 @@
 //! Minimal-RAM native Windows WASAPI audio engine (`symphonia` MP3/AAC + `cpal`).
 //! - Shared keep-alive HTTP connection pools (reuses TLS sessions across tracks for instant start)
-//! - Generation-guarded PCM queue (old track samples can never leak into a newly switched track)
-//! - Dedicated short-lived thread per track (a stalled CDN socket can never block future tracks)
-//! - Lazy 3-second PCM ring buffer (~1.1 MB max in RAM, 0 bytes written to disk, shrinks on stop)
-//! - `stream_eof` guarantee (never stalls at track end, always fires `TrackEnded` cleanly)
+//! - Generation + seek-epoch guarded fixed-cap PCM queue (~1.0 MB max in RAM, 0 bytes on disk)
+//! - Bounded 256 KB sliding HTTP Range source for direct MP3/AAC streams (never caches full file in RAM)
+//! - Condvar-driven backpressure (zero idle busy-polling, <1 ms seek wakeup even while paused)
+//! - In-loop `stream_eof` drain (seeking during the final 3 seconds works seamlessly without skipping)
 
 use crate::hls::{decrypt_aes128_cbc_smart, demux_ts_audio, parse_m3u8, AudioCodecHint, HlsPlaylist};
 use crate::vk_api::{build_segment_http_agent, build_streaming_http_agent, DESKTOP_UA};
@@ -12,10 +12,10 @@ use cpal::{BufferSize, SampleFormat, Stream, StreamConfig};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
-use symphonia::core::audio::SampleBuffer;
+use symphonia::core::audio::{SampleBuffer, SignalSpec};
 use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
@@ -25,6 +25,13 @@ use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
 const BUFFER_SECONDS: usize = 3;
+/// Exact power-of-2 cap: 262,144 f32s = 1.0 MB flat (never doubles to 2-8 MB on 48/96/192 kHz DACs!).
+const MAX_PCM_CAPACITY: usize = 262_144;
+const DIRECT_WINDOW_MAX: usize = 256 * 1024;
+const DIRECT_LOOKBACK_KEEP: usize = 64 * 1024;
+const MAX_M3U8_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SEG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_KEY_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
@@ -32,19 +39,24 @@ pub enum PlayerEvent {
     TrackError(u64, String),
 }
 
-#[derive(Clone)]
 enum PrefetchedAudio {
     Hls {
         url: String,
         playlist: HlsPlaylist,
         first_seg_bytes: Vec<u8>,
-        keys: HashMap<String, Vec<u8>>,
+        keys: HashMap<Arc<str>, Vec<u8>>,
     },
     DirectPrefix {
         url: String,
         prefix_bytes: Vec<u8>,
         total_len: Option<u64>,
     },
+}
+
+#[derive(Default)]
+struct PrefetchSlot {
+    item: Option<PrefetchedAudio>,
+    in_flight_url: Option<String>,
 }
 
 pub struct AudioSharedState {
@@ -54,7 +66,9 @@ pub struct AudioSharedState {
     pub position_ms: AtomicU64,
     pub duration_ms: AtomicU64,
     pub generation: AtomicU64,
+    pub seek_epoch: AtomicU64,
     pub pending_seek_ms: AtomicU64,
+    pub device_lost: AtomicBool,
 }
 
 impl AudioSharedState {
@@ -67,14 +81,19 @@ impl AudioSharedState {
             .store(v.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
-    fn take_seek(&self) -> Option<f64> {
+    fn take_seek(&self) -> Option<(f64, u64)> {
         let ms = self.pending_seek_ms.swap(u64::MAX, Ordering::SeqCst);
-        (ms != u64::MAX).then_some(ms as f64 / 1000.0)
+        if ms != u64::MAX {
+            Some((ms as f64 / 1000.0, self.seek_epoch.load(Ordering::SeqCst)))
+        } else {
+            None
+        }
     }
 }
 
 struct PcmQueue {
     generation: u64,
+    seek_epoch: u64,
     samples: VecDeque<f32>,
     played_frames: u64,
     base_ms: u64,
@@ -86,11 +105,15 @@ struct PcmQueue {
 }
 
 impl PcmQueue {
-    fn reset_for_generation(&mut self, gen: u64, shrink: bool) {
+    fn reset_for_generation(&mut self, gen: u64, epoch: u64, shrink: bool) {
         self.generation = gen;
+        self.seek_epoch = epoch;
         self.samples.clear();
         if shrink {
             self.samples.shrink_to(0);
+        } else if self.samples.capacity() < MAX_PCM_CAPACITY - 1 {
+            // Pre-allocate outside the audio push path so `push()` NEVER reallocates under lock!
+            self.samples.reserve_exact(MAX_PCM_CAPACITY - 1);
         }
         self.played_frames = 0;
         self.base_ms = 0;
@@ -100,10 +123,18 @@ impl PcmQueue {
     }
 }
 
-struct ProgressiveHttpSource {
+#[inline]
+fn max_buffered_samples(device_sr: u32) -> usize {
+    ((device_sr as usize) * 2 * BUFFER_SECONDS).min(MAX_PCM_CAPACITY - 8192)
+}
+
+/// Bounded 256 KB sliding-window HTTP source with HTTP `Range` seeking.
+/// Keeps RAM usage strictly ≤256 KB even for 15 MB MP3s or 200 MB 1-hour mixes.
+struct BoundedHttpSource {
     reader: Option<Box<dyn Read + Send + Sync>>,
-    buf: Vec<u8>,
-    pos: usize,
+    window: Vec<u8>,
+    win_start: u64,
+    pos: u64,
     eof: bool,
     content_len: Option<u64>,
     state: Arc<AudioSharedState>,
@@ -112,7 +143,7 @@ struct ProgressiveHttpSource {
     reconnects_left: u8,
 }
 
-impl ProgressiveHttpSource {
+impl BoundedHttpSource {
     fn from_reader(
         reader: Box<dyn Read + Send + Sync>,
         content_len: Option<u64>,
@@ -125,7 +156,8 @@ impl ProgressiveHttpSource {
     ) -> Self {
         Self {
             reader: Some(reader),
-            buf: Vec::with_capacity(64 * 1024),
+            window: Vec::with_capacity(64 * 1024),
+            win_start: 0,
             pos: 0,
             eof: false,
             content_len,
@@ -149,7 +181,8 @@ impl ProgressiveHttpSource {
         let complete = total_len.is_some_and(|t| prefix.len() as u64 >= t);
         Self {
             reader: None,
-            buf: prefix,
+            window: prefix,
+            win_start: 0,
             pos: 0,
             eof: complete,
             content_len: total_len,
@@ -160,18 +193,30 @@ impl ProgressiveHttpSource {
         }
     }
 
-    fn ensure_reader(&mut self) -> io::Result<()> {
-        if self.reader.is_some() || self.eof {
-            return Ok(());
+    #[inline]
+    fn win_end(&self) -> u64 {
+        self.win_start + self.window.len() as u64
+    }
+
+    fn compact_window(&mut self) {
+        let consumed = self.pos.saturating_sub(self.win_start) as usize;
+        if self.window.len() > DIRECT_WINDOW_MAX && consumed > DIRECT_LOOKBACK_KEEP {
+            let drop_n = consumed - DIRECT_LOOKBACK_KEEP;
+            self.window.drain(..drop_n);
+            self.win_start += drop_n as u64;
         }
+    }
+
+    fn open_at(&mut self, offset: u64) -> io::Result<()> {
         let (ref agent, ref url, ref cookie, ref ua) = self.source_info;
-        let start = self.buf.len();
         let mut req = agent
             .get(url)
             .header("User-Agent", ua)
             .header("Referer", "https://vk.ru/")
-            .header("Origin", "https://vk.ru")
-            .header("Range", &format!("bytes={start}-"));
+            .header("Origin", "https://vk.ru");
+        if offset > 0 {
+            req = req.header("Range", &format!("bytes={offset}-"));
+        }
         if !cookie.is_empty() && url.contains("vk.") {
             req = req.header("Cookie", cookie);
         }
@@ -181,11 +226,18 @@ impl ProgressiveHttpSource {
         match resp.status().as_u16() {
             206 => {
                 self.reader = Some(Box::new(resp.into_body().into_reader()));
+                self.eof = false;
                 Ok(())
             }
             200 => {
                 let mut r = resp.into_body().into_reader();
-                let mut skip = start;
+                if offset > 2 * 1024 * 1024 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "Server does not support HTTP Range seek",
+                    ));
+                }
+                let mut skip = offset as usize;
                 let mut discard = [0u8; 16384];
                 while skip > 0 {
                     if self.state.generation.load(Ordering::Relaxed) != self.generation {
@@ -195,15 +247,18 @@ impl ProgressiveHttpSource {
                     let n = r.read(&mut discard[..to_read])?;
                     if n == 0 {
                         self.eof = true;
+                        self.reader = None;
                         return Ok(());
                     }
                     skip -= n;
                 }
                 self.reader = Some(Box::new(r));
+                self.eof = false;
                 Ok(())
             }
             416 => {
                 self.eof = true;
+                self.reader = None;
                 Ok(())
             }
             status => Err(io::Error::new(
@@ -213,13 +268,22 @@ impl ProgressiveHttpSource {
         }
     }
 
-    fn fill_until(&mut self, target_len: usize) -> io::Result<()> {
-        if self.buf.len() >= target_len || self.eof {
+    fn ensure_reader(&mut self) -> io::Result<()> {
+        if self.reader.is_some() || self.eof {
+            return Ok(());
+        }
+        let next_off = self.win_end();
+        self.open_at(next_off)
+    }
+
+    fn fill_more(&mut self, want_bytes: usize) -> io::Result<()> {
+        if self.eof {
             return Ok(());
         }
         self.ensure_reader()?;
+        let target_end = self.pos + want_bytes as u64;
         let mut chunk = [0u8; 16384];
-        while self.buf.len() < target_len && !self.eof {
+        while self.win_end() < target_end && !self.eof {
             if self.state.generation.load(Ordering::Relaxed) != self.generation {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
             }
@@ -234,7 +298,7 @@ impl ProgressiveHttpSource {
                 Ok(0) => {
                     let premature = self
                         .content_len
-                        .is_some_and(|tot| (self.buf.len() as u64) + 1024 < tot);
+                        .is_some_and(|tot| self.win_end() + 1024 < tot);
                     if premature && self.reconnects_left > 0 {
                         self.reconnects_left -= 1;
                         self.reader = None;
@@ -244,10 +308,12 @@ impl ProgressiveHttpSource {
                     self.eof = true;
                     break;
                 }
-                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    self.window.extend_from_slice(&chunk[..n]);
+                }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    if self.reconnects_left > 0 && !self.buf.is_empty() {
+                    if self.reconnects_left > 0 && self.win_end() > 0 {
                         self.reconnects_left -= 1;
                         self.reader = None;
                         thread::sleep(Duration::from_millis(150));
@@ -263,26 +329,28 @@ impl ProgressiveHttpSource {
     }
 }
 
-impl Read for ProgressiveHttpSource {
+impl Read for BoundedHttpSource {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         if out.is_empty() {
             return Ok(0);
         }
-        if self.pos >= self.buf.len() && !self.eof {
-            self.fill_until(self.pos + out.len().min(32768))?;
+        if self.pos >= self.win_end() && !self.eof {
+            self.fill_more(out.len().min(32768))?;
         }
-        let avail = self.buf.len().saturating_sub(self.pos);
+        let off = self.pos.saturating_sub(self.win_start) as usize;
+        let avail = self.window.len().saturating_sub(off);
         if avail == 0 {
             return Ok(0);
         }
         let n = avail.min(out.len());
-        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
-        self.pos += n;
+        out[..n].copy_from_slice(&self.window[off..off + n]);
+        self.pos += n as u64;
+        self.compact_window();
         Ok(n)
     }
 }
 
-impl Seek for ProgressiveHttpSource {
+impl Seek for BoundedHttpSource {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let target: i64 = match pos {
             SeekFrom::Start(n) => n as i64,
@@ -291,23 +359,11 @@ impl Seek for ProgressiveHttpSource {
                 if let Some(len) = self.content_len {
                     len as i64 + d
                 } else {
-                    self.ensure_reader()?;
-                    let mut chunk = [0u8; 32768];
-                    while !self.eof {
-                        if self.state.generation.load(Ordering::Relaxed) != self.generation {
-                            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-                        }
-                        if let Some(ref mut r) = self.reader {
-                            match r.read(&mut chunk) {
-                                Ok(0) => self.eof = true,
-                                Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
-                                Err(e) => return Err(e),
-                            }
-                        } else {
-                            self.eof = true;
-                        }
-                    }
-                    self.buf.len() as i64 + d
+                    // Never download an unknown-length stream to EOF just to probe ID3v1!
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        "SeekFrom::End unavailable without Content-Length",
+                    ));
                 }
             }
         };
@@ -315,23 +371,76 @@ impl Seek for ProgressiveHttpSource {
         if target < 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
         }
-        let target_usize = target as usize;
-        if target_usize > self.buf.len() && !self.eof {
-            self.fill_until(target_usize)?;
+        let mut target_u64 = target as u64;
+        if let Some(len) = self.content_len {
+            target_u64 = target_u64.min(len);
         }
-        self.pos = target_usize.min(self.buf.len());
-        Ok(self.pos as u64)
+
+        // Fast path: target is already inside our sliding window
+        if target_u64 >= self.win_start && target_u64 <= self.win_end() {
+            self.pos = target_u64;
+            return Ok(self.pos);
+        }
+
+        // Small forward skip (<= 64 KB): just read forward instead of opening a new TCP/TLS request
+        if target_u64 > self.win_end() && target_u64 - self.win_end() <= 64 * 1024 && !self.eof {
+            let need = (target_u64 - self.pos) as usize;
+            self.fill_more(need)?;
+            self.pos = target_u64.min(self.win_end());
+            self.compact_window();
+            return Ok(self.pos);
+        }
+
+        // Otherwise jump cleanly via HTTP Range request, keeping memory flat at ≤256 KB
+        self.reader = None;
+        self.window.clear();
+        self.win_start = target_u64;
+        self.pos = target_u64;
+        self.eof = false;
+        self.open_at(target_u64)?;
+        Ok(self.pos)
     }
 }
 
-impl MediaSource for ProgressiveHttpSource {
+impl MediaSource for BoundedHttpSource {
     fn is_seekable(&self) -> bool {
-        true
+        self.content_len.is_some()
     }
 
     fn byte_len(&self) -> Option<u64> {
         self.content_len
-            .or_else(|| self.eof.then_some(self.buf.len() as u64))
+    }
+}
+
+/// Reallocates Symphonia's `SampleBuffer` whenever packet capacity or channel/rate spec changes,
+/// preventing `copy_interleaved_ref` panics (`panic = "abort"`) on VBR / HE-AAC / format shifts.
+struct SafeSampleBuf {
+    buf: Option<SampleBuffer<f32>>,
+    spec: Option<SignalSpec>,
+    cap_frames: usize,
+}
+
+impl SafeSampleBuf {
+    fn new() -> Self {
+        Self {
+            buf: None,
+            spec: None,
+            cap_frames: 0,
+        }
+    }
+
+    fn copy_from(&mut self, decoded: symphonia::core::audio::AudioBufferRef<'_>) -> (&[f32], usize, u32) {
+        let spec = *decoded.spec();
+        let ch = spec.channels.count().max(1);
+        let cap = decoded.capacity();
+        if self.buf.is_none() || self.spec != Some(spec) || cap > self.cap_frames {
+            self.buf = Some(SampleBuffer::<f32>::new(cap as u64, spec));
+            self.spec = Some(spec);
+            self.cap_frames = cap;
+        }
+        let buf = self.buf.as_mut().expect("sample buf initialized");
+        buf.copy_interleaved_ref(decoded);
+        (buf.samples(), ch, spec.rate)
     }
 }
 
@@ -375,17 +484,20 @@ impl StereoResampler {
         }
     }
 
+    /// Pushes resampled stereo samples into `pcm`, guarding both `generation` AND `seek_epoch`
+    /// so stale pre-seek packets can never leak after a user seeks.
     fn push(
         &mut self,
         interleaved: &[f32],
         channels: usize,
         src_sr: u32,
         generation: u64,
+        seek_epoch: u64,
         pcm: &Mutex<PcmQueue>,
-    ) -> bool {
+    ) -> PushResult {
         let frames = interleaved.len() / channels.max(1);
         if frames == 0 || src_sr == 0 {
-            return true;
+            return PushResult::Ok;
         }
         if self.src_sr != src_sr {
             self.src_sr = src_sr;
@@ -460,19 +572,30 @@ impl StereoResampler {
         if !self.scratch.is_empty() {
             if let Ok(mut q) = pcm.lock() {
                 if q.generation != generation {
-                    return false;
+                    return PushResult::Cancelled;
+                }
+                if q.seek_epoch != seek_epoch {
+                    return PushResult::StaleSeek;
                 }
                 q.samples.extend(self.scratch.iter().copied());
             }
         }
-        true
+        PushResult::Ok
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PushResult {
+    Ok,
+    StaleSeek,
+    Cancelled,
 }
 
 pub struct AudioEngine {
     pub state: Arc<AudioSharedState>,
     pcm: Arc<Mutex<PcmQueue>>,
-    prefetch: Arc<Mutex<Option<PrefetchedAudio>>>,
+    wake: Arc<Condvar>,
+    prefetch: Arc<Mutex<PrefetchSlot>>,
     stream_agent: ureq::Agent,
     segment_agent: ureq::Agent,
     device_sr: u32,
@@ -492,11 +615,14 @@ impl AudioEngine {
             position_ms: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
             generation: AtomicU64::new(0),
+            seek_epoch: AtomicU64::new(0),
             pending_seek_ms: AtomicU64::new(u64::MAX),
+            device_lost: AtomicBool::new(false),
         });
 
         let pcm = Arc::new(Mutex::new(PcmQueue {
             generation: 0,
+            seek_epoch: 0,
             samples: VecDeque::new(),
             played_frames: 0,
             base_ms: 0,
@@ -506,13 +632,15 @@ impl AudioEngine {
             last_l: 0.0,
             last_r: 0.0,
         }));
+        let wake = Arc::new(Condvar::new());
 
-        let (stream, device_sr) = start_output_stream(state.clone(), pcm.clone())?;
+        let (stream, device_sr) = start_output_stream(state.clone(), pcm.clone(), wake.clone())?;
 
         Ok(Self {
             state,
             pcm,
-            prefetch: Arc::new(Mutex::new(None)),
+            wake,
+            prefetch: Arc::new(Mutex::new(PrefetchSlot::default())),
             stream_agent: build_streaming_http_agent(),
             segment_agent: build_segment_http_agent(),
             device_sr,
@@ -529,6 +657,7 @@ impl AudioEngine {
         duration_hint_sec: u32,
     ) -> u64 {
         let gen = self.state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch = self.state.seek_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.state.pending_seek_ms.store(u64::MAX, Ordering::SeqCst);
         self.state.is_paused.store(false, Ordering::SeqCst);
         self.state.is_playing.store(true, Ordering::SeqCst);
@@ -538,11 +667,13 @@ impl AudioEngine {
             .store(duration_hint_sec as u64 * 1000, Ordering::SeqCst);
 
         if let Ok(mut q) = self.pcm.lock() {
-            q.reset_for_generation(gen, false);
+            q.reset_for_generation(gen, epoch, false);
         }
+        self.wake.notify_all();
 
         let state = self.state.clone();
         let pcm = self.pcm.clone();
+        let wake = self.wake.clone();
         let prefetch = self.prefetch.clone();
         let stream_agent = self.stream_agent.clone();
         let segment_agent = self.segment_agent.clone();
@@ -558,8 +689,10 @@ impl AudioEngine {
                     user_agent,
                     duration_hint_sec,
                     gen,
+                    epoch,
                     state,
                     pcm,
+                    wake,
                     prefetch,
                     stream_agent,
                     segment_agent,
@@ -572,14 +705,18 @@ impl AudioEngine {
     }
 
     pub fn prefetch_next(&self, url: String, cookie_header: String, user_agent: String) {
-        if let Ok(guard) = self.prefetch.lock() {
-            let already = guard.as_ref().is_some_and(|p| match p {
+        if let Ok(mut guard) = self.prefetch.lock() {
+            let already_ready = guard.item.as_ref().is_some_and(|p| match p {
                 PrefetchedAudio::Hls { url: u, .. }
                 | PrefetchedAudio::DirectPrefix { url: u, .. } => u == &url,
             });
-            if already {
+            let already_in_flight = guard.in_flight_url.as_deref() == Some(url.as_str());
+            if already_ready || already_in_flight {
                 return;
             }
+            guard.in_flight_url = Some(url.clone());
+        } else {
+            return;
         }
 
         let slot = self.prefetch.clone();
@@ -587,25 +724,29 @@ impl AudioEngine {
         let state = self.state.clone();
         let gen = self.state.generation.load(Ordering::Relaxed);
         thread::spawn(move || {
-            if state.generation.load(Ordering::Relaxed) != gen {
-                return;
-            }
-            let ua = if user_agent.is_empty() {
-                DESKTOP_UA
+            let fetched = if state.generation.load(Ordering::Relaxed) == gen {
+                let ua = if user_agent.is_empty() {
+                    DESKTOP_UA
+                } else {
+                    user_agent.as_str()
+                };
+                if url.contains(".m3u8") {
+                    prefetch_hls_first_segment(&agent, &url, &cookie_header, ua, &state, gen)
+                } else {
+                    prefetch_direct_prefix(&agent, &url, &cookie_header, ua)
+                }
             } else {
-                user_agent.as_str()
+                None
             };
-            let fetched = if url.contains(".m3u8") {
-                prefetch_hls_first_segment(&agent, &url, &cookie_header, ua)
-            } else {
-                prefetch_direct_prefix(&agent, &url, &cookie_header, ua)
-            };
-            if state.generation.load(Ordering::Relaxed) != gen {
-                return;
-            }
-            if let Some(item) = fetched {
-                if let Ok(mut guard) = slot.lock() {
-                    *guard = Some(item);
+
+            if let Ok(mut guard) = slot.lock() {
+                if guard.in_flight_url.as_deref() == Some(url.as_str()) {
+                    guard.in_flight_url = None;
+                }
+                if state.generation.load(Ordering::Relaxed) == gen {
+                    if let Some(item) = fetched {
+                        guard.item = Some(item);
+                    }
                 }
             }
         });
@@ -621,17 +762,20 @@ impl AudioEngine {
                 q.fade_in = 0.0;
             }
         }
+        self.wake.notify_all();
         !was_paused
     }
 
     pub fn seek(&self, seconds: f64) {
-        if !self.state.is_playing.load(Ordering::Relaxed) {
+        if !self.state.is_playing.load(Ordering::Relaxed) || !seconds.is_finite() {
             return;
         }
-        let ms = (seconds.max(0.0) * 1000.0) as u64;
+        let ms = (seconds.max(0.0) * 1000.0).min((u64::MAX - 1) as f64) as u64;
+        let epoch = self.state.seek_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.state.position_ms.store(ms, Ordering::SeqCst);
         self.state.pending_seek_ms.store(ms, Ordering::SeqCst);
         if let Ok(mut q) = self.pcm.lock() {
+            q.seek_epoch = epoch;
             q.samples.clear();
             q.played_frames = 0;
             q.base_ms = ms;
@@ -639,20 +783,24 @@ impl AudioEngine {
             q.stream_eof = false;
             q.fade_in = 0.0;
         }
+        self.wake.notify_all();
     }
 
     pub fn stop(&self) {
         let gen = self.state.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let epoch = self.state.seek_epoch.fetch_add(1, Ordering::SeqCst) + 1;
         self.state.pending_seek_ms.store(u64::MAX, Ordering::SeqCst);
         self.state.is_playing.store(false, Ordering::SeqCst);
         self.state.is_paused.store(false, Ordering::SeqCst);
         self.state.position_ms.store(0, Ordering::SeqCst);
         if let Ok(mut q) = self.pcm.lock() {
-            q.reset_for_generation(gen, true);
+            q.reset_for_generation(gen, epoch, true);
         }
         if let Ok(mut pre) = self.prefetch.lock() {
-            *pre = None;
+            pre.item = None;
+            pre.in_flight_url = None;
         }
+        self.wake.notify_all();
     }
 
     pub fn set_volume(&self, v: f32) {
@@ -667,9 +815,11 @@ fn run_single_track(
     user_agent: String,
     duration_hint_sec: u32,
     generation: u64,
+    initial_epoch: u64,
     state: Arc<AudioSharedState>,
     pcm: Arc<Mutex<PcmQueue>>,
-    prefetch: Arc<Mutex<Option<PrefetchedAudio>>>,
+    wake: Arc<Condvar>,
+    prefetch: Arc<Mutex<PrefetchSlot>>,
     stream_agent: ureq::Agent,
     segment_agent: ureq::Agent,
     device_sr: u32,
@@ -685,12 +835,14 @@ fn run_single_track(
         user_agent.as_str()
     };
 
+    // Always drop mismatched prefetched audio immediately instead of leaking 200-500 KB in RAM
     let pre = prefetch.lock().ok().and_then(|mut g| {
-        let matches = g.as_ref().is_some_and(|p| match p {
+        let taken = g.item.take()?;
+        let matches = match &taken {
             PrefetchedAudio::Hls { url: u, .. }
             | PrefetchedAudio::DirectPrefix { url: u, .. } => u == &url,
-        });
-        matches.then(|| g.take()).flatten()
+        };
+        matches.then_some(taken)
     });
 
     let res = if url.contains(".m3u8") {
@@ -701,9 +853,11 @@ fn run_single_track(
             ua,
             duration_hint_sec,
             generation,
+            initial_epoch,
             pre,
             &state,
             &pcm,
+            &wake,
             device_sr,
         )
     } else {
@@ -714,40 +868,26 @@ fn run_single_track(
             ua,
             duration_hint_sec,
             generation,
+            initial_epoch,
             pre,
             &state,
             &pcm,
+            &wake,
             device_sr,
         )
     };
 
     match res {
         Ok(true) => {
-            if let Ok(mut q) = pcm.lock() {
-                if q.generation == generation {
-                    q.stream_eof = true;
-                    q.priming = false;
-                }
-            }
-            while state.generation.load(Ordering::SeqCst) == generation {
-                let remaining = pcm
-                    .lock()
-                    .map(|q| {
-                        if q.generation == generation {
-                            q.samples.len()
-                        } else {
-                            0
-                        }
-                    })
-                    .unwrap_or(0);
-                if remaining < 2 {
-                    if state.generation.load(Ordering::SeqCst) == generation {
-                        state.is_playing.store(false, Ordering::SeqCst);
-                        on_event(PlayerEvent::TrackEnded(generation));
+            if state.generation.load(Ordering::SeqCst) == generation {
+                if let Ok(mut q) = pcm.lock() {
+                    if q.generation == generation {
+                        q.samples.clear();
+                        q.samples.shrink_to(0);
                     }
-                    break;
                 }
-                thread::sleep(Duration::from_millis(35));
+                state.is_playing.store(false, Ordering::SeqCst);
+                on_event(PlayerEvent::TrackEnded(generation));
             }
         }
         Ok(false) => {}
@@ -760,25 +900,70 @@ fn run_single_track(
     }
 }
 
+/// Waits cleanly for `PcmQueue` to drain at track end while remaining 100% responsive to late seeks!
+enum DrainOutcome {
+    Finished,
+    Cancelled,
+    Seeked(f64, u64),
+}
+
+fn drain_pcm_or_seek(
+    generation: u64,
+    state: &AudioSharedState,
+    pcm: &Mutex<PcmQueue>,
+    wake: &Condvar,
+) -> Result<DrainOutcome, String> {
+    if let Ok(mut q) = pcm.lock() {
+        if q.generation == generation {
+            q.stream_eof = true;
+            q.priming = false;
+        }
+    }
+    while state.generation.load(Ordering::SeqCst) == generation {
+        if state.device_lost.load(Ordering::Relaxed) {
+            return Err("Аудиоустройство отключено.".to_string());
+        }
+        if let Some((target, epoch)) = state.take_seek() {
+            return Ok(DrainOutcome::Seeked(target, epoch));
+        }
+        let Ok(guard) = pcm.lock() else {
+            return Ok(DrainOutcome::Cancelled);
+        };
+        if guard.generation != generation {
+            return Ok(DrainOutcome::Cancelled);
+        }
+        if guard.samples.len() < 2 {
+            return Ok(DrainOutcome::Finished);
+        }
+        let _ = wake.wait_timeout(guard, Duration::from_millis(80));
+    }
+    Ok(DrainOutcome::Cancelled)
+}
+
 fn prefetch_hls_first_segment(
     agent: &ureq::Agent,
     url: &str,
     cookie: &str,
     ua: &str,
+    state: &AudioSharedState,
+    gen: u64,
 ) -> Option<PrefetchedAudio> {
     let mut pl_url = url.to_string();
-    let text = fetch_text_with_retry(agent, &pl_url, cookie, ua).ok()?;
+    let text = fetch_text_with_retry(agent, &pl_url, cookie, ua, state, gen).ok()?;
     let mut playlist = parse_m3u8(&pl_url, &text).ok()?;
     if let Some(variant) = playlist.variant_url.take() {
         pl_url = variant;
-        let text2 = fetch_text_with_retry(agent, &pl_url, cookie, ua).ok()?;
+        let text2 = fetch_text_with_retry(agent, &pl_url, cookie, ua, state, gen).ok()?;
         playlist = parse_m3u8(&pl_url, &text2).ok()?;
     }
     let first = playlist.segments.first()?;
-    let seg_bytes = fetch_bytes_with_retry(agent, &first.url, cookie, ua).ok()?;
-    let mut keys = HashMap::new();
+    let seg_bytes =
+        fetch_bytes_with_retry(agent, &first.url, cookie, ua, MAX_SEG_BYTES, state, gen).ok()?;
+    let mut keys: HashMap<Arc<str>, Vec<u8>> = HashMap::new();
     if let Some(ref key_uri) = first.key_uri {
-        if let Ok(k) = fetch_bytes_with_retry(agent, key_uri, cookie, ua) {
+        if let Ok(k) =
+            fetch_bytes_with_retry(agent, key_uri, cookie, ua, MAX_KEY_BYTES, state, gen)
+        {
             keys.insert(key_uri.clone(), k);
         }
     }
@@ -844,6 +1029,7 @@ fn prefetch_direct_prefix(
 fn start_output_stream(
     state: Arc<AudioSharedState>,
     pcm: Arc<Mutex<PcmQueue>>,
+    wake: Arc<Condvar>,
 ) -> Result<(Stream, u32), String> {
     let host = cpal::default_host();
     let device = host
@@ -859,13 +1045,18 @@ fn start_output_stream(
     let mut config: StreamConfig = supported.into();
     config.buffer_size = BufferSize::Default;
 
-    let err_fn = |_| {};
+    let err_state = state.clone();
+    let err_wake = wake.clone();
+    let err_fn = move |_| {
+        err_state.device_lost.store(true, Ordering::Relaxed);
+        err_wake.notify_all();
+    };
     let stream = match sample_format {
         SampleFormat::F32 => device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _| {
-                    fill_output(data, channels, sample_rate, &state, &pcm, 0.0, |v| v);
+                    fill_output(data, channels, sample_rate, &state, &pcm, &wake, 0.0, |v| v);
                 },
                 err_fn,
                 None,
@@ -875,7 +1066,7 @@ fn start_output_stream(
             .build_output_stream(
                 &config,
                 move |data: &mut [i16], _| {
-                    fill_output(data, channels, sample_rate, &state, &pcm, 0, |v| {
+                    fill_output(data, channels, sample_rate, &state, &pcm, &wake, 0, |v| {
                         (v.clamp(-1.0, 1.0) * 32767.0) as i16
                     });
                 },
@@ -887,9 +1078,16 @@ fn start_output_stream(
             .build_output_stream(
                 &config,
                 move |data: &mut [u16], _| {
-                    fill_output(data, channels, sample_rate, &state, &pcm, 32768, |v| {
-                        ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16
-                    });
+                    fill_output(
+                        data,
+                        channels,
+                        sample_rate,
+                        &state,
+                        &pcm,
+                        &wake,
+                        32768,
+                        |v| ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16,
+                    );
                 },
                 err_fn,
                 None,
@@ -951,12 +1149,14 @@ fn next_output_frame(q: &mut PcmQueue, active: bool, vol: f32, sample_rate: u32)
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_output<T: Copy>(
     data: &mut [T],
     channels: usize,
     sample_rate: u32,
     state: &AudioSharedState,
     pcm: &Mutex<PcmQueue>,
+    wake: &Condvar,
     silence: T,
     convert: impl Fn(f32) -> T,
 ) {
@@ -967,6 +1167,9 @@ fn fill_output<T: Copy>(
         data.fill(silence);
         return;
     };
+
+    let low_water = max_buffered_samples(sample_rate) / 2;
+    let was_above = q.samples.len() >= low_water;
 
     for frame in data.chunks_mut(channels.max(1)) {
         let (l, r) = next_output_frame(&mut q, active, vol, sample_rate);
@@ -981,10 +1184,52 @@ fn fill_output<T: Copy>(
         }
     }
 
+    let now_len = q.samples.len();
+    let need_wake = (was_above && now_len < low_water) || (q.stream_eof && now_len < 2);
+
     if active && !q.priming {
         let ms = q.base_ms + (q.played_frames * 1000) / (sample_rate.max(1) as u64);
         state.position_ms.store(ms, Ordering::Relaxed);
     }
+    drop(q);
+    if need_wake {
+        wake.notify_one();
+    }
+}
+
+/// Condvar wait when buffer is full — wakes immediately on low-water, seek, play, or stop!
+enum WaitOutcome {
+    Ready,
+    Cancelled,
+    Seeked(f64, u64),
+}
+
+fn wait_for_buffer_space(
+    max_buffered: usize,
+    generation: u64,
+    state: &AudioSharedState,
+    pcm: &Mutex<PcmQueue>,
+    wake: &Condvar,
+) -> Result<WaitOutcome, String> {
+    while state.generation.load(Ordering::SeqCst) == generation {
+        if state.device_lost.load(Ordering::Relaxed) {
+            return Err("Аудиоустройство отключено.".to_string());
+        }
+        if let Some((target, epoch)) = state.take_seek() {
+            return Ok(WaitOutcome::Seeked(target, epoch));
+        }
+        let Ok(guard) = pcm.lock() else {
+            return Ok(WaitOutcome::Cancelled);
+        };
+        if guard.generation != generation {
+            return Ok(WaitOutcome::Cancelled);
+        }
+        if guard.samples.len() < max_buffered {
+            return Ok(WaitOutcome::Ready);
+        }
+        let _ = wake.wait_timeout(guard, Duration::from_millis(250));
+    }
+    Ok(WaitOutcome::Cancelled)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -995,9 +1240,11 @@ fn play_hls_track(
     ua: &str,
     duration_hint_sec: u32,
     generation: u64,
+    mut seek_epoch: u64,
     pre: Option<PrefetchedAudio>,
     state: &AudioSharedState,
     pcm: &Mutex<PcmQueue>,
+    wake: &Condvar,
     device_sr: u32,
 ) -> Result<bool, String> {
     let (playlist, mut first_seg_pre, mut key_cache) = match pre {
@@ -1009,11 +1256,11 @@ fn play_hls_track(
         }) => (playlist, Some(first_seg_bytes), keys),
         _ => {
             let mut pl_url = url.to_string();
-            let text = fetch_text_with_retry(agent, &pl_url, cookie, ua)?;
+            let text = fetch_text_with_retry(agent, &pl_url, cookie, ua, state, generation)?;
             let mut pl = parse_m3u8(&pl_url, &text)?;
             if let Some(variant) = pl.variant_url.take() {
                 pl_url = variant;
-                let text2 = fetch_text_with_retry(agent, &pl_url, cookie, ua)?;
+                let text2 = fetch_text_with_retry(agent, &pl_url, cookie, ua, state, generation)?;
                 pl = parse_m3u8(&pl_url, &text2)?;
             }
             (pl, None, HashMap::new())
@@ -1034,102 +1281,140 @@ fn play_hls_track(
     let mut resampler = StereoResampler::new(device_sr);
     let mut seg_idx: usize = 0;
     let mut skip_in_seg: f64 = 0.0;
-    let max_buffered = (device_sr as usize) * 2 * BUFFER_SECONDS;
+    let mut decoded_any = false;
+    let max_buffered = max_buffered_samples(device_sr);
 
-    while seg_idx < playlist.segments.len() {
-        if state.generation.load(Ordering::SeqCst) != generation {
-            return Ok(false);
-        }
-        if let Some(target) = state.take_seek() {
-            let (ni, off) = find_segment_for_time(&playlist.segments, target);
-            seg_idx = ni;
-            skip_in_seg = off;
-            first_seg_pre = None;
-            resampler.reset();
-            continue;
-        }
-
-        let mut did_seek = false;
-        while state.generation.load(Ordering::SeqCst) == generation {
-            if let Some(target) = state.take_seek() {
+    loop {
+        while seg_idx < playlist.segments.len() {
+            if state.generation.load(Ordering::SeqCst) != generation {
+                return Ok(false);
+            }
+            if let Some((target, epoch)) = state.take_seek() {
                 let (ni, off) = find_segment_for_time(&playlist.segments, target);
                 seg_idx = ni;
                 skip_in_seg = off;
+                seek_epoch = epoch;
                 first_seg_pre = None;
                 resampler.reset();
-                did_seek = true;
-                break;
+                continue;
             }
-            if pcm.lock().map(|q| q.samples.len()).unwrap_or(0) < max_buffered {
-                break;
-            }
-            let ms = if state.is_paused.load(Ordering::Relaxed) { 150 } else { 40 };
-            thread::sleep(Duration::from_millis(ms));
-        }
-        if did_seek {
-            continue;
-        }
-        if state.generation.load(Ordering::SeqCst) != generation {
-            return Ok(false);
-        }
 
-        let seg = &playlist.segments[seg_idx];
-        let raw_bytes = if seg_idx == 0 {
-            match first_seg_pre.take() {
-                Some(b) => b,
-                None => fetch_bytes_with_retry(agent, &seg.url, cookie, ua)?,
-            }
-        } else {
-            fetch_bytes_with_retry(agent, &seg.url, cookie, ua)?
-        };
-
-        if state.generation.load(Ordering::SeqCst) != generation {
-            return Ok(false);
-        }
-
-        let decrypted = if let Some(ref key_uri) = seg.key_uri {
-            let key = match key_cache.get(key_uri) {
-                Some(k) => k.clone(),
-                None => {
-                    let k = fetch_bytes_with_retry(agent, key_uri, cookie, ua)?;
-                    key_cache.insert(key_uri.clone(), k.clone());
-                    k
-                }
-            };
-            decrypt_aes128_cbc_smart(&key, seg.iv, seg.seq, &raw_bytes)?
-        } else {
-            raw_bytes
-        };
-
-        let (codec_hint, es_bytes) = demux_ts_audio(&decrypted);
-        drop(decrypted);
-
-        if !es_bytes.is_empty() {
-            match decode_and_push_buffer(
-                es_bytes,
-                codec_hint,
-                skip_in_seg,
-                &mut resampler,
-                device_sr,
-                generation,
-                state,
-                pcm,
-            )? {
-                DecodeOutcome::Finished => skip_in_seg = 0.0,
-                DecodeOutcome::Cancelled => return Ok(false),
-                DecodeOutcome::Seeked(target) => {
+            match wait_for_buffer_space(max_buffered, generation, state, pcm, wake)? {
+                WaitOutcome::Ready => {}
+                WaitOutcome::Cancelled => return Ok(false),
+                WaitOutcome::Seeked(target, epoch) => {
                     let (ni, off) = find_segment_for_time(&playlist.segments, target);
                     seg_idx = ni;
                     skip_in_seg = off;
+                    seek_epoch = epoch;
+                    first_seg_pre = None;
                     resampler.reset();
                     continue;
                 }
             }
-        }
-        seg_idx += 1;
-    }
 
-    Ok(true)
+            let seg = &playlist.segments[seg_idx];
+            let raw_bytes = if seg_idx == 0 {
+                match first_seg_pre.take() {
+                    Some(b) => b,
+                    None => fetch_bytes_with_retry(
+                        agent,
+                        &seg.url,
+                        cookie,
+                        ua,
+                        MAX_SEG_BYTES,
+                        state,
+                        generation,
+                    )?,
+                }
+            } else {
+                fetch_bytes_with_retry(
+                    agent,
+                    &seg.url,
+                    cookie,
+                    ua,
+                    MAX_SEG_BYTES,
+                    state,
+                    generation,
+                )?
+            };
+
+            if state.generation.load(Ordering::SeqCst) != generation {
+                return Ok(false);
+            }
+
+            // In-place AES-128-CBC decrypt (zero extra 300 KB buffer copy; `raw_bytes` consumed!)
+            let decrypted = if let Some(ref key_uri) = seg.key_uri {
+                let key = match key_cache.get(key_uri) {
+                    Some(k) => k.clone(),
+                    None => {
+                        let k = fetch_bytes_with_retry(
+                            agent,
+                            key_uri,
+                            cookie,
+                            ua,
+                            MAX_KEY_BYTES,
+                            state,
+                            generation,
+                        )?;
+                        key_cache.insert(key_uri.clone(), k.clone());
+                        k
+                    }
+                };
+                decrypt_aes128_cbc_smart(&key, seg.iv, seg.seq, raw_bytes)?
+            } else {
+                raw_bytes
+            };
+
+            // Consumes `decrypted` immediately before decoding so TS & ES buffers never overlap in RAM!
+            let (codec_hint, es_bytes) = demux_ts_audio(decrypted);
+
+            if !es_bytes.is_empty() {
+                decoded_any = true;
+                match decode_and_push_buffer(
+                    es_bytes,
+                    codec_hint,
+                    skip_in_seg,
+                    &mut resampler,
+                    device_sr,
+                    generation,
+                    seek_epoch,
+                    state,
+                    pcm,
+                    wake,
+                )? {
+                    DecodeOutcome::Finished => skip_in_seg = 0.0,
+                    DecodeOutcome::Cancelled => return Ok(false),
+                    DecodeOutcome::Seeked(target, epoch) => {
+                        let (ni, off) = find_segment_for_time(&playlist.segments, target);
+                        seg_idx = ni;
+                        skip_in_seg = off;
+                        seek_epoch = epoch;
+                        resampler.reset();
+                        continue;
+                    }
+                }
+            }
+            seg_idx += 1;
+        }
+
+        if !decoded_any {
+            return Err("Не удалось декодировать сегменты HLS.".to_string());
+        }
+
+        // Drain the final ~3 seconds cleanly INSIDE the loop so seeking near track end never skips!
+        match drain_pcm_or_seek(generation, state, pcm, wake)? {
+            DrainOutcome::Finished => return Ok(true),
+            DrainOutcome::Cancelled => return Ok(false),
+            DrainOutcome::Seeked(target, epoch) => {
+                let (ni, off) = find_segment_for_time(&playlist.segments, target);
+                seg_idx = ni;
+                skip_in_seg = off;
+                seek_epoch = epoch;
+                resampler.reset();
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1140,9 +1425,11 @@ fn play_direct_audio_streaming(
     ua: &str,
     duration_hint_sec: u32,
     generation: u64,
+    mut seek_epoch: u64,
     pre: Option<PrefetchedAudio>,
     state: &Arc<AudioSharedState>,
     pcm: &Mutex<PcmQueue>,
+    wake: &Condvar,
     device_sr: u32,
 ) -> Result<bool, String> {
     let source = match pre {
@@ -1150,7 +1437,7 @@ fn play_direct_audio_streaming(
             prefix_bytes,
             total_len,
             ..
-        }) => ProgressiveHttpSource::from_prefetched_prefix(
+        }) => BoundedHttpSource::from_prefetched_prefix(
             prefix_bytes,
             total_len,
             agent.clone(),
@@ -1183,7 +1470,7 @@ fn play_direct_audio_streaming(
                     Ok(resp) => last_err = format!("HTTP {}", resp.status().as_u16()),
                     Err(e) => last_err = format!("GET stream: {e}"),
                 }
-                if attempt == 0 {
+                if attempt == 0 && state.generation.load(Ordering::SeqCst) == generation {
                     thread::sleep(Duration::from_millis(250));
                 }
             }
@@ -1198,7 +1485,7 @@ fn play_direct_audio_streaming(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok());
 
-            ProgressiveHttpSource::from_reader(
+            BoundedHttpSource::from_reader(
                 Box::new(resp.into_body().into_reader()),
                 content_len,
                 agent.clone(),
@@ -1239,7 +1526,7 @@ fn play_direct_audio_streaming(
     if let (Some(n_frames), Some(sr)) = (track.codec_params.n_frames, track.codec_params.sample_rate)
     {
         if sr > 0 {
-            let ms = (n_frames * 1000) / (sr as u64);
+            let ms = n_frames.saturating_mul(1000) / (sr as u64);
             if ms > 0 {
                 state.duration_ms.store(ms, Ordering::SeqCst);
             }
@@ -1254,51 +1541,47 @@ fn play_direct_audio_streaming(
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| format!("Ошибка создания декодера: {e}"))?;
 
-    let max_buffered = (device_sr as usize) * 2 * BUFFER_SECONDS;
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let max_buffered = max_buffered_samples(device_sr);
+    let mut sample_buf = SafeSampleBuf::new();
     let mut resampler = StereoResampler::new(device_sr);
     let mut consecutive_resets: u8 = 0;
+
+    let do_seek = |probed: &mut symphonia::core::probe::ProbeResult,
+                   decoder: &mut Box<dyn symphonia::core::codecs::Decoder>,
+                   resampler: &mut StereoResampler,
+                   target: f64| {
+        let secs = target.max(0.0).trunc() as u64;
+        let frac = target.max(0.0).fract();
+        let _ = probed.format.seek(
+            SeekMode::Coarse,
+            SeekTo::Time {
+                time: Time::new(secs, frac),
+                track_id: Some(track_id),
+            },
+        );
+        decoder.reset();
+        resampler.reset();
+    };
 
     loop {
         if state.generation.load(Ordering::SeqCst) != generation {
             return Ok(false);
         }
 
-        if let Some(target) = state.take_seek() {
-            let secs = target.max(0.0).trunc() as u64;
-            let frac = target.max(0.0).fract();
-            let _ = probed.format.seek(
-                SeekMode::Coarse,
-                SeekTo::Time {
-                    time: Time::new(secs, frac),
-                    track_id: Some(track_id),
-                },
-            );
-            decoder.reset();
-            resampler.reset();
+        if let Some((target, epoch)) = state.take_seek() {
+            seek_epoch = epoch;
+            do_seek(&mut probed, &mut decoder, &mut resampler, target);
             continue;
         }
 
-        while pcm.lock().map(|q| q.samples.len()).unwrap_or(0) >= max_buffered {
-            if state.generation.load(Ordering::SeqCst) != generation {
-                return Ok(false);
+        match wait_for_buffer_space(max_buffered, generation, state, pcm, wake)? {
+            WaitOutcome::Ready => {}
+            WaitOutcome::Cancelled => return Ok(false),
+            WaitOutcome::Seeked(target, epoch) => {
+                seek_epoch = epoch;
+                do_seek(&mut probed, &mut decoder, &mut resampler, target);
+                continue;
             }
-            if let Some(target) = state.take_seek() {
-                let secs = target.max(0.0).trunc() as u64;
-                let frac = target.max(0.0).fract();
-                let _ = probed.format.seek(
-                    SeekMode::Coarse,
-                    SeekTo::Time {
-                        time: Time::new(secs, frac),
-                        track_id: Some(track_id),
-                    },
-                );
-                decoder.reset();
-                resampler.reset();
-                break;
-            }
-            let ms = if state.is_paused.load(Ordering::Relaxed) { 150 } else { 40 };
-            thread::sleep(Duration::from_millis(ms));
         }
 
         let packet = match probed.format.next_packet() {
@@ -1306,7 +1589,15 @@ fn play_direct_audio_streaming(
             Err(SymphoniaError::IoError(ref e))
                 if e.kind() == io::ErrorKind::UnexpectedEof =>
             {
-                return Ok(true);
+                match drain_pcm_or_seek(generation, state, pcm, wake)? {
+                    DrainOutcome::Finished => return Ok(true),
+                    DrainOutcome::Cancelled => return Ok(false),
+                    DrainOutcome::Seeked(target, epoch) => {
+                        seek_epoch = epoch;
+                        do_seek(&mut probed, &mut decoder, &mut resampler, target);
+                        continue;
+                    }
+                }
             }
             Err(SymphoniaError::IoError(ref e)) if e.kind() == io::ErrorKind::Interrupted => {
                 return Ok(false);
@@ -1315,12 +1606,28 @@ fn play_direct_audio_streaming(
             Err(SymphoniaError::ResetRequired) => {
                 consecutive_resets = consecutive_resets.saturating_add(1);
                 if consecutive_resets > 8 {
-                    return Ok(true);
+                    match drain_pcm_or_seek(generation, state, pcm, wake)? {
+                        DrainOutcome::Finished => return Ok(true),
+                        DrainOutcome::Cancelled => return Ok(false),
+                        DrainOutcome::Seeked(target, epoch) => {
+                            seek_epoch = epoch;
+                            do_seek(&mut probed, &mut decoder, &mut resampler, target);
+                            continue;
+                        }
+                    }
                 }
                 decoder.reset();
                 continue;
             }
-            Err(_) => return Ok(true),
+            Err(_) => match drain_pcm_or_seek(generation, state, pcm, wake)? {
+                DrainOutcome::Finished => return Ok(true),
+                DrainOutcome::Cancelled => return Ok(false),
+                DrainOutcome::Seeked(target, epoch) => {
+                    seek_epoch = epoch;
+                    do_seek(&mut probed, &mut decoder, &mut resampler, target);
+                    continue;
+                }
+            },
         };
         consecutive_resets = 0;
 
@@ -1330,28 +1637,30 @@ fn play_direct_audio_streaming(
 
         match decoder.decode(&packet) {
             Ok(decoded) => {
-                let spec = *decoded.spec();
-                let ch = spec.channels.count().max(1);
-                let buf = sample_buf.get_or_insert_with(|| {
-                    SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
-                });
-                buf.copy_interleaved_ref(decoded);
-                if !resampler.push(buf.samples(), ch, spec.rate, generation, pcm) {
-                    return Ok(false);
+                let (samples, ch, rate) = sample_buf.copy_from(decoded);
+                match resampler.push(samples, ch, rate, generation, seek_epoch, pcm) {
+                    PushResult::Ok => {}
+                    PushResult::Cancelled => return Ok(false),
+                    PushResult::StaleSeek => continue,
                 }
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
-            Err(_) => break,
+            Err(_) => match drain_pcm_or_seek(generation, state, pcm, wake)? {
+                DrainOutcome::Finished => return Ok(true),
+                DrainOutcome::Cancelled => return Ok(false),
+                DrainOutcome::Seeked(target, epoch) => {
+                    seek_epoch = epoch;
+                    do_seek(&mut probed, &mut decoder, &mut resampler, target);
+                }
+            },
         }
     }
-
-    Ok(true)
 }
 
 enum DecodeOutcome {
     Finished,
     Cancelled,
-    Seeked(f64),
+    Seeked(f64, u64),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1362,8 +1671,10 @@ fn decode_and_push_buffer(
     resampler: &mut StereoResampler,
     device_sr: u32,
     generation: u64,
+    seek_epoch: u64,
     state: &AudioSharedState,
     pcm: &Mutex<PcmQueue>,
+    wake: &Condvar,
 ) -> Result<DecodeOutcome, String> {
     let mut hint = Hint::new();
     match codec_hint {
@@ -1399,27 +1710,22 @@ fn decode_and_push_buffer(
         .map_err(|e| format!("Ошибка декодера сегмента: {e}"))?;
 
     let mut frames_to_skip: Option<usize> = None;
-    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut sample_buf = SafeSampleBuf::new();
     let mut consecutive_resets: u8 = 0;
-    let max_buffered = (device_sr as usize) * 2 * BUFFER_SECONDS;
+    let max_buffered = max_buffered_samples(device_sr);
 
     loop {
         if state.generation.load(Ordering::SeqCst) != generation {
             return Ok(DecodeOutcome::Cancelled);
         }
-        if let Some(t) = state.take_seek() {
-            return Ok(DecodeOutcome::Seeked(t));
+        if let Some((t, epoch)) = state.take_seek() {
+            return Ok(DecodeOutcome::Seeked(t, epoch));
         }
 
-        while pcm.lock().map(|q| q.samples.len()).unwrap_or(0) >= max_buffered {
-            if state.generation.load(Ordering::SeqCst) != generation {
-                return Ok(DecodeOutcome::Cancelled);
-            }
-            if let Some(t) = state.take_seek() {
-                return Ok(DecodeOutcome::Seeked(t));
-            }
-            let ms = if state.is_paused.load(Ordering::Relaxed) { 150 } else { 40 };
-            thread::sleep(Duration::from_millis(ms));
+        match wait_for_buffer_space(max_buffered, generation, state, pcm, wake)? {
+            WaitOutcome::Ready => {}
+            WaitOutcome::Cancelled => return Ok(DecodeOutcome::Cancelled),
+            WaitOutcome::Seeked(t, epoch) => return Ok(DecodeOutcome::Seeked(t, epoch)),
         }
 
         let packet = match probed.format.next_packet() {
@@ -1447,20 +1753,14 @@ fn decode_and_push_buffer(
 
         match decoder.decode(&packet) {
             Ok(decoded) => {
-                let spec = *decoded.spec();
-                let ch = spec.channels.count().max(1);
+                let (samples, ch, rate) = sample_buf.copy_from(decoded);
                 let skip = frames_to_skip.get_or_insert_with(|| {
                     if skip_sec > 0.05 {
-                        (skip_sec * spec.rate as f64) as usize
+                        (skip_sec * rate as f64) as usize
                     } else {
                         0
                     }
                 });
-                let buf = sample_buf.get_or_insert_with(|| {
-                    SampleBuffer::<f32>::new(decoded.capacity() as u64, spec)
-                });
-                buf.copy_interleaved_ref(decoded);
-                let samples = buf.samples();
                 let total_frames = samples.len() / ch;
                 if *skip >= total_frames {
                     *skip -= total_frames;
@@ -1468,8 +1768,15 @@ fn decode_and_push_buffer(
                 }
                 let start = (*skip) * ch;
                 *skip = 0;
-                if !resampler.push(&samples[start..], ch, spec.rate, generation, pcm) {
-                    return Ok(DecodeOutcome::Cancelled);
+                match resampler.push(&samples[start..], ch, rate, generation, seek_epoch, pcm) {
+                    PushResult::Ok => {}
+                    PushResult::Cancelled => return Ok(DecodeOutcome::Cancelled),
+                    PushResult::StaleSeek => {
+                        if let Some((t, epoch)) = state.take_seek() {
+                            return Ok(DecodeOutcome::Seeked(t, epoch));
+                        }
+                        return Ok(DecodeOutcome::Finished);
+                    }
                 }
             }
             Err(SymphoniaError::DecodeError(_)) => continue,
@@ -1494,32 +1801,11 @@ fn fetch_text_with_retry(
     url: &str,
     cookie: &str,
     ua: &str,
+    state: &AudioSharedState,
+    generation: u64,
 ) -> Result<String, String> {
-    let mut last_err = String::new();
-    for attempt in 0..2 {
-        let mut req = agent
-            .get(url)
-            .header("User-Agent", ua)
-            .header("Referer", "https://vk.ru/")
-            .header("Origin", "https://vk.ru");
-        if !cookie.is_empty() && url.contains("vk.") {
-            req = req.header("Cookie", cookie);
-        }
-        match req.call() {
-            Ok(mut resp) if (200..300).contains(&resp.status().as_u16()) => {
-                return resp
-                    .body_mut()
-                    .read_to_string()
-                    .map_err(|e| format!("Read text: {e}"));
-            }
-            Ok(resp) => last_err = format!("HTTP {} при загрузке плейлиста", resp.status().as_u16()),
-            Err(e) => last_err = format!("GET m3u8: {e}"),
-        }
-        if attempt == 0 {
-            thread::sleep(Duration::from_millis(250));
-        }
-    }
-    Err(last_err)
+    let bytes = fetch_bytes_with_retry(agent, url, cookie, ua, MAX_M3U8_BYTES, state, generation)?;
+    String::from_utf8(bytes).map_err(|e| format!("Bad UTF-8 in m3u8: {e}"))
 }
 
 fn fetch_bytes_with_retry(
@@ -1527,9 +1813,15 @@ fn fetch_bytes_with_retry(
     url: &str,
     cookie: &str,
     ua: &str,
+    max_bytes: u64,
+    state: &AudioSharedState,
+    generation: u64,
 ) -> Result<Vec<u8>, String> {
     let mut last_err = String::new();
     for attempt in 0..2 {
+        if state.generation.load(Ordering::SeqCst) != generation {
+            return Err("cancelled".to_string());
+        }
         let mut req = agent
             .get(url)
             .header("User-Agent", ua)
@@ -1540,9 +1832,11 @@ fn fetch_bytes_with_retry(
         }
         match req.call() {
             Ok(resp) if (200..300).contains(&resp.status().as_u16()) => {
-                let mut out = Vec::with_capacity(128 * 1024);
+                let cap = (max_bytes.min(128 * 1024)) as usize;
+                let mut out = Vec::with_capacity(cap);
                 resp.into_body()
                     .into_reader()
+                    .take(max_bytes)
                     .read_to_end(&mut out)
                     .map_err(|e| format!("Read bytes: {e}"))?;
                 return Ok(out);
@@ -1550,7 +1844,7 @@ fn fetch_bytes_with_retry(
             Ok(resp) => last_err = format!("HTTP {} при загрузке аудио", resp.status().as_u16()),
             Err(e) => last_err = format!("GET segment: {e}"),
         }
-        if attempt == 0 {
+        if attempt == 0 && state.generation.load(Ordering::SeqCst) == generation {
             thread::sleep(Duration::from_millis(250));
         }
     }

@@ -89,18 +89,21 @@ fn vk_o(input: &str) -> String {
     result
 }
 
+/// Zero-allocation Caesar shift over ASCII `VK_STR` (65 bytes).
 fn vk_r(input: &str, shift: i64) -> String {
-    let doubled: Vec<char> = VK_STR.chars().chain(VK_STR.chars()).collect();
-    let dlen = doubled.len() as i64;
+    let alpha = VK_STR.as_bytes();
+    let alen = alpha.len() as i64;
     let mut out = String::with_capacity(input.len());
 
     for ch in input.chars() {
-        if let Some(idx) = doubled.iter().position(|&c| c == ch) {
-            let offset = (idx as i64 - shift).rem_euclid(dlen) as usize;
-            out.push(doubled[offset]);
-        } else {
-            out.push(ch);
+        if ch.is_ascii() {
+            if let Some(idx) = alpha.iter().position(|&b| b == ch as u8) {
+                let offset = (idx as i64 - shift).rem_euclid(alen) as usize;
+                out.push(alpha[offset] as char);
+                continue;
+            }
         }
+        out.push(ch);
     }
 
     out
@@ -122,7 +125,7 @@ fn vk_s_child(len: usize, mut e: i64) -> Vec<usize> {
     let mut o = Vec::with_capacity(len);
 
     for a in (0..i).rev() {
-        e = ((i * (a + 1)) ^ (e + a)).rem_euclid(i);
+        e = (i.wrapping_mul(a.wrapping_add(1)) ^ e.wrapping_add(a)).rem_euclid(i);
         o.push(e as usize);
     }
 
@@ -140,9 +143,7 @@ fn vk_s(input: &str, seed: i64) -> String {
     let o = vk_s_child(i, seed);
     for a in 1..i {
         let idx = o[i - 1 - a];
-        let old = chars[idx];
-        chars[idx] = chars[a];
-        chars[a] = old;
+        chars.swap(idx, a);
     }
 
     chars.into_iter().collect()
@@ -164,7 +165,10 @@ mod tests {
 
     #[test]
     fn reverse_and_xor_ops() {
-        assert_eq!(vk_xor(&vk_xor("https://vk.ru/test.m3u8", "k"), "k"), "https://vk.ru/test.m3u8");
+        assert_eq!(
+            vk_xor(&vk_xor("https://vk.ru/test.m3u8", "k"), "k"),
+            "https://vk.ru/test.m3u8"
+        );
     }
 
     #[test]

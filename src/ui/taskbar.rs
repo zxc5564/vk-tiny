@@ -1,12 +1,11 @@
 //! Native Windows taskbar thumbnail toolbar buttons (`ITaskbarList3`: Prev / Play-Pause / Next).
 //! Zero external crates, ~0 KB RAM overhead, crisp 16x16 white vector icons.
+//! COM apartment lifetime is managed once by `run_main_player()`.
 
-use super::to_wide;
+use super::{i18n, to_wide};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::CreateBitmap;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::{
     ITaskbarList3, TaskbarList, THBF_ENABLED, THB_FLAGS, THB_ICON, THB_TOOLTIP, THUMBBUTTON,
 };
@@ -37,24 +36,29 @@ impl TaskbarControls {
         }
     }
 
-    pub fn install(&mut self, hwnd: HWND, playing: bool) {
+    pub fn install(&mut self, hwnd: HWND, playing: bool, english: bool) {
+        let s = i18n::tr(english);
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let tbl: ITaskbarList3 = match CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
-                Ok(t) => t,
-                Err(_) => return,
-            };
+            let tbl: ITaskbarList3 =
+                match CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) {
+                    Ok(t) => t,
+                    Err(_) => return,
+                };
             if tbl.HrInit().is_err() {
                 return;
             }
             let buttons = [
-                make_button(THUMB_PREV_ID, self.icon_prev, "Prev"),
+                make_button(THUMB_PREV_ID, self.icon_prev, s.tb_prev),
                 make_button(
                     THUMB_PLAY_PAUSE_ID,
-                    if playing { self.icon_pause } else { self.icon_play },
-                    if playing { "Pause" } else { "Play" },
+                    if playing {
+                        self.icon_pause
+                    } else {
+                        self.icon_play
+                    },
+                    if playing { s.tb_pause } else { s.tb_play },
                 ),
-                make_button(THUMB_NEXT_ID, self.icon_next, "Next"),
+                make_button(THUMB_NEXT_ID, self.icon_next, s.tb_next),
             ];
             if tbl.ThumbBarAddButtons(hwnd, &buttons).is_ok() {
                 self.list = Some(tbl);
@@ -63,20 +67,29 @@ impl TaskbarControls {
         }
     }
 
-    pub fn update_playing(&self, hwnd: HWND, playing: bool) {
+    pub fn update_playing(&self, hwnd: HWND, playing: bool, english: bool) {
         if !self.added {
             return;
         }
         let Some(ref tbl) = self.list else {
             return;
         };
-        let btn = [make_button(
-            THUMB_PLAY_PAUSE_ID,
-            if playing { self.icon_pause } else { self.icon_play },
-            if playing { "Pause" } else { "Play" },
-        )];
+        let s = i18n::tr(english);
+        let buttons = [
+            make_button(THUMB_PREV_ID, self.icon_prev, s.tb_prev),
+            make_button(
+                THUMB_PLAY_PAUSE_ID,
+                if playing {
+                    self.icon_pause
+                } else {
+                    self.icon_play
+                },
+                if playing { s.tb_pause } else { s.tb_play },
+            ),
+            make_button(THUMB_NEXT_ID, self.icon_next, s.tb_next),
+        ];
         unsafe {
-            let _ = tbl.ThumbBarUpdateButtons(hwnd, &btn);
+            let _ = tbl.ThumbBarUpdateButtons(hwnd, &buttons);
         }
     }
 }
@@ -118,7 +131,7 @@ enum Glyph {
 fn make_glyph_icon(glyph: Glyph) -> HICON {
     let w: i32 = 16;
     let h: i32 = 16;
-    let mut px = vec![0u32; (w * h) as usize]; // ARGB, transparent background
+    let mut px = [0u32; 256]; // ARGB on stack, transparent background
     let white = 0xFFF2EFEAu32;
 
     let mut set = |x: i32, y: i32| {
@@ -140,7 +153,7 @@ fn make_glyph_icon(glyph: Glyph) -> HICON {
         }
         Glyph::Play => {
             for y in 3..=12 {
-                let half = (y - 3).min(12 - y); // 0..=4
+                let half = (y - 3).min(12 - y);
                 for x in 4..=(4 + half * 2) {
                     set(x, y);
                 }
@@ -172,7 +185,7 @@ fn make_glyph_icon(glyph: Glyph) -> HICON {
         }
     }
 
-    let mask = vec![0u8; (w * h / 8) as usize];
+    let mask = [0u8; 32];
     unsafe {
         let hbm_color = CreateBitmap(w, h, 1, 32, Some(px.as_ptr() as *const _));
         let hbm_mask = CreateBitmap(w, h, 1, 1, Some(mask.as_ptr() as *const _));

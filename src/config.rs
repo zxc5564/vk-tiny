@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::Security::Cryptography::{
@@ -33,6 +36,18 @@ pub struct AppConfig {
     pub discord_rpc: bool,
     #[serde(default = "default_true")]
     pub use_windows_accent: bool,
+    #[serde(default = "default_true")]
+    pub show_col_num: bool,
+    #[serde(default = "default_true")]
+    pub show_col_time: bool,
+    #[serde(default = "default_true")]
+    pub marquee_title: bool,
+    #[serde(default = "default_true")]
+    pub remember_window_size: bool,
+    #[serde(default = "default_window_width")]
+    pub window_width: i32,
+    #[serde(default = "default_window_height")]
+    pub window_height: i32,
     #[serde(default)]
     pub discord_client_id: String,
     #[serde(default)]
@@ -66,6 +81,12 @@ fn default_col_artist_w() -> i32 {
 fn default_col_time_w() -> i32 {
     54
 }
+fn default_window_width() -> i32 {
+    1060
+}
+fn default_window_height() -> i32 {
+    620
+}
 
 impl Default for AppConfig {
     fn default() -> Self {
@@ -81,6 +102,12 @@ impl Default for AppConfig {
             col_time_w: default_col_time_w(),
             discord_rpc: false,
             use_windows_accent: true,
+            show_col_num: true,
+            show_col_time: true,
+            marquee_title: true,
+            remember_window_size: true,
+            window_width: default_window_width(),
+            window_height: default_window_height(),
             discord_client_id: String::new(),
             english: false,
             last_track_owner_id: 0,
@@ -150,14 +177,9 @@ impl SessionData {
             return Self::default();
         }
 
-        let normalized = if trimmed.starts_with("curl ") && trimmed.contains("^\"") {
-            trimmed
-                .replace("^\r\n", " ")
-                .replace("^\n", " ")
-                .replace("^\"", "\"")
-                .replace("^&", "&")
-                .replace("^%", "%")
-                .replace("^^", "^")
+        let is_curl = trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("curl ");
+        let normalized = if is_curl && trimmed.contains("^\"") {
+            unescape_cmd_curl(trimmed)
         } else {
             trimmed.replace("\\\r\n", " ").replace("\\\n", " ")
         };
@@ -165,14 +187,22 @@ impl SessionData {
         let mut user_agent = String::new();
         let mut cookie_str: Option<String> = None;
 
-        if normalized.starts_with("curl ") {
+        if is_curl {
             cookie_str = extract_curl_flag(&normalized, "-b ")
                 .or_else(|| extract_curl_flag(&normalized, "--cookie "))
                 .or_else(|| extract_curl_header(&normalized, "cookie"));
             if let Some(ua) = extract_curl_header(&normalized, "user-agent")
                 .or_else(|| extract_curl_flag(&normalized, "-A "))
             {
-                user_agent = ua;
+                user_agent = sanitize_header_value(&ua);
+            }
+            if cookie_str.is_none() {
+                // Valid curl command but contains no cookies — never parse raw curl text as cookies!
+                return Self {
+                    user_id: 0,
+                    cookies: Vec::new(),
+                    user_agent,
+                };
             }
         }
 
@@ -185,17 +215,17 @@ impl SessionData {
 
         let mut cookies = Vec::new();
         if !cleaned.contains('=') && !cleaned.contains(';') {
-            let val = cleaned.trim_matches('"').trim_matches('\'').trim();
+            let val = sanitize_header_value(cleaned.trim_matches('"').trim_matches('\'').trim());
             if !val.is_empty() {
-                cookies.push(("remixsid".to_string(), val.to_string()));
+                cookies.push(("remixsid".to_string(), val));
             }
         } else {
             for part in cleaned.split(';') {
                 if let Some((k, v)) = part.trim().split_once('=') {
-                    let k = k.trim();
-                    let v = v.trim();
+                    let k = sanitize_header_value(k.trim());
+                    let v = sanitize_header_value(v.trim());
                     if !k.is_empty() && !v.is_empty() {
-                        cookies.push((k.to_string(), v.to_string()));
+                        cookies.push((k, v));
                     }
                 }
             }
@@ -209,8 +239,77 @@ impl SessionData {
     }
 }
 
+/// Strips CR/LF/NUL control characters so pasted headers can never break HTTP header validation.
+fn sanitize_header_value(s: &str) -> String {
+    if !s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return s.to_string();
+    }
+    s.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect()
+}
+
+/// Single-pass Windows `cmd.exe` caret (`^`) unescaper so `^^"` becomes `^"` cleanly.
+fn unescape_cmd_curl(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '^' {
+            match chars.peek().copied() {
+                Some('\r') => {
+                    chars.next();
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    out.push(' ');
+                }
+                Some('\n') => {
+                    chars.next();
+                    out.push(' ');
+                }
+                Some(next) => {
+                    chars.next();
+                    out.push(next);
+                }
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn extract_quoted_at(s: &str) -> Option<String> {
     let s = s.trim_start();
+    // Handle bash ANSI-C quoting `$'...'` emitted by Chrome DevTools Copy as cURL (bash)
+    let (ansi_c, rest) = if let Some(r) = s.strip_prefix("$'") {
+        (true, r)
+    } else {
+        (false, s)
+    };
+    if ansi_c {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    match next {
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => out.push(other),
+                    }
+                }
+            } else if c == '\'' {
+                return Some(out);
+            } else {
+                out.push(c);
+            }
+        }
+        return None;
+    }
+
     let quote = s.chars().next()?;
     if quote != '\'' && quote != '"' {
         let end = s.find(char::is_whitespace).unwrap_or(s.len());
@@ -232,21 +331,35 @@ fn extract_quoted_at(s: &str) -> Option<String> {
     None
 }
 
+/// Finds a CLI flag preceded by whitespace so `-b ` doesn't match inside a URL or header value.
+fn find_cli_flag(curl: &str, flag: &str) -> Option<usize> {
+    let mut off = 0;
+    while let Some(rel) = curl[off..].find(flag) {
+        let pos = off + rel;
+        if pos == 0 || curl.as_bytes()[pos - 1].is_ascii_whitespace() {
+            return Some(pos);
+        }
+        off = pos + flag.len();
+    }
+    None
+}
+
 fn extract_curl_flag(curl: &str, flag: &str) -> Option<String> {
-    let pos = curl.find(flag)?;
+    let pos = find_cli_flag(curl, flag)?;
     extract_quoted_at(&curl[pos + flag.len()..])
 }
 
 fn extract_curl_header(curl: &str, header_lower: &str) -> Option<String> {
     let mut idx = 0;
-    while let Some(rel) = curl[idx..]
-        .find("-H ")
-        .or_else(|| curl[idx..].find("--header "))
-    {
-        let flag_len = if curl[idx + rel..].starts_with("--header ") {
-            9
-        } else {
-            3
+    while idx < curl.len() {
+        let slice = &curl[idx..];
+        let h_pos = find_cli_flag(slice, "-H ");
+        let hdr_pos = find_cli_flag(slice, "--header ");
+        let (rel, flag_len) = match (h_pos, hdr_pos) {
+            (Some(a), Some(b)) if b < a => (b, 9),
+            (Some(a), _) => (a, 3),
+            (None, Some(b)) => (b, 9),
+            (None, None) => break,
         };
         let start = idx + rel + flag_len;
         if let Some(val) = extract_quoted_at(&curl[start..]) {
@@ -262,12 +375,47 @@ fn extract_curl_header(curl: &str, header_lower: &str) -> Option<String> {
 }
 
 pub fn app_data_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    let dir = base.join("VkMusicLite");
-    let _ = fs::create_dir_all(&dir);
-    dir
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let dir = base.join("VkMusicLite");
+        let _ = fs::create_dir_all(&dir);
+        dir
+    })
+    .clone()
+}
+
+/// Writes `data` atomically via a unique sibling `.tmp` file + `rename` (Windows `MOVEFILE_REPLACE_EXISTING`),
+/// preventing half-written / 0-byte config, session, or cache files on crash or power loss.
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
+
+    if let Err(e) = fs::write(&tmp_path, data) {
+        if e.kind() == io::ErrorKind::NotFound {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            fs::write(&tmp_path, data)?;
+        } else {
+            return Err(e);
+        }
+    }
+    match fs::rename(&tmp_path, path) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            let _ = fs::remove_file(&tmp_path);
+            fs::write(path, data)
+        }
+    }
 }
 
 pub fn load_config() -> AppConfig {
@@ -279,21 +427,25 @@ pub fn load_config() -> AppConfig {
 
 pub fn save_config(cfg: &AppConfig) {
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let _ = fs::write(app_data_dir().join("config.json"), json);
+        let _ = atomic_write(&app_data_dir().join("config.json"), json.as_bytes());
     }
 }
 
 pub fn save_session(session: &SessionData) -> Result<(), String> {
-    let plain = serde_json::to_vec(session).map_err(|e| format!("Serialize session: {e}"))?;
-    let encrypted = dpapi_protect(&plain)?;
-    fs::write(app_data_dir().join("session.dat"), encrypted)
+    let mut plain = serde_json::to_vec(session).map_err(|e| format!("Serialize session: {e}"))?;
+    let encrypted_res = dpapi_protect(&plain);
+    zeroize_bytes(&mut plain);
+    let encrypted = encrypted_res?;
+    atomic_write(&app_data_dir().join("session.dat"), &encrypted)
         .map_err(|e| format!("Write session: {e}"))
 }
 
 pub fn load_session() -> Option<SessionData> {
     let bytes = fs::read(app_data_dir().join("session.dat")).ok()?;
-    let plain = dpapi_unprotect(&bytes).ok()?;
-    let sess: SessionData = serde_json::from_slice(&plain).ok()?;
+    let mut plain = dpapi_unprotect(&bytes).ok()?;
+    let parsed: Option<SessionData> = serde_json::from_slice(&plain).ok();
+    zeroize_bytes(&mut plain);
+    let sess = parsed?;
     sess.is_valid().then_some(sess)
 }
 
@@ -301,10 +453,20 @@ pub fn clear_session() {
     let _ = fs::remove_file(app_data_dir().join("session.dat"));
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
 fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    let cb = u32::try_from(data.len()).map_err(|_| "Session payload too large".to_string())?;
     unsafe {
         let mut input = CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
+            cbData: cb,
             pbData: data.as_ptr() as *mut u8,
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
@@ -318,6 +480,9 @@ fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
             &mut output,
         )
         .map_err(|e| format!("CryptProtectData failed: {e}"))?;
+        if output.pbData.is_null() {
+            return Ok(Vec::new());
+        }
         let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
         Ok(slice)
@@ -325,9 +490,13 @@ fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Err("Empty session file".to_string());
+    }
+    let cb = u32::try_from(data.len()).map_err(|_| "Session file too large".to_string())?;
     unsafe {
         let mut input = CRYPT_INTEGER_BLOB {
-            cbData: data.len() as u32,
+            cbData: cb,
             pbData: data.as_ptr() as *mut u8,
         };
         let mut output = CRYPT_INTEGER_BLOB::default();
@@ -341,6 +510,9 @@ fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
             &mut output,
         )
         .map_err(|e| format!("CryptUnprotectData failed: {e}"))?;
+        if output.pbData.is_null() {
+            return Ok(Vec::new());
+        }
         let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
         Ok(slice)
@@ -369,7 +541,7 @@ mod tests {
 
     #[test]
     fn parses_copy_as_curl_bash() {
-        let curl = "curl 'https://vk.ru/audios123' \\\n  -H 'user-agent: Mozilla/5.0 Chrome/145.0' \\\n  -b 'remixlang=0; remixsid=1_abcdef1234567890; remixnsid=1_xyz123456789'";
+        let curl = "curl 'https://vk.ru/audios123' \\\n  --header 'cookie: remixlang=0; remixsid=1_abcdef1234567890; remixnsid=1_xyz123456789' \\\n  -H $'user-agent: Mozilla/5.0 Chrome/145.0'";
         let s = SessionData::from_raw_cookie_input(curl);
         assert!(s.is_valid());
         assert_eq!(s.cookies.len(), 3);
@@ -383,5 +555,13 @@ mod tests {
         assert!(s.is_valid());
         assert_eq!(s.cookies.len(), 3);
         assert_eq!(s.user_agent, "Mozilla/5.0 Chrome/145.0");
+    }
+
+    #[test]
+    fn curl_without_cookies_returns_invalid_session() {
+        let curl = "curl 'https://vk.ru/audios123' -H 'accept: text/html'";
+        let s = SessionData::from_raw_cookie_input(curl);
+        assert!(!s.is_valid());
+        assert!(s.cookies.is_empty());
     }
 }
