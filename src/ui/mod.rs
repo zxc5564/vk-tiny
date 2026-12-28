@@ -20,29 +20,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use theme::{
-    AccentPalette, CLR_BG, CLR_DIVIDER, CLR_EDIT_BG, CLR_MANUAL_Q_TXT, CLR_MUTED, CLR_PANEL,
-    CLR_TEXT,
+    AccentPalette, RowPill, CLR_BG, CLR_EDIT_BG, CLR_MANUAL_Q_TXT, CLR_MUTED, CLR_PANEL, CLR_TEXT,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC,
-    InvalidateRect, RedrawWindow, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_LEFT,
+    CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW, FillRect, GetDC,
+    InvalidateRect, RedrawWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    SetWindowRgn, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CALCRECT, DT_LEFT,
     DT_NOPREFIX, DT_WORDBREAK, FF_SWISS, FONT_CLIP_PRECISION, FW_BOLD, FW_NORMAL, HBITMAP, HBRUSH,
-    HDC, HFONT, OPAQUE, OUT_DEFAULT_PRECIS, PS_SOLID, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    HDC, HFONT, OPAQUE, OUT_DEFAULT_PRECIS, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
     RDW_UPDATENOW,
 };
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::ProcessStatus::{
-    K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
-    PROCESS_MEMORY_COUNTERS_EX2,
-};
+use windows::Win32::System::ProcessStatus::K32EmptyWorkingSet;
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, SetWindowTheme, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDIS_FOCUS,
-    CDIS_SELECTED, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW, DRAWITEMSTRUCT, ICC_BAR_CLASSES,
+    InitCommonControlsEx, SetWindowTheme, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW,
+    DRAWITEMSTRUCT, ICC_BAR_CLASSES,
     ICC_LISTVIEW_CLASSES, INITCOMMONCONTROLSEX, LIST_VIEW_ITEM_STATE_FLAGS, LVCFMT_LEFT,
     LVCFMT_RIGHT, LVCF_FMT, LVCF_SUBITEM, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVCOLUMNW_FORMAT,
     LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVHITTESTINFO, LVM_ENSUREVISIBLE,
@@ -54,7 +51,7 @@ use windows::Win32::UI::Controls::{
     NMLVDISPINFOW, NM_CLICK, NM_CUSTOMDRAW, NM_RCLICK, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Controls::Dialogs::{
-    GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     EnableWindow, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
@@ -68,22 +65,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CheckMenuItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
     GetDlgItem, GetMessageW, GetSystemMenu, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
-    PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW,
-    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BS_OWNERDRAW,
+    IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
+    MessageBoxW, ModifyMenuW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW, BS_OWNERDRAW,
     BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_MULTILINE,
     GWLP_WNDPROC, HICON, HMENU, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_SIZENS,
-    IDC_SIZEWE, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, MF_UNCHECKED, MINMAXINFO,
-    MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NOTIFY, WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW,
-    WNDPROC, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    IDC_SIZEWE, IDYES, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MF_BYCOMMAND, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MINMAXINFO, MSG, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_QUIT,
+    WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WNDPROC, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 
 const WM_CAPTURECHANGED: u32 = 0x0215;
@@ -92,6 +88,8 @@ const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 // Custom messages
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_WAKE: u32 = WM_APP + 2;
+const WM_APP_RELAYOUT: u32 = WM_APP + 3;
+const WM_APP_SCROLL_QUEUE: u32 = WM_APP + 4;
 const TIMER_UI_TICK: usize = 1;
 
 // Control IDs
@@ -139,8 +137,14 @@ const IDM_SET_WIN_ACCENT: usize = 212;
 const IDM_ACT_SAVE_MP3: usize = 213;
 const IDM_SET_LANG: usize = 214;
 const IDM_CHECK_UPDATE: usize = 215;
+pub(super) const IDM_COL_NUM: usize = 216;
+pub(super) const IDM_COL_TIME: usize = 217;
+const IDM_SET_MARQUEE: usize = 218;
+const IDM_SET_REMEMBER_SIZE: usize = 219;
 const IDM_SYS_TOPMOST: usize = 0x1010;
-const LVM_SETCOLUMNW_MSG: u32 = 0x101A;
+const CDRF_SKIPDEFAULT_VAL: isize = 0x0000_0004;
+const CDDS_POSTPAINT_VAL: u32 = 0x0000_0002;
+const CDRF_NOTIFYPOSTPAINT_VAL: isize = 0x0000_0010;
 const IDM_SYS_MINI: usize = 0x1020;
 
 // Cookie dialog IDs
@@ -157,24 +161,63 @@ const HK_STOP: i32 = 4;
 
 const SS_RIGHT_U32: u32 = 0x0002;
 const SS_NOPREFIX_U32: u32 = 0x0080;
-const SS_ENDELLIPSIS_U32: u32 = 0x4000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarRow {
+    Playlist(usize),
+    PlaylistsHeader,
+    ForYouHeader,
+}
+
+/// RAII guard for an `HBITMAP` sent across threads so it can NEVER leak even if dropped undrained.
+struct OwnedBitmap(isize);
+
+impl OwnedBitmap {
+    fn into_raw(mut self) -> isize {
+        let raw = self.0;
+        self.0 = 0;
+        raw
+    }
+}
+
+impl Drop for OwnedBitmap {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = DeleteObject(HBITMAP(self.0 as *mut _).into());
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+/// Modal dialogs deferred out of `drain_ui_queue()` so `APP` borrow is ALWAYS dropped before `MessageBoxW`.
+enum DeferredDialog {
+    Error(String),
+    UpdateAvailable { tag: String, url: String, english: bool },
+    UpdateUpToDate { english: bool },
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ThemeHandles {
     pub brush_bg: HBRUSH,
     pub brush_edit: HBRUSH,
     pub font_normal: HFONT,
+    pub font_bold: HFONT,
+    pub lbl_now_playing: HWND,
     pub lbl_ram_status: HWND,
     pub lbl_time: HWND,
-    pub lbl_pl_hdr: HWND,
     pub lbl_q_hdr: HWND,
     pub lbl_vk_hdr: HWND,
     pub slider_seek: HWND,
     pub slider_vol: HWND,
     pub splitter_left: HWND,
     pub splitter_right: HWND,
+    pub lv_playlists: HWND,
     pub lv_tracks: HWND,
+    pub lv_vk_search: HWND,
     pub lv_queue: HWND,
+    pub hdr_tracks: HWND,
     pub cover_bmp: isize,
     pub palette: AccentPalette,
     pub main_hwnd: HWND,
@@ -198,7 +241,10 @@ pub(super) struct InteractiveState {
     pub q_drag_next_changed: bool,
     pub search_box_rc: RECT,
     pub q_search_box_rc: RECT,
+    pub q_hdr_div_rc: RECT,
+    pub player_div_rc: RECT,
     pub last_seek_ratio: f64,
+    pub lv_rgn_sizes: [(i32, i32); 4],
 }
 
 #[derive(Clone, Copy)]
@@ -211,7 +257,6 @@ pub(super) struct Controls {
     pub btn_clear_search: HWND,
     pub btn_account: HWND,
     pub btn_tray: HWND,
-    pub lbl_pl_hdr: HWND,
     pub lv_playlists: HWND,
     pub splitter_left: HWND,
     pub hdr_tracks: HWND,
@@ -240,6 +285,7 @@ pub(super) struct Controls {
 enum UiMsg {
     PlaylistsLoaded(Result<Vec<Playlist>, String>, i64),
     TracksLoaded {
+        load_gen: u64,
         playlist_key: (i64, i64),
         res: Result<Vec<Track>, String>,
         detected_uid: i64,
@@ -249,7 +295,7 @@ enum UiMsg {
         res: Result<SyncResult, String>,
         detected_uid: i64,
     },
-    TrackProgress(usize),
+    TrackProgress(u64, usize),
     UrlResolved {
         track_idx: usize,
         url: Result<String, String>,
@@ -260,7 +306,7 @@ enum UiMsg {
     },
     CoverLoaded {
         request_id: u64,
-        hbmp: isize,
+        bmp: OwnedBitmap,
     },
     VkSearchDone {
         gen: u64,
@@ -276,16 +322,12 @@ enum UiMsg {
         title: String,
         res: Result<(), String>,
     },
-    UpdateChecked(Result<Option<(String, String)>, String>),
+    UpdateChecked(Result<Option<(String, String)>, String>, bool),
     Player(PlayerEvent),
 }
 
 pub(super) struct AppState {
     ctrl: Controls,
-    font_normal: HFONT,
-    font_bold: HFONT,
-    brush_bg: HBRUSH,
-    brush_edit: HBRUSH,
     tray_icon: HICON,
     tray_added: bool,
     pub cfg: AppConfig,
@@ -293,9 +335,12 @@ pub(super) struct AppState {
     vk_client: Option<Arc<VkClient>>,
     pub audio: Option<AudioEngine>,
     playlists: Vec<Playlist>,
+    sidebar_rows: Vec<SidebarRow>,
     active_playlist_idx: usize,
-    /// Zero-copy `Arc<[Track]>` cache -> switching playlists uses O(1) RAM!
-    playlist_cache: HashMap<(i64, i64), Arc<[Track]>>,
+    playlist_load_gen: u64,
+    /// Single zero-copy slot for "All music" so returning from Mixes/Playlists is instant
+    /// while NEVER retaining 5-15 visited playlists in RAM forever!
+    cached_all_music: Option<((i64, i64), Arc<[Track]>)>,
     /// Tracks currently in user's "Моя музыка" (`(owner_id, id)` -> ~50 KB for 3,200 tracks).
     user_library_ids: HashSet<(i64, i64)>,
     all_tracks: Arc<[Track]>,
@@ -321,8 +366,10 @@ pub(super) struct AppState {
     ram_tick_counter: u8,
     taskbar: taskbar::TaskbarControls,
     taskbar_msg: u32,
+    taskbar_created_msg: u32,
     discord: DiscordRpc,
     session_restored: bool,
+    pending_resume_ms: Option<u64>,
     last_discord_key: (i64, i64, bool),
     ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
 }
@@ -393,29 +440,70 @@ fn post_ui_msg(hwnd_raw: isize, queue: &Arc<Mutex<VecDeque<UiMsg>>>, msg: UiMsg)
     }
 }
 
-/// Matches Windows Task Manager's "Memory" column (`PrivateWorkingSetSize` on Win10/11).
-fn current_ram_mb() -> f64 {
-    unsafe {
-        let proc = GetCurrentProcess();
-        let mut ex2 = PROCESS_MEMORY_COUNTERS_EX2 {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-            ..Default::default()
-        };
-        if K32GetProcessMemoryInfo(proc, &mut ex2 as *mut _ as *mut PROCESS_MEMORY_COUNTERS, ex2.cb)
-            .as_bool()
-        {
-            return (ex2.PrivateWorkingSetSize as f64) / (1024.0 * 1024.0);
+/// Zero-allocation Unicode case-insensitive substring matcher (`needle_lower` is already lowercase).
+/// Eliminates ~64,000 `String::to_lowercase()` heap allocations per search across 3,200 tracks!
+fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        return nb.len() <= hb.len()
+            && hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    let Some(first_n) = needle_lower.chars().next() else {
+        return true;
+    };
+    for (byte_idx, hc) in haystack.char_indices() {
+        let matches_first = hc.to_lowercase().next() == Some(first_n);
+        if !matches_first {
+            continue;
         }
-        let mut pmc = PROCESS_MEMORY_COUNTERS {
-            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-            ..Default::default()
-        };
-        if K32GetProcessMemoryInfo(proc, &mut pmc, pmc.cb).as_bool() {
-            (pmc.WorkingSetSize as f64) / (1024.0 * 1024.0)
-        } else {
-            0.0
+        let mut h_iter = haystack[byte_idx..].chars().flat_map(char::to_lowercase);
+        let mut n_iter = needle_lower.chars();
+        let mut ok = true;
+        for nc in &mut n_iter {
+            if h_iter.next() != Some(nc) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
         }
     }
+    false
+}
+
+/// Formats `u32` / `usize` into a stack buffer with 0 heap allocations.
+#[inline]
+fn fmt_usize_buf(mut n: usize, buf: &mut [u8; 20]) -> &str {
+    if n == 0 {
+        buf[19] = b'0';
+        return std::str::from_utf8(&buf[19..]).unwrap_or("0");
+    }
+    let mut i = 20;
+    while n > 0 && i > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
+#[inline]
+fn fmt_dur_buf(sec: u32, buf: &mut [u8; 16]) -> &str {
+    let m = sec / 60;
+    let s = sec % 60;
+    let mut mb = [0u8; 20];
+    let ms = fmt_usize_buf(m as usize, &mut mb).as_bytes();
+    let len = ms.len().min(12);
+    buf[..len].copy_from_slice(&ms[..len]);
+    buf[len] = b':';
+    buf[len + 1] = b'0' + (s / 10) as u8;
+    buf[len + 2] = b'0' + (s % 10) as u8;
+    std::str::from_utf8(&buf[..len + 3]).unwrap_or("0:00")
 }
 
 fn trim_working_set() {
@@ -439,6 +527,7 @@ fn open_in_default_browser(url: &str) {
 }
 
 pub fn run_main_player() {
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -448,8 +537,10 @@ pub fn run_main_player() {
     }
 
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
-    let tray_icon = unsafe { LoadIconW(Some(hinst), PCWSTR(1 as *const u16)) }
-        .unwrap_or_else(|_| theme::create_app_icon());
+    let (tray_icon, tray_icon_owned) = match unsafe { LoadIconW(Some(hinst), PCWSTR(1 as *const u16)) } {
+        Ok(h) => (h, false),
+        Err(_) => (theme::create_app_icon(), true),
+    };
     let brush_bg = unsafe { CreateSolidBrush(COLORREF(CLR_BG)) };
     let brush_edit = unsafe { CreateSolidBrush(COLORREF(CLR_EDIT_BG)) };
 
@@ -501,7 +592,26 @@ pub fn run_main_player() {
             lpszClassName: w!("VkMusicLiteCover"),
             ..Default::default()
         });
+        RegisterClassW(&WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(theme::marquee_wnd_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: brush_bg,
+            lpszClassName: w!("VkMusicLiteMarquee"),
+            ..Default::default()
+        });
     }
+
+    let cfg = config::load_config();
+    let (init_w, init_h) = if cfg.remember_window_size {
+        (
+            cfg.window_width.clamp(240, 4096),
+            cfg.window_height.clamp(108, 2160),
+        )
+    } else {
+        (1060, 620)
+    };
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -511,8 +621,8 @@ pub fn run_main_player() {
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1060,
-            620,
+            init_w,
+            init_h,
             None,
             None,
             Some(hinst),
@@ -534,7 +644,6 @@ pub fn run_main_player() {
     let font_normal = create_ui_font(-14, FW_NORMAL.0 as i32);
     let font_bold = create_ui_font(-15, FW_BOLD.0 as i32);
 
-    let cfg = config::load_config();
     let session = config::load_session();
     let vk_client = session
         .as_ref()
@@ -542,29 +651,38 @@ pub fn run_main_player() {
         .map(|s| Arc::new(VkClient::new(s)));
 
     let ctrl = create_controls(hwnd, hinst, font_normal, font_bold);
+    let init_pal = theme::accent_from_color(if cfg.use_windows_accent {
+        theme::windows_accent_color()
+    } else {
+        None
+    });
+    unsafe {
+        theme::init_gdi_cache(init_pal);
+        theme::set_marquee_enabled(cfg.marquee_title);
+    }
 
     THEME.with(|t| {
         t.set(ThemeHandles {
             brush_bg,
             brush_edit,
             font_normal,
+            font_bold,
+            lbl_now_playing: ctrl.lbl_now_playing,
             lbl_ram_status: ctrl.lbl_ram_status,
             lbl_time: ctrl.lbl_time,
-            lbl_pl_hdr: ctrl.lbl_pl_hdr,
             lbl_q_hdr: ctrl.lbl_q_hdr,
             lbl_vk_hdr: ctrl.lbl_vk_hdr,
             slider_seek: ctrl.slider_seek,
             slider_vol: ctrl.slider_vol,
             splitter_left: ctrl.splitter_left,
             splitter_right: ctrl.splitter_right,
+            lv_playlists: ctrl.lv_playlists,
             lv_tracks: ctrl.listview,
+            lv_vk_search: ctrl.lv_vk_search,
             lv_queue: ctrl.lv_queue,
+            hdr_tracks: ctrl.hdr_tracks,
             cover_bmp: 0,
-            palette: theme::accent_from_color(if cfg.use_windows_accent {
-                theme::windows_accent_color()
-            } else {
-                None
-            }),
+            palette: init_pal,
             main_hwnd: hwnd,
         });
     });
@@ -618,7 +736,8 @@ pub fn run_main_player() {
     ) {
         Ok(eng) => Some(eng),
         Err(err) => {
-            show_error(hwnd, &format!("Ошибка аудиоустройства: {err}"));
+            let prefix = i18n::tr(cfg.english).audio_dev_err;
+            show_error(hwnd, &format!("{prefix}: {err}"));
             None
         }
     };
@@ -634,17 +753,14 @@ pub fn run_main_player() {
                 id: -1,
                 owner_id: session.as_ref().map(|s| s.user_id).unwrap_or(0),
                 access_hash: "".into(),
-                title: "Вся музыка".into(),
+                title: i18n::tr(cfg.english).all_music.into(),
                 is_mix: false,
             }]
         });
 
+    let init_en = cfg.english;
     let mut state = Box::new(AppState {
         ctrl,
-        font_normal,
-        font_bold,
-        brush_bg,
-        brush_edit,
         tray_icon,
         tray_added: false,
         cfg,
@@ -652,8 +768,10 @@ pub fn run_main_player() {
         vk_client,
         audio,
         playlists: initial_playlists,
+        sidebar_rows: Vec::new(),
         active_playlist_idx: 0,
-        playlist_cache: HashMap::new(),
+        playlist_load_gen: 0,
+        cached_all_music: None,
         user_library_ids: HashSet::new(),
         all_tracks: Arc::from([]),
         filtered_indices: Vec::new(),
@@ -678,8 +796,10 @@ pub fn run_main_player() {
         ram_tick_counter: 0,
         taskbar: taskbar::TaskbarControls::new(),
         taskbar_msg: unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) },
+        taskbar_created_msg: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         discord: DiscordRpc::new(),
         session_restored: false,
+        pending_resume_ms: None,
         last_discord_key: (0, 0, false),
         ui_queue,
     });
@@ -690,7 +810,7 @@ pub fn run_main_player() {
     state.sync_playlist_list_count();
     state.sync_queue_list_count();
     state.add_tray_icon("VK Tiny");
-    state.taskbar.install(hwnd, false);
+    state.taskbar.install(hwnd, false, init_en);
 
     unsafe {
         for (id, vk) in [
@@ -724,6 +844,20 @@ pub fn run_main_player() {
         }
     }
 
+    // Quiet background update check at startup (prompts ONLY if a newer release exists)
+    {
+        let hwnd_raw = hwnd.0 as isize;
+        let q = APP.with(|a| a.borrow().as_ref().map(|s| s.ui_queue.clone()));
+        if let Some(q) = q {
+            thread::spawn(move || {
+                let res = vk_api::check_github_update(env!("CARGO_PKG_VERSION"));
+                if matches!(res, Ok(Some(_))) {
+                    post_ui_msg(hwnd_raw, &q, UiMsg::UpdateChecked(res, true));
+                }
+            });
+        }
+    }
+
     unsafe {
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -732,7 +866,31 @@ pub fn run_main_player() {
         }
     }
 
+    // Release AppState (and ITaskbarList3) BEFORE tearing down COM, window classes, and GDI handles!
     APP.with(|a| *a.borrow_mut() = None);
+    unsafe {
+        for cls in [
+            class_name,
+            w!("VkMusicLiteSlider"),
+            w!("VkMusicLiteSplitter"),
+            w!("VkMusicLiteHeader"),
+            w!("VkMusicLiteCover"),
+            w!("VkMusicLiteMarquee"),
+        ] {
+            let _ = UnregisterClassW(cls, Some(hinst));
+        }
+        theme::destroy_gdi_cache();
+        let _ = DeleteObject(font_normal.into());
+        let _ = DeleteObject(font_bold.into());
+        let _ = DeleteObject(brush_bg.into());
+        let _ = DeleteObject(brush_edit.into());
+        if tray_icon_owned && !tray_icon.is_invalid() {
+            let _ = DestroyIcon(tray_icon);
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+    }
 }
 
 fn create_ui_font(height: i32, weight: i32) -> HFONT {
@@ -807,7 +965,6 @@ fn create_controls(
         let btn_account = make(w!("BUTTON"), "", btn_style, ID_BTN_ACCOUNT, false);
         let btn_tray = make(w!("BUTTON"), "▼ Трей", btn_style, ID_BTN_TRAY, false);
 
-        let lbl_pl_hdr = make(w!("STATIC"), "ПЛЕЙЛИСТЫ", SS_NOPREFIX_U32, 0, false);
         let lv_playlists = make(WC_LISTVIEWW, "", lv_style, ID_LV_PLAYLISTS, false);
         style_dark_listview(lv_playlists);
         insert_column(lv_playlists, 0, "Плейлисты", 170, LVCFMT_LEFT);
@@ -852,10 +1009,14 @@ fn create_controls(
         insert_column(lv_queue, 0, "Очередь", 200, LVCFMT_LEFT);
 
         let cover_ctrl = make(w!("VkMusicLiteCover"), "", 0, ID_COVER, false);
+        let cover_rgn = CreateRoundRectRgn(0, 0, 49, 49, 10, 10);
+        if SetWindowRgn(cover_ctrl, Some(cover_rgn), false) == 0 {
+            let _ = DeleteObject(cover_rgn.into());
+        }
         let lbl_now_playing = make(
-            w!("STATIC"),
+            w!("VkMusicLiteMarquee"),
             "Ничего не играет",
-            SS_ENDELLIPSIS_U32 | SS_NOPREFIX_U32,
+            0,
             ID_LBL_NOW_PLAYING,
             true,
         );
@@ -895,7 +1056,6 @@ fn create_controls(
             btn_clear_search,
             btn_account,
             btn_tray,
-            lbl_pl_hdr,
             lv_playlists,
             splitter_left,
             hdr_tracks,
@@ -957,14 +1117,47 @@ unsafe fn insert_column(lv: HWND, idx: i32, title: &str, width: i32, fmt: LVCOLU
 
 impl AppState {
     fn init_system_menu(&self) {
+        let s = i18n::tr(self.cfg.english);
         unsafe {
             let sys = GetSystemMenu(self.ctrl.hwnd, false);
             if !sys.is_invalid() {
-                let top_txt = to_wide("Поверх всех окон");
-                let mini_txt = to_wide("Мини-режим / Полный вид");
+                let top_txt = to_wide(s.menu_topmost);
+                let mini_txt = to_wide(s.menu_mini);
                 let _ = AppendMenuW(sys, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(sys, MF_STRING, IDM_SYS_TOPMOST, PCWSTR(top_txt.as_ptr()));
                 let _ = AppendMenuW(sys, MF_STRING, IDM_SYS_MINI, PCWSTR(mini_txt.as_ptr()));
+            }
+        }
+    }
+
+    fn update_system_menu_labels(&self) {
+        let s = i18n::tr(self.cfg.english);
+        unsafe {
+            let sys = GetSystemMenu(self.ctrl.hwnd, false);
+            if !sys.is_invalid() {
+                let top_flag = MF_BYCOMMAND
+                    | MF_STRING
+                    | if self.cfg.always_on_top {
+                        MF_CHECKED
+                    } else {
+                        MF_UNCHECKED
+                    };
+                let top_txt = to_wide(s.menu_topmost);
+                let mini_txt = to_wide(s.menu_mini);
+                let _ = ModifyMenuW(
+                    sys,
+                    IDM_SYS_TOPMOST as u32,
+                    top_flag,
+                    IDM_SYS_TOPMOST,
+                    PCWSTR(top_txt.as_ptr()),
+                );
+                let _ = ModifyMenuW(
+                    sys,
+                    IDM_SYS_MINI as u32,
+                    MF_BYCOMMAND | MF_STRING,
+                    IDM_SYS_MINI,
+                    PCWSTR(mini_txt.as_ptr()),
+                );
             }
         }
     }
@@ -990,7 +1183,7 @@ impl AppState {
         set_text(
             self.ctrl.hwnd,
             if self.cfg.always_on_top {
-                "VK Tiny [Поверх]"
+                i18n::tr(self.cfg.english).title_topmost
             } else {
                 "VK Tiny"
             },
@@ -1040,6 +1233,7 @@ impl AppState {
             th.set(t);
         });
         unsafe {
+            theme::update_gdi_accent(pal);
             for h in [
                 self.ctrl.slider_seek,
                 self.ctrl.slider_vol,
@@ -1094,45 +1288,53 @@ impl AppState {
         }
     }
 
-    fn first_mix_index(&self) -> Option<usize> {
-        self.playlists.iter().position(|p| p.is_mix)
-    }
-
-    fn sidebar_len(&self) -> usize {
-        if self.first_mix_index().is_some() {
-            self.playlists.len() + 1
-        } else {
-            self.playlists.len()
-        }
-    }
-
-    /// Maps a visual row in `lv_playlists` to either a playlist/mix index or the non-clickable "ДЛЯ ВАС" header.
-    fn sidebar_playlist_at(&self, row: usize) -> Option<usize> {
-        match self.first_mix_index() {
-            Some(mix_pos) => {
-                if row < mix_pos {
-                    Some(row)
-                } else if row == mix_pos {
-                    None
-                } else {
-                    let pidx = row - 1;
-                    (pidx < self.playlists.len()).then_some(pidx)
+    fn rebuild_sidebar_rows(&mut self) {
+        self.sidebar_rows.clear();
+        self.sidebar_rows.reserve(self.playlists.len() + 2);
+        let mut pl_hdr_added = false;
+        let mut mix_hdr_added = false;
+        for (i, p) in self.playlists.iter().enumerate() {
+            if p.id == -1 {
+                self.sidebar_rows.push(SidebarRow::Playlist(i));
+            } else if p.is_mix || p.id == -2 {
+                if !mix_hdr_added {
+                    self.sidebar_rows.push(SidebarRow::ForYouHeader);
+                    mix_hdr_added = true;
                 }
+                self.sidebar_rows.push(SidebarRow::Playlist(i));
+            } else {
+                if !pl_hdr_added {
+                    self.sidebar_rows.push(SidebarRow::PlaylistsHeader);
+                    pl_hdr_added = true;
+                }
+                self.sidebar_rows.push(SidebarRow::Playlist(i));
             }
-            None => (row < self.playlists.len()).then_some(row),
         }
     }
 
-    fn is_mix_header_row(&self, row: usize) -> bool {
-        self.first_mix_index() == Some(row)
+    #[inline]
+    fn sidebar_playlist_at(&self, row: usize) -> Option<usize> {
+        match self.sidebar_rows.get(row).copied()? {
+            SidebarRow::Playlist(i) => Some(i),
+            SidebarRow::PlaylistsHeader | SidebarRow::ForYouHeader => None,
+        }
     }
 
-    fn sync_playlist_list_count(&self) {
+    #[inline]
+    fn sidebar_header_at(&self, row: usize) -> Option<SidebarRow> {
+        match self.sidebar_rows.get(row).copied()? {
+            SidebarRow::Playlist(_) => None,
+            h => Some(h),
+        }
+    }
+
+    fn sync_playlist_list_count(&mut self) {
+        self.rebuild_sidebar_rows();
         unsafe {
             SendMessageW(
                 self.ctrl.lv_playlists,
                 LVM_SETITEMCOUNT,
-                Some(WPARAM(self.sidebar_len())),
+                Some(WPARAM(self.sidebar_rows.len())),
                 Some(LPARAM((LVSICF_NOINVALIDATEALL | LVSICF_NOSCROLL) as isize)),
             );
             let _ = InvalidateRect(Some(self.ctrl.lv_playlists), None, false);
@@ -1155,8 +1357,8 @@ impl AppState {
             for r in 0..self.queue.display_len() {
                 if let Some((tidx, _)) = self.queue.display_item_at(r) {
                     if let Some(t) = self.all_tracks.get(tidx) {
-                        if t.artist.to_lowercase().contains(&q)
-                            || t.title.to_lowercase().contains(&q)
+                        if contains_ignore_case(&t.artist, &q)
+                            || contains_ignore_case(&t.title, &q)
                         {
                             rows.push(r);
                         }
@@ -1214,7 +1416,8 @@ impl AppState {
         let label = t.display_name();
         self.queue.add_manual(track_idx);
         self.sync_queue_list_count();
-        self.status_override = Some(format!("+ В очередь: {label}"));
+        let prefix = i18n::tr(self.cfg.english).added_to_queue;
+        self.status_override = Some(format!("{prefix}: {label}"));
         self.status_clear_ticks = 10;
         self.refresh_status_label();
         if self.queue.manual_count() == 1 {
@@ -1297,6 +1500,7 @@ impl AppState {
     fn hide_to_tray(&self) {
         unsafe {
             let _ = ShowWindow(self.ctrl.hwnd, SW_HIDE);
+            theme::sync_marquee_timer(self.ctrl.lbl_now_playing);
         }
         trim_working_set();
     }
@@ -1306,6 +1510,7 @@ impl AppState {
             let _ = ShowWindow(self.ctrl.hwnd, SW_RESTORE);
             let _ = ShowWindow(self.ctrl.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.ctrl.hwnd);
+            theme::sync_marquee_timer(self.ctrl.lbl_now_playing);
         }
     }
 
@@ -1321,13 +1526,18 @@ impl AppState {
             return;
         };
         if force_refresh {
-            self.playlist_cache.clear();
+            self.cached_all_music = None;
         }
         let hwnd_raw = self.ctrl.hwnd.0 as isize;
         let q = self.ui_queue.clone();
         let c_pl = client.clone();
         thread::spawn(move || {
             let res = c_pl.load_playlists();
+            if let Ok(ref pls) = res {
+                if !pls.is_empty() {
+                    cache::save_playlists(pls);
+                }
+            }
             let uid = c_pl.user_id();
             post_ui_msg(hwnd_raw, &q, UiMsg::PlaylistsLoaded(res, uid));
         });
@@ -1349,53 +1559,64 @@ impl AppState {
         let Some(pl) = self.playlists.get(self.active_playlist_idx).cloned() else {
             return;
         };
-        let uid_hint = self
-            .session
-            .as_ref()
-            .map(|s| s.user_id)
-            .unwrap_or(0);
+        self.playlist_load_gen = self.playlist_load_gen.wrapping_add(1);
+        let load_gen = self.playlist_load_gen;
+
+        let uid_hint = self.session.as_ref().map(|s| s.user_id).unwrap_or(0);
         let owner_hint = if pl.owner_id != 0 { pl.owner_id } else { uid_hint };
         let key = (owner_hint, pl.id);
 
         let is_mix = pl.is_mix || pl.id == -2;
         if !force_refresh && !is_mix {
-            // 1) Instant in-memory zero-copy hit
-            if let Some(cached) = self.playlist_cache.get(&key).cloned() {
-                self.all_tracks = cached;
-                self.queue.clear_for_playlist_change();
-                self.status_override = None;
-                self.status_clear_ticks = 0;
-                self.apply_filter();
-                self.queue
-                    .rebuild_auto(&self.filtered_indices, self.cfg.shuffle, None);
-                self.sync_queue_list_count();
-                return;
+            // 1) Instant zero-copy hit for "All music"
+            if let Some((ck, ref cached)) = self.cached_all_music {
+                if ck == key {
+                    self.all_tracks = cached.clone();
+                    self.queue.clear_all();
+                    self.is_loading_tracks = false;
+                    self.status_override = None;
+                    self.status_clear_ticks = 0;
+                    self.apply_filter();
+                    self.queue
+                        .rebuild_auto(&self.filtered_indices, self.cfg.shuffle, None);
+                    self.sync_queue_list_count();
+                    unsafe {
+                        let _ = EnableWindow(self.ctrl.btn_refresh, true);
+                    }
+                    return;
+                }
             }
-            // 2) Instant compact binary disk cache hit -> show immediately, then incremental sync in background!
+            // 2) Instant compact binary disk cache hit (~1-2 ms) -> show immediately, then incremental sync in background!
             if owner_hint > 0 {
                 if let Some(disk_tracks) = cache::load_tracks(owner_hint, pl.id) {
                     if !disk_tracks.is_empty() {
                         self.sync_user_library_ids_if_all(pl.id, &disk_tracks);
                         let arc: Arc<[Track]> = Arc::from(disk_tracks);
-                        self.playlist_cache.insert(key, arc.clone());
+                        if pl.id == -1 {
+                            self.cached_all_music = Some((key, arc.clone()));
+                        }
                         self.all_tracks = arc.clone();
-                        self.queue.clear_for_playlist_change();
-                        self.status_override = Some(if self.cfg.english {
-                            "Checking...".into()
-                        } else {
-                            "Проверка новых треков...".into()
-                        });
-                        // Failsafe auto-clear (~10s) so sync status can NEVER stay stuck on screen
+                        self.queue.clear_all();
+                        self.is_loading_tracks = false;
+                        self.status_override =
+                            Some(i18n::tr(self.cfg.english).sync_checking.into());
                         self.status_clear_ticks = 40;
-                        set_text(
-                            self.ctrl.lbl_now_playing,
-                            i18n::tr(self.cfg.english).ready_hint,
-                        );
+                        let is_playing_audio = self
+                            .audio
+                            .as_ref()
+                            .is_some_and(|a| a.state.is_playing.load(Ordering::Relaxed));
+                        if self.active_track().is_none() && !is_playing_audio {
+                            set_text(
+                                self.ctrl.lbl_now_playing,
+                                i18n::tr(self.cfg.english).ready_hint,
+                            );
+                        }
                         self.apply_filter();
                         self.queue
                             .rebuild_auto(&self.filtered_indices, self.cfg.shuffle, None);
                         self.sync_queue_list_count();
                         self.try_restore_session();
+                        trim_working_set();
 
                         if let Some(client) = self.vk_client.clone() {
                             let hwnd_raw = self.ctrl.hwnd.0 as isize;
@@ -1405,6 +1626,15 @@ impl AppState {
                                 let uid = client.user_id();
                                 let actual_key =
                                     (if pl.owner_id != 0 { pl.owner_id } else { uid }, pl.id);
+                                if let Ok(ref sync) = res {
+                                    if sync.changed {
+                                        cache::save_tracks(
+                                            actual_key.0,
+                                            actual_key.1,
+                                            &sync.tracks,
+                                        );
+                                    }
+                                }
                                 post_ui_msg(
                                     hwnd_raw,
                                     &q,
@@ -1425,15 +1655,17 @@ impl AppState {
         let Some(client) = self.vk_client.clone() else {
             return;
         };
-        if self.is_loading_tracks {
-            return;
-        }
-        self.is_loading_tracks = true;
-        self.status_override = Some(if self.cfg.english {
-            format!("Loading «{}»...", pl.title)
+        let display_title = if pl.id == -1 {
+            i18n::tr(self.cfg.english).all_music
         } else {
-            format!("Загрузка «{}»...", pl.title)
-        });
+            pl.title.as_ref()
+        };
+        self.is_loading_tracks = true;
+        self.status_override = Some(format!(
+            "{} «{}»...",
+            i18n::tr(self.cfg.english).loading_playlist,
+            display_title
+        ));
         self.status_clear_ticks = 0;
         self.refresh_status_label();
         unsafe {
@@ -1445,14 +1677,20 @@ impl AppState {
         thread::spawn(move || {
             let q_prog = q.clone();
             let res = client.load_playlist_tracks(&pl, |count| {
-                post_ui_msg(hwnd_raw, &q_prog, UiMsg::TrackProgress(count));
+                post_ui_msg(hwnd_raw, &q_prog, UiMsg::TrackProgress(load_gen, count));
             });
             let uid = client.user_id();
             let actual_key = (if pl.owner_id != 0 { pl.owner_id } else { uid }, pl.id);
+            if !is_mix {
+                if let Ok(ref tracks) = res {
+                    cache::save_tracks(actual_key.0, actual_key.1, tracks);
+                }
+            }
             post_ui_msg(
                 hwnd_raw,
                 &q,
                 UiMsg::TracksLoaded {
+                    load_gen,
                     playlist_key: actual_key,
                     res,
                     detected_uid: uid,
@@ -1462,13 +1700,14 @@ impl AppState {
     }
 
     fn sync_vk_search_list_count(&self) {
+        let s = i18n::tr(self.cfg.english);
         let count = self.vk_search_tracks.len();
         set_text(
             self.ctrl.lbl_vk_hdr,
             &if self.vk_search_debounce_ticks > 0 {
-                "ИЗ ВСЕГО ВК — поиск...".to_string()
+                s.vk_search_busy.to_string()
             } else {
-                format!("ИЗ ВСЕГО ВК ({count})")
+                format!("{} ({count})", s.vk_search_hdr)
             },
         );
         unsafe {
@@ -1486,6 +1725,7 @@ impl AppState {
         let Some(client) = self.vk_client.clone() else {
             return;
         };
+        self.pending_resume_ms = None;
         self.current_external_track = Some(track.clone());
         self.play_request_id += 1;
         let req_id = self.play_request_id;
@@ -1501,7 +1741,6 @@ impl AppState {
             let _ = InvalidateRect(Some(self.ctrl.slider_seek), None, false);
             let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
             let _ = InvalidateRect(Some(self.ctrl.btn_lib_action), None, false);
-            let _ = InvalidateRect(Some(self.ctrl.lv_vk_search), None, false);
         }
 
         let display = track.display_name();
@@ -1521,12 +1760,16 @@ impl AppState {
                     return;
                 }
                 if let Some(hbmp) = cover::fetch_and_decode_cover(&cover_url, &ua) {
+                    let bmp = OwnedBitmap(hbmp);
                     if active_req.load(Ordering::Relaxed) == req_id {
-                        post_ui_msg(hwnd_raw, &q, UiMsg::CoverLoaded { request_id: req_id, hbmp });
-                    } else {
-                        unsafe {
-                            let _ = DeleteObject(HBITMAP(hbmp as *mut _).into());
-                        }
+                        post_ui_msg(
+                            hwnd_raw,
+                            &q,
+                            UiMsg::CoverLoaded {
+                                request_id: req_id,
+                                bmp,
+                            },
+                        );
                     }
                 }
             });
@@ -1534,13 +1777,15 @@ impl AppState {
 
         if let Some(cached_url) = client.get_cached_url(track.owner_id, track.id) {
             if let Some(ref audio) = self.audio {
-                set_text(self.ctrl.lbl_now_playing, &display);
                 self.current_generation = audio.play(
                     cached_url,
                     client.cookie_header().to_string(),
                     client.user_agent().to_string(),
                     track.duration,
                 );
+                self.taskbar
+                    .update_playing(self.ctrl.hwnd, true, self.cfg.english);
+                self.sync_integrations(true);
                 unsafe {
                     let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
                 }
@@ -1574,14 +1819,13 @@ impl AppState {
         self.filtered_indices.clear();
         if low.is_empty() {
             self.filtered_indices.extend(0..self.all_tracks.len());
-            self.vk_search_tracks.clear();
+            self.vk_search_tracks = Vec::new();
             self.vk_search_pending_query.clear();
             self.vk_search_debounce_ticks = 0;
             self.vk_search_gen = self.vk_search_gen.wrapping_add(1);
         } else {
             for (idx, t) in self.all_tracks.iter().enumerate() {
-                if t.artist.to_lowercase().contains(&low) || t.title.to_lowercase().contains(&low)
-                {
+                if contains_ignore_case(&t.artist, &low) || contains_ignore_case(&t.title, &low) {
                     self.filtered_indices.push(idx);
                 }
             }
@@ -1600,7 +1844,6 @@ impl AppState {
             let _ = InvalidateRect(Some(self.ctrl.listview), None, false);
         }
         self.sync_vk_search_list_count();
-        // NOTE: Global search MUST NOT modify or filter the playback Queue!
         self.refresh_status_label();
     }
 
@@ -1611,8 +1854,7 @@ impl AppState {
             self.filtered_indices.extend(0..self.all_tracks.len());
         } else {
             for (idx, t) in self.all_tracks.iter().enumerate() {
-                if t.artist.to_lowercase().contains(&query)
-                    || t.title.to_lowercase().contains(&query)
+                if contains_ignore_case(&t.artist, &query) || contains_ignore_case(&t.title, &query)
                 {
                     self.filtered_indices.push(idx);
                 }
@@ -1704,12 +1946,16 @@ impl AppState {
                     return;
                 }
                 if let Some(hbmp) = cover::fetch_and_decode_cover(&cover_url, &ua) {
+                    let bmp = OwnedBitmap(hbmp);
                     if active_req.load(Ordering::Relaxed) == req_id {
-                        post_ui_msg(hwnd_raw, &q, UiMsg::CoverLoaded { request_id: req_id, hbmp });
-                    } else {
-                        unsafe {
-                            let _ = DeleteObject(HBITMAP(hbmp as *mut _).into());
-                        }
+                        post_ui_msg(
+                            hwnd_raw,
+                            &q,
+                            UiMsg::CoverLoaded {
+                                request_id: req_id,
+                                bmp,
+                            },
+                        );
                     }
                 }
             });
@@ -1718,19 +1964,26 @@ impl AppState {
         // Fast-skip unavailable VK tracks (no action/url hash) in 0 ms!
         if !track.is_playable() {
             self.retried_current_track = true;
-            self.handle_track_failure(track_idx, "Трек недоступен в VK");
+            self.handle_track_failure(track_idx, i18n::tr(self.cfg.english).track_unavailable);
             return;
         }
 
         if let Some(cached_url) = client.get_cached_url(track.owner_id, track.id) {
             if let Some(ref audio) = self.audio {
-                set_text(self.ctrl.lbl_now_playing, &display);
                 self.current_generation = audio.play(
                     cached_url,
                     client.cookie_header().to_string(),
                     client.user_agent().to_string(),
                     track.duration,
                 );
+                if let Some(resume_ms) = self.pending_resume_ms.take() {
+                    if resume_ms > 1500 && resume_ms + 3000 < track.duration as u64 * 1000 {
+                        audio.seek(resume_ms as f64 / 1000.0);
+                    }
+                }
+                self.taskbar
+                    .update_playing(self.ctrl.hwnd, true, self.cfg.english);
+                self.sync_integrations(true);
                 unsafe {
                     let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
                 }
@@ -1796,50 +2049,31 @@ impl AppState {
         }
     }
 
-    /// Dynamically scrolls ONLY the Queue panel so both the currently playing track
-    /// and upcoming track(s) stay visible (keeping finished tracks visible right above).
+    /// Schedules scrolling ONLY the Queue panel strictly AFTER `APP` borrow is dropped,
+    /// so `LVM_ENSUREVISIBLE` -> synchronous `WM_PAINT` can NEVER hit `RefCell` re-entrancy
+    /// and leave blank black rows!
     fn scroll_queue_to_current(&self) {
-        if self.queue_filter_rows.is_some() {
-            return;
-        }
-        let Some(cur_row) = self.queue.current_display_row() else {
-            return;
-        };
-        let total = self.queue.display_len();
-        if total == 0 {
+        if self.queue_filter_rows.is_some()
+            || self.queue.current_display_row().is_none()
+            || self.queue.display_len() == 0
+        {
             return;
         }
         unsafe {
-            let page =
-                (SendMessageW(self.ctrl.lv_queue, LVM_GETCOUNTPERPAGE, None, None).0 as usize)
-                    .max(1);
-            let desired_top = if page >= 6 {
-                cur_row.saturating_sub(2)
-            } else if page >= 3 {
-                cur_row.saturating_sub(1)
-            } else {
-                cur_row
-            };
-            let desired_bottom = (desired_top + page - 1).min(total - 1);
-            SendMessageW(
-                self.ctrl.lv_queue,
-                LVM_ENSUREVISIBLE,
-                Some(WPARAM(desired_bottom)),
-                Some(LPARAM(0)),
-            );
-            SendMessageW(
-                self.ctrl.lv_queue,
-                LVM_ENSUREVISIBLE,
-                Some(WPARAM(desired_top)),
-                Some(LPARAM(0)),
+            let _ = PostMessageW(
+                Some(self.ctrl.hwnd),
+                WM_APP_SCROLL_QUEUE,
+                WPARAM(0),
+                LPARAM(0),
             );
         }
     }
 
-    /// Repaints the playing-row indicator in Tracks & Queue WITHOUT jumping/scrolling the user's list!
+    /// Repaints the playing-row indicator in Tracks, VK Search & Queue WITHOUT jumping/scrolling!
     fn refresh_playing_highlight(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.ctrl.listview), None, false);
+            let _ = InvalidateRect(Some(self.ctrl.lv_vk_search), None, false);
             let _ = InvalidateRect(Some(self.ctrl.lv_queue), None, false);
         }
     }
@@ -1849,7 +2083,9 @@ impl AppState {
             return;
         };
         if !audio.state.is_playing.load(Ordering::Relaxed) {
-            if let Some(cur) = self.queue.current() {
+            if let Some(ext) = self.current_external_track.clone() {
+                self.play_external_track(ext);
+            } else if let Some(cur) = self.queue.current() {
                 self.play_track_index(cur);
             } else if let Some(&first) = self.filtered_indices.first() {
                 self.play_track_from_user_click(first);
@@ -1859,11 +2095,13 @@ impl AppState {
         let _ = audio.toggle_pause();
         let now_playing = audio.state.is_playing.load(Ordering::Relaxed)
             && !audio.state.is_paused.load(Ordering::Relaxed);
-        self.taskbar.update_playing(self.ctrl.hwnd, now_playing);
+        self.taskbar
+            .update_playing(self.ctrl.hwnd, now_playing, self.cfg.english);
         self.sync_integrations(now_playing);
         unsafe {
             let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
             let _ = InvalidateRect(Some(self.ctrl.listview), None, false);
+            let _ = InvalidateRect(Some(self.ctrl.lv_vk_search), None, false);
             let _ = InvalidateRect(Some(self.ctrl.lv_queue), None, false);
         }
     }
@@ -1877,6 +2115,21 @@ impl AppState {
         ) {
             self.sync_queue_list_count();
             self.play_track_index(idx);
+        }
+    }
+
+    /// Advances after a playback error WITHOUT resetting `consecutive_errors`,
+    /// so offline/broken states stop cleanly instead of skipping forever!
+    fn skip_track_after_error(&mut self) {
+        if let Some(idx) = self.queue.advance_next(
+            &self.filtered_indices,
+            self.cfg.shuffle,
+            self.cfg.repeat_one,
+            false,
+        ) {
+            self.sync_queue_list_count();
+            self.retried_current_track = false;
+            self.play_track_index_inner(idx);
         }
     }
 
@@ -1919,24 +2172,33 @@ impl AppState {
 
     fn refresh_status_label(&mut self) {
         let s = i18n::tr(self.cfg.english);
-        let ram = current_ram_mb();
         let text = if let Some(ref ov) = self.status_override {
-            format!("{ov}  •  {}: {ram:.1} {}", s.ram_word, s.mb_word)
+            ov.clone()
         } else if self.filtered_indices.len() != self.all_tracks.len() {
             format!(
-                "{} {}/{}  •  {}: {ram:.1} {}",
+                "{} {}/{}",
                 s.shown_word,
                 self.filtered_indices.len(),
-                self.all_tracks.len(),
-                s.ram_word,
-                s.mb_word
+                self.all_tracks.len()
             )
         } else {
-            format!("{}: {ram:.1} {}", s.ram_word, s.mb_word)
+            String::new()
         };
         if self.last_status_text != text {
+            let need_relayout = self.last_status_text.is_empty() != text.is_empty()
+                || self.last_status_text.len().abs_diff(text.len()) >= 6;
             set_text(self.ctrl.lbl_ram_status, &text);
             self.last_status_text = text;
+            if need_relayout {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(self.ctrl.hwnd),
+                        WM_APP_RELAYOUT,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
         }
     }
 
@@ -1986,6 +2248,9 @@ impl AppState {
             })
         });
         if let Some((pos_ms, dur_ms)) = play_pos {
+            if pos_ms >= 3000 && self.consecutive_errors > 0 {
+                self.consecutive_errors = 0;
+            }
             self.maybe_prefetch_next_track();
             if visible && !INTERACT.with(|s| s.get().seek_dragging) {
                 let (ps, ds) = ((pos_ms / 1000).min(dur_ms / 1000), dur_ms / 1000);
@@ -2017,9 +2282,13 @@ impl AppState {
         }
     }
 
-    fn drain_ui_queue(&mut self) -> Option<String> {
-        let msgs: Vec<UiMsg> = self.ui_queue.lock().ok()?.drain(..).collect();
-        let mut pending_error = None;
+    fn drain_ui_queue(&mut self) -> Vec<DeferredDialog> {
+        let mut dialogs = Vec::new();
+        let Ok(mut guard) = self.ui_queue.lock() else {
+            return dialogs;
+        };
+        let msgs: Vec<UiMsg> = guard.drain(..).collect();
+        drop(guard);
 
         for msg in msgs {
             match msg {
@@ -2027,19 +2296,29 @@ impl AppState {
                     self.persist_detected_uid(uid);
                     if let Ok(pls) = res {
                         if !pls.is_empty() {
-                            cache::save_playlists(&pls);
+                            let prev_key = self
+                                .playlists
+                                .get(self.active_playlist_idx)
+                                .map(|p| (p.owner_id, p.id));
                             self.playlists = pls;
-                            if self.active_playlist_idx >= self.playlists.len() {
-                                self.active_playlist_idx = 0;
-                            }
+                            self.active_playlist_idx = prev_key
+                                .and_then(|(oid, pid)| {
+                                    self.playlists.iter().position(|p| {
+                                        p.id == pid && (oid == 0 || p.owner_id == oid)
+                                    })
+                                })
+                                .unwrap_or(0);
                             self.sync_playlist_list_count();
                         }
                     }
                 }
-                UiMsg::TrackProgress(count) => {
-                    self.status_override = Some(format!("Загружено треков: {count}..."));
-                    self.status_clear_ticks = 0;
-                    self.refresh_status_label();
+                UiMsg::TrackProgress(load_gen, count) => {
+                    if load_gen == self.playlist_load_gen {
+                        let lbl = i18n::tr(self.cfg.english).loaded_tracks;
+                        self.status_override = Some(format!("{lbl}: {count}..."));
+                        self.status_clear_ticks = 0;
+                        self.refresh_status_label();
+                    }
                 }
                 UiMsg::TracksSynced {
                     playlist_key,
@@ -2050,9 +2329,10 @@ impl AppState {
                     match res {
                         Ok(sync) => {
                             if sync.changed {
-                                cache::save_tracks(playlist_key.0, playlist_key.1, &sync.tracks);
                                 let arc: Arc<[Track]> = Arc::from(sync.tracks);
-                                self.playlist_cache.insert(playlist_key, arc.clone());
+                                if playlist_key.1 == -1 {
+                                    self.cached_all_music = Some((playlist_key, arc.clone()));
+                                }
 
                                 let active_key = self.playlists.get(self.active_playlist_idx).map(|p| {
                                     let oid = if p.owner_id != 0 { p.owner_id } else { detected_uid };
@@ -2065,7 +2345,6 @@ impl AppState {
                                     if added > 0 {
                                         self.queue.shift_indices(added);
                                         self.rebuild_filtered_only();
-                                        // Prepend new track indices to upcoming auto queue if not searching
                                         if get_text(self.ctrl.edit_search).trim().is_empty() {
                                             self.queue.prepend_new_auto(added);
                                         }
@@ -2086,6 +2365,7 @@ impl AppState {
                                     self.status_clear_ticks = 0;
                                     self.refresh_status_label();
                                 }
+                                trim_working_set();
                             } else {
                                 self.status_override = None;
                                 self.status_clear_ticks = 0;
@@ -2093,7 +2373,6 @@ impl AppState {
                             }
                         }
                         Err(_) => {
-                            // Keep cached tracks silently usable if offline or rate-limited
                             self.status_override = None;
                             self.status_clear_ticks = 0;
                             self.refresh_status_label();
@@ -2101,34 +2380,38 @@ impl AppState {
                     }
                 }
                 UiMsg::TracksLoaded {
+                    load_gen,
                     playlist_key,
                     res,
                     detected_uid,
                 } => {
+                    self.persist_detected_uid(detected_uid);
+                    if load_gen != self.playlist_load_gen {
+                        // Stale playlist load finished after user already switched elsewhere;
+                        // disk cache was already written on the worker thread, just ignore UI apply.
+                        continue;
+                    }
                     self.is_loading_tracks = false;
                     unsafe {
                         let _ = EnableWindow(self.ctrl.btn_refresh, true);
                         let _ = InvalidateRect(Some(self.ctrl.btn_refresh), None, false);
                     }
-                    self.persist_detected_uid(detected_uid);
                     match res {
                         Ok(tracks) => {
-                            let is_mix = self
-                                .playlists
-                                .iter()
-                                .any(|p| p.owner_id == playlist_key.0 && p.id == playlist_key.1 && (p.is_mix || p.id == -2))
-                                || playlist_key.1 == -2;
-                            if !is_mix {
-                                cache::save_tracks(playlist_key.0, playlist_key.1, &tracks);
-                            }
                             self.sync_user_library_ids_if_all(playlist_key.1, &tracks);
                             let arc: Arc<[Track]> = Arc::from(tracks);
-                            self.playlist_cache.insert(playlist_key, arc.clone());
+                            if playlist_key.1 == -1 {
+                                self.cached_all_music = Some((playlist_key, arc.clone()));
+                            }
                             self.all_tracks = arc;
-                            self.queue.clear_for_playlist_change();
+                            self.queue.clear_all();
                             self.status_override = None;
                             self.status_clear_ticks = 0;
-                            if self.queue.current().is_none() {
+                            let is_playing_audio = self
+                                .audio
+                                .as_ref()
+                                .is_some_and(|a| a.state.is_playing.load(Ordering::Relaxed));
+                            if self.active_track().is_none() && !is_playing_audio {
                                 set_text(
                                     self.ctrl.lbl_now_playing,
                                     i18n::tr(self.cfg.english).ready_hint,
@@ -2142,10 +2425,11 @@ impl AppState {
                             trim_working_set();
                         }
                         Err(err) => {
-                            self.status_override = Some("Ошибка загрузки".into());
+                            self.status_override =
+                                Some(i18n::tr(self.cfg.english).load_error.into());
                             self.status_clear_ticks = 0;
                             self.refresh_status_label();
-                            pending_error = Some(err);
+                            dialogs.push(DeferredDialog::Error(err));
                         }
                     }
                 }
@@ -2186,7 +2470,20 @@ impl AppState {
                                     user_agent,
                                     duration_sec,
                                 );
-                                self.taskbar.update_playing(self.ctrl.hwnd, true);
+                                if track_idx != usize::MAX {
+                                    if let Some(resume_ms) = self.pending_resume_ms.take() {
+                                        if resume_ms > 1500
+                                            && resume_ms + 3000 < duration_sec as u64 * 1000
+                                        {
+                                            audio.seek(resume_ms as f64 / 1000.0);
+                                        }
+                                    }
+                                }
+                                self.taskbar.update_playing(
+                                    self.ctrl.hwnd,
+                                    true,
+                                    self.cfg.english,
+                                );
                                 self.sync_integrations(true);
                                 unsafe {
                                     let _ =
@@ -2196,24 +2493,23 @@ impl AppState {
                         }
                         Err(err) => {
                             if track_idx == usize::MAX {
-                                set_text(
-                                    self.ctrl.lbl_now_playing,
-                                    &format!("Ошибка воспроизведения: {err}"),
-                                );
+                                let msg = if err == crate::vk_api::AUTH_EXPIRED_ERR {
+                                    i18n::tr(self.cfg.english).session_expired.to_string()
+                                } else {
+                                    format!("{}: {err}", i18n::tr(self.cfg.english).play_error)
+                                };
+                                set_text(self.ctrl.lbl_now_playing, &msg);
                             } else {
                                 self.handle_track_failure(track_idx, &err);
                             }
                         }
                     }
                 }
-                UiMsg::CoverLoaded { request_id, hbmp } => {
+                UiMsg::CoverLoaded { request_id, bmp } => {
                     if request_id == self.play_request_id {
-                        self.set_cover_bitmap(hbmp);
-                    } else if hbmp != 0 {
-                        unsafe {
-                            let _ = DeleteObject(HBITMAP(hbmp as *mut _).into());
-                        }
+                        self.set_cover_bitmap(bmp.into_raw());
                     }
+                    // Otherwise `OwnedBitmap::drop` frees the HBITMAP automatically!
                 }
                 UiMsg::LibraryActionDone {
                     added,
@@ -2222,15 +2518,16 @@ impl AppState {
                     res,
                 } => match res {
                     Ok(()) => {
+                        let s = i18n::tr(self.cfg.english);
                         if added {
                             self.user_library_ids.insert(orig_key);
                             if let Some(nk) = new_key {
                                 self.user_library_ids.insert(nk);
                             }
-                            self.status_override = Some("✓ Добавлено в Мою музыку".into());
+                            self.status_override = Some(s.lib_added.into());
                         } else {
                             self.user_library_ids.remove(&orig_key);
-                            self.status_override = Some("✓ Удалено из Моей музыки".into());
+                            self.status_override = Some(s.lib_deleted.into());
                         }
                         self.status_clear_ticks = 12;
                         self.refresh_status_label();
@@ -2239,7 +2536,7 @@ impl AppState {
                         }
                     }
                     Err(e) => {
-                        pending_error = Some(e);
+                        dialogs.push(DeferredDialog::Error(e));
                     }
                 },
                 UiMsg::ExportDone { title, res } => match res {
@@ -2255,66 +2552,57 @@ impl AppState {
                     Err(e) => {
                         self.status_override = None;
                         self.refresh_status_label();
-                        show_error(self.ctrl.hwnd, &e);
+                        dialogs.push(DeferredDialog::Error(e));
                     }
                 },
-                UiMsg::UpdateChecked(res) => match res {
+                UiMsg::UpdateChecked(res, silent_if_none) => match res {
                     Ok(Some((tag, url))) => {
-                        let msg = if self.cfg.english {
-                            format!("New version available: {tag} (current: v{}).\n\nOpen Releases page?", env!("CARGO_PKG_VERSION"))
-                        } else {
-                            format!("Доступна новая версия: {tag} (текущая: v{}).\n\nОткрыть страницу релизов?", env!("CARGO_PKG_VERSION"))
-                        };
-                        let wm = to_wide(&msg);
-                        let cap = to_wide("VK Tiny");
-                        let ans = unsafe {
-                            MessageBoxW(
-                                Some(self.ctrl.hwnd),
-                                PCWSTR(wm.as_ptr()),
-                                PCWSTR(cap.as_ptr()),
-                                MB_YESNO | MB_ICONQUESTION,
-                            )
-                        };
-                        if ans == IDYES {
-                            let wu = to_wide(&url);
-                            unsafe {
-                                let _ = ShellExecuteW(
-                                    Some(self.ctrl.hwnd),
-                                    w!("open"),
-                                    PCWSTR(wu.as_ptr()),
-                                    None,
-                                    None,
-                                    SW_SHOW,
-                                );
-                            }
-                        }
+                        dialogs.push(DeferredDialog::UpdateAvailable {
+                            tag,
+                            url,
+                            english: self.cfg.english,
+                        });
                     }
-                    Ok(None) => {
-                        let msg = if self.cfg.english {
-                            format!("You have the latest version (v{}).", env!("CARGO_PKG_VERSION"))
-                        } else {
-                            format!("Установлена последняя версия (v{}).", env!("CARGO_PKG_VERSION"))
-                        };
-                        let wm = to_wide(&msg);
-                        let cap = to_wide("VK Tiny");
-                        unsafe {
-                            let _ = MessageBoxW(
-                                Some(self.ctrl.hwnd),
-                                PCWSTR(wm.as_ptr()),
-                                PCWSTR(cap.as_ptr()),
-                                MB_OK,
-                            );
-                        }
+                    Ok(None) if !silent_if_none => {
+                        dialogs.push(DeferredDialog::UpdateUpToDate {
+                            english: self.cfg.english,
+                        });
                     }
-                    Err(e) => show_error(self.ctrl.hwnd, &e),
+                    Ok(None) => {}
+                    Err(e) if !silent_if_none => dialogs.push(DeferredDialog::Error(e)),
+                    Err(_) => {}
                 },
                 UiMsg::Player(ev) => match ev {
                     PlayerEvent::TrackEnded(gen) if gen == self.current_generation => {
                         self.consecutive_errors = 0;
-                        self.next_track(true);
+                        if self.current_external_track.is_some() {
+                            self.taskbar
+                                .update_playing(self.ctrl.hwnd, false, self.cfg.english);
+                            self.sync_integrations(false);
+                            self.refresh_playing_highlight();
+                            unsafe {
+                                let _ =
+                                    InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
+                            }
+                        } else {
+                            self.next_track(true);
+                        }
                     }
                     PlayerEvent::TrackError(gen, err) if gen == self.current_generation => {
-                        if let Some(tidx) = self.queue.current() {
+                        if let Some(ext) = self.current_external_track.clone() {
+                            if let Some(ref client) = self.vk_client {
+                                client.invalidate_cached_url(ext.owner_id, ext.id);
+                            }
+                            let pe = i18n::tr(self.cfg.english).play_error;
+                            set_text(self.ctrl.lbl_now_playing, &format!("{pe}: {err}"));
+                            self.taskbar
+                                .update_playing(self.ctrl.hwnd, false, self.cfg.english);
+                            self.sync_integrations(false);
+                            unsafe {
+                                let _ =
+                                    InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
+                            }
+                        } else if let Some(tidx) = self.queue.current() {
                             self.handle_track_failure(tidx, &err);
                         }
                     }
@@ -2322,7 +2610,7 @@ impl AppState {
                 },
             }
         }
-        pending_error
+        dialogs
     }
 
     fn persist_detected_uid(&mut self, uid: i64) {
@@ -2343,6 +2631,22 @@ impl AppState {
     }
 
     fn handle_track_failure(&mut self, track_idx: usize, err: &str) {
+        let s = i18n::tr(self.cfg.english);
+        if err == crate::vk_api::AUTH_EXPIRED_ERR {
+            self.consecutive_errors = 0;
+            self.retried_current_track = false;
+            if let Some(ref audio) = self.audio {
+                audio.stop();
+            }
+            set_text(self.ctrl.lbl_now_playing, s.session_expired);
+            self.taskbar
+                .update_playing(self.ctrl.hwnd, false, self.cfg.english);
+            self.sync_integrations(false);
+            unsafe {
+                let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
+            }
+            return;
+        }
         if !self.retried_current_track {
             self.retried_current_track = true;
             if let (Some(t), Some(ref client)) =
@@ -2350,7 +2654,7 @@ impl AppState {
             {
                 client.invalidate_cached_url(t.owner_id, t.id);
             }
-            set_text(self.ctrl.lbl_now_playing, "Переподключение к потоку...");
+            set_text(self.ctrl.lbl_now_playing, s.reconnecting);
             self.play_track_index_inner(track_idx);
             return;
         }
@@ -2361,22 +2665,48 @@ impl AppState {
         {
             set_text(
                 self.ctrl.lbl_now_playing,
-                &format!("Пропуск трека ({err})..."),
+                &format!("{} ({err})...", s.skipping_track),
             );
-            self.next_track(false);
+            self.skip_track_after_error();
         } else {
             self.consecutive_errors = 0;
             set_text(
                 self.ctrl.lbl_now_playing,
-                &format!("Ошибка воспроизведения: {err}"),
+                &format!("{}: {err}", s.play_error),
             );
+            self.taskbar
+                .update_playing(self.ctrl.hwnd, false, self.cfg.english);
+            self.sync_integrations(false);
             unsafe {
                 let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
             }
         }
     }
 
+    fn capture_window_size(&mut self) -> bool {
+        unsafe {
+            if IsIconic(self.ctrl.hwnd).as_bool() || IsZoomed(self.ctrl.hwnd).as_bool() {
+                return false;
+            }
+            let mut rc = RECT::default();
+            if GetWindowRect(self.ctrl.hwnd, &mut rc).is_ok() {
+                let w = (rc.right - rc.left).clamp(240, 4096);
+                let h = (rc.bottom - rc.top).clamp(108, 2160);
+                if self.cfg.window_width != w || self.cfg.window_height != h {
+                    self.cfg.window_width = w;
+                    self.cfg.window_height = h;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn save_session_position(&mut self) {
+        let mut dirty = false;
+        if self.cfg.remember_window_size {
+            dirty |= self.capture_window_size();
+        }
         if let Some((oid, tid)) = self.active_track().map(|t| (t.owner_id, t.id)) {
             self.cfg.last_track_owner_id = oid;
             self.cfg.last_track_id = tid;
@@ -2385,7 +2715,29 @@ impl AppState {
                 .as_ref()
                 .map(|a| a.state.position_ms.load(Ordering::Relaxed))
                 .unwrap_or(0);
+            dirty = true;
+        }
+        if dirty {
             config::save_config(&self.cfg);
+        }
+        // Persist the full ordered queue timeline (~17 bytes/track) so restarts never scramble it!
+        if let Some(pl) = self.playlists.get(self.active_playlist_idx) {
+            let (entries, cur_pos) = self.queue.export_entries();
+            if !entries.is_empty() {
+                let saved_entries: Vec<(i64, i64, bool)> = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let t = self.all_tracks.get(e.track_idx())?;
+                        Some((t.owner_id, t.id, e.is_manual()))
+                    })
+                    .collect();
+                cache::save_queue(&cache::SavedQueue {
+                    playlist_owner_id: pl.owner_id,
+                    playlist_id: pl.id,
+                    current_pos: cur_pos.filter(|&p| p < saved_entries.len()),
+                    entries: saved_entries,
+                });
+            }
         }
     }
 
@@ -2393,24 +2745,55 @@ impl AppState {
         if self.session_restored || self.queue.current().is_some() {
             return;
         }
-        let (oid, tid) = (self.cfg.last_track_owner_id, self.cfg.last_track_id);
-        if tid == 0 {
-            self.session_restored = true;
-            return;
+        let mut restored_queue = false;
+        if let Some(sq) = cache::load_queue() {
+            let mut by_id: HashMap<(i64, i64), usize> = HashMap::with_capacity(self.all_tracks.len());
+            for (i, t) in self.all_tracks.iter().enumerate() {
+                by_id.insert((t.owner_id, t.id), i);
+            }
+            let mut entries = Vec::with_capacity(sq.entries.len());
+            let mut mapped_cur = None;
+            for (raw_pos, (oid, tid, manual)) in sq.entries.into_iter().enumerate() {
+                if let Some(&idx) = by_id.get(&(oid, tid)) {
+                    if sq.current_pos == Some(raw_pos) {
+                        mapped_cur = Some(entries.len());
+                    }
+                    entries.push(crate::queue::QueueEntry::new(idx, manual));
+                }
+            }
+            if !entries.is_empty() {
+                self.queue.restore_entries(entries, mapped_cur);
+                restored_queue = true;
+            }
         }
-        if let Some(idx) = self
-            .all_tracks
-            .iter()
-            .position(|t| t.owner_id == oid && t.id == tid)
-        {
-            self.session_restored = true;
-            self.queue.select_from_list(idx, &self.filtered_indices, self.cfg.shuffle);
-            self.sync_queue_list_count();
-            self.scroll_queue_to_current();
+
+        if !restored_queue {
+            let (oid, tid) = (self.cfg.last_track_owner_id, self.cfg.last_track_id);
+            if tid == 0 {
+                self.session_restored = true;
+                return;
+            }
+            if let Some(idx) = self
+                .all_tracks
+                .iter()
+                .position(|t| t.owner_id == oid && t.id == tid)
+            {
+                self.queue
+                    .select_from_list(idx, &self.filtered_indices, self.cfg.shuffle);
+            } else {
+                return;
+            }
+        }
+
+        self.session_restored = true;
+        self.sync_queue_list_count();
+        self.scroll_queue_to_current();
+        if let Some(idx) = self.queue.current() {
             if let Some(t) = self.all_tracks.get(idx) {
                 set_text(self.ctrl.lbl_now_playing, &t.display_name());
                 let dur_ms = (t.duration as u64 * 1000).max(1);
                 let pos_ms = self.cfg.last_position_ms.min(dur_ms);
+                self.pending_resume_ms = (pos_ms > 1500 && pos_ms + 3000 < dur_ms).then_some(pos_ms);
                 let (ps, ds) = (pos_ms / 1000, dur_ms / 1000);
                 let time_txt = format!("{}:{:02} / {}:{:02}", ps / 60, ps % 60, ds / 60, ds % 60);
                 set_text(self.ctrl.lbl_time, &time_txt);
@@ -2437,7 +2820,7 @@ impl AppState {
             .map(|a| a.state.position_ms.load(Ordering::Relaxed))
             .unwrap_or(0);
 
-        if self.cfg.discord_rpc && !self.cfg.discord_client_id.trim().is_empty() {
+        if self.cfg.discord_rpc {
             if let Some(ref t) = track_opt {
                 let key = (t.owner_id, t.id, playing);
                 if key != self.last_discord_key {
@@ -2446,6 +2829,7 @@ impl AppState {
                         &self.cfg.discord_client_id,
                         &t.artist,
                         &t.title,
+                        t.cover_url.as_deref(),
                         t.duration,
                         pos_ms,
                         playing,
@@ -2468,8 +2852,6 @@ impl AppState {
         }
         set_text(self.ctrl.lbl_search, s.search_label);
         set_text(self.ctrl.btn_tray, s.tray);
-        set_text(self.ctrl.lbl_pl_hdr, s.playlists);
-        set_text(self.ctrl.lbl_vk_hdr, s.vk_search_hdr);
         let cue = to_wide(s.queue_cue);
         unsafe {
             SendMessageW(
@@ -2478,167 +2860,201 @@ impl AppState {
                 Some(WPARAM(1)),
                 Some(LPARAM(cue.as_ptr() as isize)),
             );
-            for (lv, col, text) in [
-                (self.ctrl.listview, 1, s.col_artist),
-                (self.ctrl.listview, 2, s.col_title),
-                (self.ctrl.listview, 3, s.col_time),
-                (self.ctrl.lv_vk_search, 1, s.col_artist),
-                (self.ctrl.lv_vk_search, 2, s.col_title),
-                (self.ctrl.lv_vk_search, 3, s.col_time),
-            ] {
-                let mut wt = to_wide(text);
-                let col_info = LVCOLUMNW {
-                    mask: LVCF_TEXT,
-                    pszText: windows::core::PWSTR(wt.as_mut_ptr()),
-                    ..Default::default()
-                };
-                SendMessageW(
-                    lv,
-                    LVM_SETCOLUMNW_MSG,
-                    Some(WPARAM(col)),
-                    Some(LPARAM(&col_info as *const _ as isize)),
-                );
-            }
         }
+        self.update_system_menu_labels();
+        self.apply_always_on_top();
+        let playing = self.audio.as_ref().is_some_and(|e| {
+            e.state.is_playing.load(Ordering::Relaxed) && !e.state.is_paused.load(Ordering::Relaxed)
+        });
+        self.taskbar
+            .update_playing(self.ctrl.hwnd, playing, self.cfg.english);
+        self.sync_vk_search_list_count();
         self.sync_queue_list_count_only();
         self.refresh_status_label();
     }
 
-    fn show_account_menu(&self) {
-        let s = i18n::tr(self.cfg.english);
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let dc_flags = if self.cfg.discord_rpc {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            };
-            let wa_flags = if self.cfg.use_windows_accent {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            };
-            let en_flags = if self.cfg.english {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            };
-            for (flags, id, label) in [
-                (dc_flags, IDM_SET_DISCORD, s.menu_discord),
-                (wa_flags, IDM_SET_WIN_ACCENT, s.menu_win_accent),
-                (en_flags, IDM_SET_LANG, s.menu_lang),
-                (MF_SEPARATOR, 0, ""),
-                (MF_STRING, IDM_TRAY_RELOGIN, s.menu_relogin),
-                (MF_STRING, IDM_TRAY_LOGOUT, s.menu_logout),
-                (MF_STRING, IDM_CHECK_UPDATE, s.menu_check_update),
-            ] {
-                if flags == MF_SEPARATOR {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                } else {
-                    let w = to_wide(label);
-                    let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
-                }
-            }
-            let mut rc = RECT::default();
-            let _ = GetWindowRect(self.ctrl.btn_account, &mut rc);
-            let _ = SetForegroundWindow(self.ctrl.hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_TOPALIGN,
-                rc.left,
-                rc.bottom + 2,
-                None,
-                self.ctrl.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
+    fn account_menu_snapshot(&self) -> AccountMenuSnapshot {
+        AccountMenuSnapshot {
+            hwnd: self.ctrl.hwnd,
+            btn_account: self.ctrl.btn_account,
+            english: self.cfg.english,
+            discord_rpc: self.cfg.discord_rpc,
+            use_windows_accent: self.cfg.use_windows_accent,
+            marquee_title: self.cfg.marquee_title,
+            remember_window_size: self.cfg.remember_window_size,
         }
     }
 
-    /// Compact right-click menu inside the player window (zero tray clutter).
-    fn show_player_context_menu(&self) {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let top_flags = if self.cfg.always_on_top {
-                MF_STRING | MF_CHECKED
-            } else {
-                MF_STRING | MF_UNCHECKED
-            };
-            let s = i18n::tr(self.cfg.english);
-            let mut items: Vec<(windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS, usize, &str)> = Vec::new();
-            if self.active_track().is_some() {
-                items.push((MF_STRING, IDM_ACT_SAVE_MP3, s.menu_save_mp3));
-                items.push((MF_SEPARATOR, 0, ""));
-            }
-            items.extend([
-                (top_flags, IDM_TRAY_TOPMOST, s.menu_topmost),
-                (MF_STRING, IDM_TRAY_MINI, s.menu_mini),
-            ]);
-            for (flags, id, label) in items {
-                if flags == MF_SEPARATOR {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                } else {
-                    let w = to_wide(label);
-                    let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
-                }
-            }
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.ctrl.hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.ctrl.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
+    fn player_menu_snapshot(&self) -> PlayerMenuSnapshot {
+        PlayerMenuSnapshot {
+            hwnd: self.ctrl.hwnd,
+            english: self.cfg.english,
+            always_on_top: self.cfg.always_on_top,
+            has_active_track: self.active_track().is_some(),
         }
     }
 
-    /// Compact tray icon right-click menu.
-    fn show_tray_menu(&self) {
-        unsafe {
-            let Ok(menu) = CreatePopupMenu() else {
-                return;
-            };
-            let s = i18n::tr(self.cfg.english);
-            for (flags, id, label) in [
-                (MF_STRING, IDM_TRAY_SHOW, s.menu_show),
-                (MF_SEPARATOR, 0, ""),
-                (MF_STRING, IDM_TRAY_PLAY_PAUSE, s.menu_play_pause),
-                (MF_STRING, IDM_TRAY_NEXT, s.menu_next),
-                (MF_STRING, IDM_TRAY_PREV, s.menu_prev),
-                (MF_SEPARATOR, 0, ""),
-                (MF_STRING, IDM_TRAY_EXIT, s.menu_exit),
-            ] {
-                if flags == MF_SEPARATOR {
-                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                } else {
-                    let w = to_wide(label);
-                    let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
-                }
+    fn tray_menu_snapshot(&self) -> (HWND, bool) {
+        (self.ctrl.hwnd, self.cfg.english)
+    }
+}
+
+struct AccountMenuSnapshot {
+    hwnd: HWND,
+    btn_account: HWND,
+    english: bool,
+    discord_rpc: bool,
+    use_windows_accent: bool,
+    marquee_title: bool,
+    remember_window_size: bool,
+}
+
+struct PlayerMenuSnapshot {
+    hwnd: HWND,
+    english: bool,
+    always_on_top: bool,
+    has_active_track: bool,
+}
+
+/// Opens the Gear settings menu strictly AFTER dropping `APP` borrow so modal `TrackPopupMenu`
+/// can NEVER block `TIMER_UI_TICK`, `WM_APP_WAKE`, or cause a spin-loop / Alt+Tab hang!
+fn open_account_menu(snap: AccountMenuSnapshot) {
+    let s = i18n::tr(snap.english);
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let chk = |on: bool| {
+            if on {
+                MF_STRING | MF_CHECKED
+            } else {
+                MF_STRING | MF_UNCHECKED
             }
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(self.ctrl.hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                None,
-                self.ctrl.hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
+        };
+        for (flags, id, label) in [
+            (chk(snap.discord_rpc), IDM_SET_DISCORD, s.menu_discord),
+            (
+                chk(snap.use_windows_accent),
+                IDM_SET_WIN_ACCENT,
+                s.menu_win_accent,
+            ),
+            (chk(snap.marquee_title), IDM_SET_MARQUEE, s.menu_marquee),
+            (
+                chk(snap.remember_window_size),
+                IDM_SET_REMEMBER_SIZE,
+                s.menu_remember_size,
+            ),
+            (chk(snap.english), IDM_SET_LANG, s.menu_lang),
+            (MF_SEPARATOR, 0, ""),
+            (MF_STRING, IDM_TRAY_RELOGIN, s.menu_relogin),
+            (MF_STRING, IDM_TRAY_LOGOUT, s.menu_logout),
+            (MF_STRING, IDM_CHECK_UPDATE, s.menu_check_update),
+        ] {
+            if flags == MF_SEPARATOR {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            } else {
+                let w = to_wide(label);
+                let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
+            }
         }
+        let mut rc = RECT::default();
+        let _ = GetWindowRect(snap.btn_account, &mut rc);
+        let _ = SetForegroundWindow(snap.hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_TOPALIGN,
+            rc.left,
+            rc.bottom + 2,
+            None,
+            snap.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+    }
+}
+
+/// Compact right-click menu inside the player window (opened strictly outside `APP` borrow).
+fn open_player_context_menu(snap: PlayerMenuSnapshot) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let top_flags = if snap.always_on_top {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING | MF_UNCHECKED
+        };
+        let s = i18n::tr(snap.english);
+        let mut items: Vec<(windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS, usize, &str)> =
+            Vec::new();
+        if snap.has_active_track {
+            items.push((MF_STRING, IDM_ACT_SAVE_MP3, s.menu_save_mp3));
+            items.push((MF_SEPARATOR, 0, ""));
+        }
+        items.extend([
+            (top_flags, IDM_TRAY_TOPMOST, s.menu_topmost),
+            (MF_STRING, IDM_TRAY_MINI, s.menu_mini),
+        ]);
+        for (flags, id, label) in items {
+            if flags == MF_SEPARATOR {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            } else {
+                let w = to_wide(label);
+                let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
+            }
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(snap.hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            snap.hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+    }
+}
+
+/// Compact tray icon right-click menu (opened strictly outside `APP` borrow).
+fn open_tray_menu(hwnd: HWND, english: bool) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let s = i18n::tr(english);
+        for (flags, id, label) in [
+            (MF_STRING, IDM_TRAY_SHOW, s.menu_show),
+            (MF_SEPARATOR, 0, ""),
+            (MF_STRING, IDM_TRAY_PLAY_PAUSE, s.menu_play_pause),
+            (MF_STRING, IDM_TRAY_NEXT, s.menu_next),
+            (MF_STRING, IDM_TRAY_PREV, s.menu_prev),
+            (MF_SEPARATOR, 0, ""),
+            (MF_STRING, IDM_TRAY_EXIT, s.menu_exit),
+        ] {
+            if flags == MF_SEPARATOR {
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            } else {
+                let w = to_wide(label);
+                let _ = AppendMenuW(menu, flags, id, PCWSTR(w.as_ptr()));
+            }
+        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -2655,35 +3071,36 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
             FillRect(hdc, &rc, THEME.with(|t| t.get().brush_bg));
 
-            // Paint sleek dark rounded frames around the vertically centered search EDIT controls
-            let (s_rc, q_rc) = INTERACT.with(|s| {
+            // Paint sleek dark rounded frames around search EDIT controls using cached GDI objects
+            let (s_rc, q_rc, qh_rc, p_rc) = INTERACT.with(|s| {
                 let st = s.get();
-                (st.search_box_rc, st.q_search_box_rc)
+                (
+                    st.search_box_rc,
+                    st.q_search_box_rc,
+                    st.q_hdr_div_rc,
+                    st.player_div_rc,
+                )
             });
-            let pen = CreatePen(PS_SOLID, 1, COLORREF(CLR_DIVIDER));
-            let brush = THEME.with(|t| t.get().brush_edit);
-            let op = SelectObject(hdc, pen.into());
-            let ob = SelectObject(hdc, brush.into());
             for box_rc in [s_rc, q_rc] {
                 if box_rc.right > box_rc.left && box_rc.bottom > box_rc.top {
-                    let _ = RoundRect(
-                        hdc,
-                        box_rc.left,
-                        box_rc.top,
-                        box_rc.right,
-                        box_rc.bottom,
-                        6,
-                        6,
-                    );
+                    theme::paint_search_pill(hdc, &box_rc);
                 }
             }
-            SelectObject(hdc, op);
-            SelectObject(hdc, ob);
-            let _ = DeleteObject(pen.into());
+            for div_rc in [qh_rc, p_rc] {
+                if div_rc.right > div_rc.left && div_rc.bottom > div_rc.top {
+                    theme::paint_h_divider(hdc, &div_rc);
+                }
+            }
             LRESULT(1)
         }
         WM_SIZE => {
+            if wparam.0 == 1 /* SIZE_MINIMIZED */ {
+                theme::sync_marquee_timer(THEME.with(|t| t.get().lbl_now_playing));
+                trim_working_set();
+                return LRESULT(0);
+            }
             relayout_now();
+            theme::sync_marquee_timer(THEME.with(|t| t.get().lbl_now_playing));
             LRESULT(0)
         }
         WM_DWMCOLORIZATIONCOLORCHANGED => {
@@ -2707,16 +3124,22 @@ unsafe extern "system" fn main_wnd_proc(
         WM_CONTEXTMENU => {
             let src = HWND(wparam.0 as *mut _);
             let theme = THEME.with(|t| t.get());
-            if src == theme.lv_tracks || src == theme.lv_queue {
+            if src == theme.lv_tracks
+                || src == theme.lv_queue
+                || src == theme.lv_playlists
+                || src == theme.lv_vk_search
+                || src == theme.hdr_tracks
+            {
                 return LRESULT(0);
             }
-            APP.with(|a| {
-                if let Ok(b) = a.try_borrow() {
-                    if let Some(app) = b.as_ref() {
-                        app.show_player_context_menu();
-                    }
-                }
+            let snap = APP.with(|a| {
+                a.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|app| app.player_menu_snapshot()))
             });
+            if let Some(s) = snap {
+                open_player_context_menu(s);
+            }
             LRESULT(0)
         }
         WM_DRAWITEM => {
@@ -2731,7 +3154,6 @@ unsafe extern "system" fn main_wnd_proc(
             SetBkColor(hdc, COLORREF(CLR_BG));
             let muted = ctl == t.lbl_ram_status
                 || ctl == t.lbl_time
-                || ctl == t.lbl_pl_hdr
                 || ctl == t.lbl_q_hdr
                 || ctl == t.lbl_vk_hdr;
             SetTextColor(hdc, COLORREF(if muted { CLR_MUTED } else { CLR_TEXT }));
@@ -2746,23 +3168,127 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(t.brush_edit.0 as isize)
         }
         WM_TIMER if wparam.0 == TIMER_UI_TICK => {
-            APP.with(|a| {
+            let has_pending = APP.with(|a| {
                 if let Ok(mut b) = a.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
                         app.on_timer_tick();
+                        return app.ui_queue.lock().is_ok_and(|q| !q.is_empty());
                     }
                 }
+                false
             });
+            if has_pending {
+                let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_APP_RELAYOUT => {
+            relayout_now();
+            LRESULT(0)
+        }
+        WM_APP_SCROLL_QUEUE => {
+            // Read indices and DROP `APP` borrow BEFORE sending `LVM_ENSUREVISIBLE`!
+            let target = APP.with(|a| {
+                a.try_borrow().ok().and_then(|b| {
+                    let app = b.as_ref()?;
+                    if app.queue_filter_rows.is_some() {
+                        return None;
+                    }
+                    let cur_row = app.queue.current_display_row()?;
+                    let total = app.queue.display_len();
+                    (total > 0).then_some((app.ctrl.lv_queue, cur_row, total))
+                })
+            });
+            if let Some((lv, cur_row, total)) = target {
+                let page = (SendMessageW(lv, LVM_GETCOUNTPERPAGE, None, None).0 as usize).max(1);
+                let desired_top = if page >= 6 {
+                    cur_row.saturating_sub(2)
+                } else if page >= 3 {
+                    cur_row.saturating_sub(1)
+                } else {
+                    cur_row
+                };
+                let desired_bottom = (desired_top + page - 1).min(total - 1);
+                SendMessageW(
+                    lv,
+                    LVM_ENSUREVISIBLE,
+                    Some(WPARAM(desired_bottom)),
+                    Some(LPARAM(0)),
+                );
+                SendMessageW(
+                    lv,
+                    LVM_ENSUREVISIBLE,
+                    Some(WPARAM(desired_top)),
+                    Some(LPARAM(0)),
+                );
+                let _ = InvalidateRect(Some(lv), None, false);
+            }
             LRESULT(0)
         }
         WM_APP_WAKE => {
-            let err = APP.with(|a| {
+            let dialogs_opt = APP.with(|a| {
                 a.try_borrow_mut()
                     .ok()
-                    .and_then(|mut b| b.as_mut()?.drain_ui_queue())
+                    .map(|mut b| b.as_mut().map_or_else(Vec::new, |app| app.drain_ui_queue()))
             });
-            if let Some(e) = err {
-                show_error(hwnd, &e);
+            match dialogs_opt {
+                Some(dialogs) => {
+                    // Display modal dialogs strictly AFTER dropping `APP` borrow (zero blank-list re-entrancy!)
+                    for dlg in dialogs {
+                        match dlg {
+                            DeferredDialog::Error(e) => show_error(hwnd, &e),
+                            DeferredDialog::UpdateAvailable { tag, url, english } => {
+                                let msg = if english {
+                                    format!(
+                                        "New version available: {tag} (current: v{}).\n\nOpen Releases page?",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                } else {
+                                    format!(
+                                        "Доступна новая версия: {tag} (текущая: v{}).\n\nОткрыть страницу релизов?",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                };
+                                let wm = to_wide(&msg);
+                                let cap = to_wide("VK Tiny");
+                                let ans = MessageBoxW(
+                                    Some(hwnd),
+                                    PCWSTR(wm.as_ptr()),
+                                    PCWSTR(cap.as_ptr()),
+                                    MB_YESNO | MB_ICONQUESTION,
+                                );
+                                if ans == IDYES {
+                                    open_in_default_browser(&url);
+                                }
+                            }
+                            DeferredDialog::UpdateUpToDate { english } => {
+                                let msg = if english {
+                                    format!(
+                                        "You have the latest version (v{}).",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                } else {
+                                    format!(
+                                        "Установлена последняя версия (v{}).",
+                                        env!("CARGO_PKG_VERSION")
+                                    )
+                                };
+                                let wm = to_wide(&msg);
+                                let cap = to_wide("VK Tiny");
+                                let _ = MessageBoxW(
+                                    Some(hwnd),
+                                    PCWSTR(wm.as_ptr()),
+                                    PCWSTR(cap.as_ptr()),
+                                    MB_OK,
+                                );
+                            }
+                        }
+                    }
+                }
+                None => {
+                    // Never tight-repost WM_APP_WAKE (would spin 100% of a core during modal loops);
+                    // `TIMER_UI_TICK` checks `ui_queue` every 250ms and wakes cleanly.
+                }
             }
             LRESULT(0)
         }
@@ -2779,13 +3305,16 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                     }
                 }),
-                WM_RBUTTONUP => APP.with(|a| {
-                    if let Ok(b) = a.try_borrow() {
-                        if let Some(app) = b.as_ref() {
-                            app.show_tray_menu();
-                        }
+                WM_RBUTTONUP => {
+                    let snap = APP.with(|a| {
+                        a.try_borrow()
+                            .ok()
+                            .and_then(|b| b.as_ref().map(|app| app.tray_menu_snapshot()))
+                    });
+                    if let Some((h, en)) = snap {
+                        open_tray_menu(h, en);
                     }
-                }),
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -2829,6 +3358,10 @@ unsafe extern "system" fn main_wnd_proc(
                                 if let Some(ref audio) = app.audio {
                                     audio.stop();
                                 }
+                                app.taskbar
+                                    .update_playing(app.ctrl.hwnd, false, app.cfg.english);
+                                app.sync_integrations(false);
+                                app.refresh_playing_highlight();
                                 let _ = InvalidateRect(Some(app.ctrl.btn_play_pause), None, false);
                             }
                             _ => {}
@@ -2855,11 +3388,6 @@ unsafe extern "system" fn main_wnd_proc(
                         }
                         app.remove_tray_icon();
                         app.set_cover_bitmap(0);
-                        let _ = DeleteObject(app.font_normal.into());
-                        let _ = DeleteObject(app.font_bold.into());
-                        let _ = DeleteObject(app.brush_bg.into());
-                        let _ = DeleteObject(app.brush_edit.into());
-                        let _ = DestroyIcon(app.tray_icon);
                     }
                 }
             });
@@ -2867,10 +3395,17 @@ unsafe extern "system" fn main_wnd_proc(
             LRESULT(0)
         }
         _ => {
-            let is_tb = APP.with(|a| {
+            let (is_tb, is_tray_recreate) = APP.with(|a| {
                 a.try_borrow()
                     .ok()
-                    .is_some_and(|b| b.as_ref().is_some_and(|app| msg != 0 && msg == app.taskbar_msg))
+                    .and_then(|b| {
+                        let app = b.as_ref()?;
+                        Some((
+                            msg != 0 && msg == app.taskbar_msg,
+                            msg != 0 && msg == app.taskbar_created_msg,
+                        ))
+                    })
+                    .unwrap_or((false, false))
             });
             if is_tb {
                 APP.with(|a| {
@@ -2880,7 +3415,22 @@ unsafe extern "system" fn main_wnd_proc(
                                 e.state.is_playing.load(Ordering::Relaxed)
                                     && !e.state.is_paused.load(Ordering::Relaxed)
                             });
-                            app.taskbar.install(hwnd, playing);
+                            app.taskbar.install(hwnd, playing, app.cfg.english);
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
+            if is_tray_recreate {
+                APP.with(|a| {
+                    if let Ok(mut b) = a.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            app.tray_added = false;
+                            let tip = app
+                                .active_track()
+                                .map(|t| format!("VK Tiny: {}", t.display_name()))
+                                .unwrap_or_else(|| "VK Tiny".to_string());
+                            app.add_tray_icon(&tip);
                         }
                     }
                 });
@@ -2895,13 +3445,16 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
     let id = wparam.0 & 0xFFFF;
     let notif = (wparam.0 >> 16) & 0xFFFF;
     match id {
-        ID_BTN_ACCOUNT => APP.with(|a| {
-            if let Ok(b) = a.try_borrow() {
-                if let Some(app) = b.as_ref() {
-                    app.show_account_menu();
-                }
+        ID_BTN_ACCOUNT => {
+            let snap = APP.with(|a| {
+                a.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|app| app.account_menu_snapshot()))
+            });
+            if let Some(s) = snap {
+                open_account_menu(s);
             }
-        }),
+        }
         x if x == taskbar::THUMB_PREV_ID as usize => APP.with(|a| {
             if let Ok(mut b) = a.try_borrow_mut() {
                 if let Some(app) = b.as_mut() {
@@ -2923,6 +3476,32 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                 }
             }
         }),
+        IDM_SET_MARQUEE => {
+            let res = APP.with(|a| {
+                a.try_borrow_mut().ok().and_then(|mut b| {
+                    let app = b.as_mut()?;
+                    app.cfg.marquee_title = !app.cfg.marquee_title;
+                    config::save_config(&app.cfg);
+                    Some((app.ctrl.lbl_now_playing, app.cfg.marquee_title))
+                })
+            });
+            if let Some((h, enabled)) = res {
+                theme::set_marquee_enabled(enabled);
+                theme::sync_marquee_timer(h);
+                let _ = InvalidateRect(Some(h), None, false);
+            }
+        }
+        IDM_SET_REMEMBER_SIZE => APP.with(|a| {
+            if let Ok(mut b) = a.try_borrow_mut() {
+                if let Some(app) = b.as_mut() {
+                    app.cfg.remember_window_size = !app.cfg.remember_window_size;
+                    if app.cfg.remember_window_size {
+                        app.capture_window_size();
+                    }
+                    config::save_config(&app.cfg);
+                }
+            }
+        }),
         IDM_SET_WIN_ACCENT => APP.with(|a| {
             if let Ok(mut b) = a.try_borrow_mut() {
                 if let Some(app) = b.as_mut() {
@@ -2937,37 +3516,24 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                 }
             }
         }),
-        IDM_SET_DISCORD => {
-            let need_hint = APP.with(|a| {
-                a.try_borrow_mut().ok().and_then(|mut b| {
-                    let app = b.as_mut()?;
+        IDM_SET_DISCORD => APP.with(|a| {
+            if let Ok(mut b) = a.try_borrow_mut() {
+                if let Some(app) = b.as_mut() {
                     app.cfg.discord_rpc = !app.cfg.discord_rpc;
                     config::save_config(&app.cfg);
                     if !app.cfg.discord_rpc {
                         app.discord.disconnect();
                         app.last_discord_key = (0, 0, false);
-                        return Some(None);
+                    } else {
+                        let playing = app.audio.as_ref().is_some_and(|e| {
+                            e.state.is_playing.load(Ordering::Relaxed)
+                                && !e.state.is_paused.load(Ordering::Relaxed)
+                        });
+                        app.sync_integrations(playing);
                     }
-                    if app.cfg.discord_client_id.trim().is_empty() {
-                        return Some(Some(app.cfg.english));
-                    }
-                    let playing = app.audio.as_ref().is_some_and(|e| {
-                        e.state.is_playing.load(Ordering::Relaxed)
-                            && !e.state.is_paused.load(Ordering::Relaxed)
-                    });
-                    app.sync_integrations(playing);
-                    Some(None)
-                })
-            });
-            if let Some(Some(en)) = need_hint {
-                let msg = if en {
-                    "Create an app at discord.com/developers/applications and put its Application ID into \"discord_client_id\" in %LOCALAPPDATA%\\VkMusicLite\\config.json"
-                } else {
-                    "Создайте приложение на discord.com/developers/applications и укажите его Application ID в поле \"discord_client_id\" в %LOCALAPPDATA%\\VkMusicLite\\config.json"
-                };
-                show_error(hwnd, msg);
+                }
             }
-        }
+        }),
         IDM_ACT_SAVE_MP3 => {
             let prep = APP.with(|a| {
                 a.try_borrow().ok().and_then(|b| {
@@ -3026,14 +3592,40 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                 );
             }
         }
+        IDM_COL_NUM => {
+            APP.with(|a| {
+                if let Ok(mut b) = a.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.cfg.show_col_num = !app.cfg.show_col_num;
+                        config::save_config(&app.cfg);
+                    }
+                }
+            });
+            relayout_now();
+        }
+        IDM_COL_TIME => {
+            APP.with(|a| {
+                if let Ok(mut b) = a.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.cfg.show_col_time = !app.cfg.show_col_time;
+                        config::save_config(&app.cfg);
+                    }
+                }
+            });
+            relayout_now();
+        }
         IDM_CHECK_UPDATE => APP.with(|a| {
-            if let Ok(b) = a.try_borrow() {
-                if let Some(app) = b.as_ref() {
+            if let Ok(mut b) = a.try_borrow_mut() {
+                if let Some(app) = b.as_mut() {
+                    app.status_override =
+                        Some(i18n::tr(app.cfg.english).checking_updates.into());
+                    app.status_clear_ticks = 16;
+                    app.refresh_status_label();
                     let hwnd_raw = app.ctrl.hwnd.0 as isize;
                     let q = app.ui_queue.clone();
                     thread::spawn(move || {
                         let res = vk_api::check_github_update(env!("CARGO_PKG_VERSION"));
-                        post_ui_msg(hwnd_raw, &q, UiMsg::UpdateChecked(res));
+                        post_ui_msg(hwnd_raw, &q, UiMsg::UpdateChecked(res, false));
                     });
                 }
             }
@@ -3047,24 +3639,37 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                         if let Some(ref audio) = app.audio {
                             audio.stop();
                         }
+                        app.discord.disconnect();
+                        app.last_discord_key = (0, 0, false);
+                        app.taskbar
+                            .update_playing(app.ctrl.hwnd, false, app.cfg.english);
                         app.session = None;
                         app.vk_client = None;
-                        app.playlist_cache.clear();
+                        app.cached_all_music = None;
                         app.user_library_ids.clear();
+                        app.user_library_ids.shrink_to_fit();
+                        app.current_external_track = None;
+                        app.session_restored = false;
+                        app.pending_resume_ms = None;
                         app.set_cover_bitmap(0);
                         app.all_tracks = Arc::from([]);
-                        app.filtered_indices.clear();
+                        app.filtered_indices = Vec::new();
+                        app.vk_search_tracks = Vec::new();
                         app.queue.clear_all();
+                        app.queue_filter_rows = None;
+                        set_text(app.ctrl.edit_search, "");
+                        set_text(app.ctrl.edit_queue_search, "");
                         app.playlists = vec![Playlist {
                             id: -1,
                             owner_id: 0,
                             access_hash: "".into(),
-                            title: "Вся музыка".into(),
+                            title: i18n::tr(app.cfg.english).all_music.into(),
                             is_mix: false,
                         }];
                         app.active_playlist_idx = 0;
                         app.sync_playlist_list_count();
                         app.apply_filter();
+                        app.sync_queue_list_count();
                         set_text(
                             app.ctrl.lbl_now_playing,
                             if app.cfg.english {
@@ -3073,7 +3678,9 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                                 "Вы вышли из аккаунта"
                             },
                         );
+                        set_text(app.ctrl.lbl_time, "0:00 / 0:00");
                         let _ = InvalidateRect(Some(app.ctrl.btn_play_pause), None, false);
+                        let _ = InvalidateRect(Some(app.ctrl.btn_lib_action), None, false);
                         app.status_override = Some(if app.cfg.english {
                             "Gear → Change Cookie".into()
                         } else {
@@ -3084,16 +3691,21 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                     }
                 }
             });
+            relayout_now();
+            trim_working_set();
         }
         IDM_TRAY_RELOGIN => {
-            APP.with(|a| {
-                if let Ok(b) = a.try_borrow() {
-                    if let Some(app) = b.as_ref() {
+            let en = APP.with(|a| {
+                a.try_borrow()
+                    .ok()
+                    .and_then(|b| {
+                        let app = b.as_ref()?;
                         app.show_from_tray();
-                    }
-                }
+                        Some(app.cfg.english)
+                    })
+                    .unwrap_or(false)
             });
-            if let Some(raw) = show_cookie_input_dialog(hwnd) {
+            if let Some(raw) = show_cookie_input_dialog(hwnd, en) {
                 let sess = SessionData::from_raw_cookie_input(&raw);
                 if sess.is_valid() {
                     if let Err(e) = config::save_session(&sess) {
@@ -3110,10 +3722,7 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                         });
                     }
                 } else {
-                    show_error(
-                        hwnd,
-                        "Не найдена кука remixsid / remixnsid.\nСкопируйте Copy as cURL из F12 → Network → Doc → F5.",
-                    );
+                    show_error(hwnd, i18n::tr(en).bad_cookie_err);
                 }
             }
         }
@@ -3219,15 +3828,20 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
             let prepared = APP.with(|a| {
                 a.try_borrow()
                     .ok()
-                    .and_then(|b| b.as_ref()?.prepare_library_action())
+                    .and_then(|b| {
+                        let app = b.as_ref()?;
+                        Some((app.prepare_library_action()?, app.cfg.english))
+                    })
             });
-            if let Some((owner_hwnd, client, track, in_lib, q)) = prepared {
+            if let Some(((owner_hwnd, client, track, in_lib, q), en)) = prepared {
                 if in_lib {
+                    let s = i18n::tr(en);
                     let msg = to_wide(&format!(
-                        "Удалить из «Моей музыки»?\n\n{}",
+                        "{}\n\n{}",
+                        s.confirm_delete_prefix,
                         track.display_name()
                     ));
-                    let cap = to_wide("VK Tiny");
+                    let cap = to_wide(s.confirm_delete_title);
                     let ans = MessageBoxW(
                         Some(owner_hwnd),
                         PCWSTR(msg.as_ptr()),
@@ -3375,6 +3989,7 @@ unsafe extern "system" fn queue_lv_proc(
 
     match msg {
         WM_LBUTTONDOWN => {
+            let _ = SetFocus(Some(hwnd));
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let row = hit_row(x, y);
@@ -3581,8 +4196,13 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
                     let txt = APP.with(|a| {
                         a.try_borrow().ok().and_then(|b| {
                             let app = b.as_ref()?;
-                            if app.is_mix_header_row(row) {
-                                return Some(i18n::tr(app.cfg.english).for_you.to_string());
+                            if let Some(hdr_kind) = app.sidebar_header_at(row) {
+                                let s = i18n::tr(app.cfg.english);
+                                return Some(match hdr_kind {
+                                    SidebarRow::PlaylistsHeader => s.playlists.to_string(),
+                                    SidebarRow::ForYouHeader => s.for_you.to_string(),
+                                    SidebarRow::Playlist(_) => String::new(),
+                                });
                             }
                             let pidx = app.sidebar_playlist_at(row)?;
                             let pl = app.playlists.get(pidx)?;
@@ -3637,39 +4257,79 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
             NM_CUSTOMDRAW => {
                 let cd = &mut *(lparam.0 as *mut NMLVCUSTOMDRAW);
                 if cd.nmcd.dwDrawStage == CDDS_PREPAINT {
-                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize | CDRF_NOTIFYPOSTPAINT_VAL);
+                }
+                if cd.nmcd.dwDrawStage.0 == CDDS_POSTPAINT_VAL {
+                    theme::clear_listview_postpaint(cd.nmcd.hdc, hdr.hwndFrom, true);
+                    return LRESULT(0);
                 }
                 if cd.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
                     let row = cd.nmcd.dwItemSpec;
-                    let _ = (cd.nmcd.uItemState.0 & CDIS_SELECTED.0) != 0;
-                    cd.nmcd.uItemState.0 &= !(CDIS_SELECTED.0 | CDIS_FOCUS.0);
-                    let (is_hdr, is_active, is_mix) = APP.with(|a| {
-                        a.try_borrow()
-                            .ok()
-                            .and_then(|b| {
-                                let app = b.as_ref()?;
-                                if app.is_mix_header_row(row) {
-                                    return Some((true, false, false));
-                                }
-                                let pidx = app.sidebar_playlist_at(row)?;
-                                let mix = app.playlists.get(pidx).is_some_and(|p| p.is_mix || p.id == -2);
-                                Some((false, app.active_playlist_idx == pidx, mix))
-                            })
-                            .unwrap_or((false, false, false))
-                    });
-                    let (bk, fg) = if is_hdr {
-                        (CLR_PANEL, CLR_MUTED)
-                    } else if is_active {
-                        let pal = THEME.with(|t| t.get().palette);
-                        (pal.accent_row, pal.accent_txt)
-                    } else if is_mix {
-                        (CLR_PANEL, CLR_MANUAL_Q_TXT)
-                    } else {
-                        (CLR_PANEL, CLR_TEXT)
+                    let mut cli = RECT::default();
+                    let _ = GetClientRect(hdr.hwndFrom, &mut cli);
+                    let rc = RECT {
+                        left: 0,
+                        top: cd.nmcd.rc.top,
+                        right: if cli.right > 0 { cli.right } else { cd.nmcd.rc.right },
+                        bottom: cd.nmcd.rc.bottom,
                     };
-                    cd.clrTextBk = COLORREF(bk);
-                    cd.clrText = COLORREF(fg);
-                    return LRESULT(CDRF_NEWFONT as isize);
+                    let pal = THEME.with(|t| t.get().palette);
+                    let painted = APP.with(|a| {
+                        let Ok(b) = a.try_borrow() else {
+                            return false;
+                        };
+                        let Some(app) = b.as_ref() else {
+                            return true;
+                        };
+                        if let Some(hdr_kind) = app.sidebar_header_at(row) {
+                            let s = i18n::tr(app.cfg.english);
+                            let label = match hdr_kind {
+                                SidebarRow::PlaylistsHeader => s.playlists,
+                                SidebarRow::ForYouHeader => s.for_you,
+                                SidebarRow::Playlist(_) => "",
+                            };
+                            theme::paint_sidebar_header_row(cd.nmcd.hdc, &rc, label);
+                            return true;
+                        }
+                        if let Some(pidx) = app.sidebar_playlist_at(row) {
+                            if let Some(pl) = app.playlists.get(pidx) {
+                                let is_active = app.active_playlist_idx == pidx;
+                                let mix = pl.is_mix || pl.id == -2;
+                                let prefix = if pl.id == -1 {
+                                    "♪ "
+                                } else if mix {
+                                    "✦ "
+                                } else {
+                                    "≡ "
+                                };
+                                let title = if pl.id == -1 {
+                                    i18n::tr(app.cfg.english).all_music
+                                } else {
+                                    pl.title.as_ref()
+                                };
+                                let (pill, fg) = if is_active {
+                                    (RowPill::AccentRow, pal.accent_txt)
+                                } else if mix {
+                                    (RowPill::None, CLR_MANUAL_Q_TXT)
+                                } else {
+                                    (RowPill::None, CLR_TEXT)
+                                };
+                                let label = format!("{prefix}{title}");
+                                theme::paint_rounded_single_row(
+                                    cd.nmcd.hdc,
+                                    &rc,
+                                    pill,
+                                    fg,
+                                    &label,
+                                );
+                            }
+                        }
+                        true
+                    });
+                    if !painted {
+                        let _ = InvalidateRect(Some(hdr.hwndFrom), Some(&rc), false);
+                    }
+                    return LRESULT(CDRF_SKIPDEFAULT_VAL);
                 }
                 LRESULT(0)
             }
@@ -3687,7 +4347,8 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
                             let app = b.as_ref()?;
                             let tidx = *app.filtered_indices.get(row)?;
                             let t = app.all_tracks.get(tidx)?;
-                            let is_cur = app.queue.current() == Some(tidx);
+                            let is_cur = app.current_external_track.is_none()
+                                && app.queue.current() == Some(tidx);
                             let is_paused = app
                                 .audio
                                 .as_ref()
@@ -3765,30 +4426,67 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
             NM_CUSTOMDRAW => {
                 let cd = &mut *(lparam.0 as *mut NMLVCUSTOMDRAW);
                 if cd.nmcd.dwDrawStage == CDDS_PREPAINT {
-                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize | CDRF_NOTIFYPOSTPAINT_VAL);
+                }
+                if cd.nmcd.dwDrawStage.0 == CDDS_POSTPAINT_VAL {
+                    theme::clear_listview_postpaint(cd.nmcd.hdc, hdr.hwndFrom, false);
+                    return LRESULT(0);
                 }
                 if cd.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
                     let row = cd.nmcd.dwItemSpec;
-                    let _ = (cd.nmcd.uItemState.0 & CDIS_SELECTED.0) != 0;
-                    cd.nmcd.uItemState.0 &= !(CDIS_SELECTED.0 | CDIS_FOCUS.0);
-                    let is_cur = APP.with(|a| {
-                        a.try_borrow()
-                            .ok()
-                            .and_then(|b| {
-                                let app = b.as_ref()?;
-                                Some(app.queue.current() == Some(*app.filtered_indices.get(row)?))
-                            })
-                            .unwrap_or(false)
-                    });
+                    let cols = INTERACT.with(|s| s.get().col_widths);
                     let pal = THEME.with(|t| t.get().palette);
-                    let (bk, fg) = if is_cur {
-                        (pal.accent_row, pal.accent_txt)
-                    } else {
-                        (CLR_PANEL, CLR_TEXT)
+                    let mut cli = RECT::default();
+                    let _ = GetClientRect(hdr.hwndFrom, &mut cli);
+                    let rc = RECT {
+                        left: 0,
+                        top: cd.nmcd.rc.top,
+                        right: if cli.right > 0 { cli.right } else { cd.nmcd.rc.right },
+                        bottom: cd.nmcd.rc.bottom,
                     };
-                    cd.clrTextBk = COLORREF(bk);
-                    cd.clrText = COLORREF(fg);
-                    return LRESULT(CDRF_NEWFONT as isize);
+                    let painted = APP.with(|a| {
+                        let Ok(b) = a.try_borrow() else {
+                            return false;
+                        };
+                        let Some(app) = b.as_ref() else {
+                            return true;
+                        };
+                        if let Some(&tidx) = app.filtered_indices.get(row) {
+                            if let Some(t) = app.all_tracks.get(tidx) {
+                                let is_cur = app.current_external_track.is_none()
+                                    && app.queue.current() == Some(tidx);
+                                let is_paused = app.audio.as_ref().is_some_and(|e| {
+                                    e.state.is_paused.load(Ordering::Relaxed)
+                                });
+                                let mut num_buf = [0u8; 20];
+                                let mut dur_buf = [0u8; 16];
+                                let col0 = if is_cur {
+                                    if is_paused { "||" } else { "▶" }
+                                } else {
+                                    fmt_usize_buf(row + 1, &mut num_buf)
+                                };
+                                let col3 = fmt_dur_buf(t.duration, &mut dur_buf);
+                                let (pill, fg) = if is_cur {
+                                    (RowPill::AccentRow, pal.accent_txt)
+                                } else {
+                                    (RowPill::None, CLR_TEXT)
+                                };
+                                theme::paint_rounded_track_row(
+                                    cd.nmcd.hdc,
+                                    &rc,
+                                    cols,
+                                    pill,
+                                    fg,
+                                    [col0, t.artist.as_ref(), t.title.as_ref(), col3],
+                                );
+                            }
+                        }
+                        true
+                    });
+                    if !painted {
+                        let _ = InvalidateRect(Some(hdr.hwndFrom), Some(&rc), false);
+                    }
+                    return LRESULT(CDRF_SKIPDEFAULT_VAL);
                 }
                 LRESULT(0)
             }
@@ -3865,34 +4563,88 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
             NM_CUSTOMDRAW => {
                 let cd = &mut *(lparam.0 as *mut NMLVCUSTOMDRAW);
                 if cd.nmcd.dwDrawStage == CDDS_PREPAINT {
-                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize | CDRF_NOTIFYPOSTPAINT_VAL);
+                }
+                if cd.nmcd.dwDrawStage.0 == CDDS_POSTPAINT_VAL {
+                    theme::clear_listview_postpaint(cd.nmcd.hdc, hdr.hwndFrom, true);
+                    return LRESULT(0);
                 }
                 if cd.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
                     let row = cd.nmcd.dwItemSpec;
-                    let _ = (cd.nmcd.uItemState.0 & CDIS_SELECTED.0) != 0;
-                    cd.nmcd.uItemState.0 &= !(CDIS_SELECTED.0 | CDIS_FOCUS.0);
                     let drag_row = INTERACT.with(|s| s.get().q_drag_row);
-                    let kind = APP.with(|a| {
-                        a.try_borrow().ok().and_then(|b| {
-                            let app = b.as_ref()?;
-                            let real_row = app.queue_real_row(row)?;
-                            Some(app.queue.display_item_at(real_row)?.1)
-                        })
-                    });
                     let pal = THEME.with(|t| t.get().palette);
-                    let (bk, fg) = if drag_row >= 0 && drag_row as usize == row {
-                        (pal.btn_active, CLR_TEXT)
-                    } else {
-                        match kind {
-                            Some(QueueItemKind::Current) => (pal.accent_row, pal.accent_txt),
-                            Some(QueueItemKind::Played) => (CLR_PANEL, CLR_MUTED),
-                            Some(QueueItemKind::Manual) => (CLR_PANEL, CLR_MANUAL_Q_TXT),
-                            Some(QueueItemKind::Auto) | None => (CLR_PANEL, CLR_TEXT),
-                        }
+                    let mut cli = RECT::default();
+                    let _ = GetClientRect(hdr.hwndFrom, &mut cli);
+                    let rc = RECT {
+                        left: 0,
+                        top: cd.nmcd.rc.top,
+                        right: if cli.right > 0 { cli.right } else { cd.nmcd.rc.right },
+                        bottom: cd.nmcd.rc.bottom,
                     };
-                    cd.clrTextBk = COLORREF(bk);
-                    cd.clrText = COLORREF(fg);
-                    return LRESULT(CDRF_NEWFONT as isize);
+                    let row_opt = APP.with(|a| {
+                        let Ok(b) = a.try_borrow() else {
+                            return Err(());
+                        };
+                        let data = b.as_ref().and_then(|app| {
+                            let real_row = app.queue_real_row(row)?;
+                            let (tidx, kind) = app.queue.display_item_at(real_row)?;
+                            let t = app.all_tracks.get(tidx)?;
+                            let ext = app.current_external_track.is_some();
+                            let label = match kind {
+                                QueueItemKind::Current if !ext => {
+                                    let is_paused = app.audio.as_ref().is_some_and(|e| {
+                                        e.state.is_paused.load(Ordering::Relaxed)
+                                    });
+                                    let sym = if is_paused { "||" } else { "▶" };
+                                    format!("{}. {sym} {} — {}", real_row + 1, t.artist, t.title)
+                                }
+                                QueueItemKind::Manual => {
+                                    format!("{}. + {} — {}", real_row + 1, t.artist, t.title)
+                                }
+                                QueueItemKind::Current
+                                | QueueItemKind::Played
+                                | QueueItemKind::Auto => {
+                                    format!("{}. {} — {}", real_row + 1, t.artist, t.title)
+                                }
+                            };
+                            Some((kind, ext, label))
+                        });
+                        Ok(data)
+                    });
+                    match row_opt {
+                        Err(()) => {
+                            // `APP` was momentarily borrowed — schedule repaint instead of painting black!
+                            let _ = InvalidateRect(Some(hdr.hwndFrom), Some(&rc), false);
+                        }
+                        Ok(Some((kind, is_ext, text))) => {
+                            let is_drag = drag_row >= 0 && drag_row as usize == row;
+                            let (pill, fg) = if is_drag {
+                                (RowPill::DragActive, CLR_TEXT)
+                            } else {
+                                match kind {
+                                    QueueItemKind::Current if !is_ext => {
+                                        (RowPill::AccentRow, pal.accent_txt)
+                                    }
+                                    QueueItemKind::Played => (RowPill::None, CLR_MUTED),
+                                    QueueItemKind::Manual => (RowPill::None, CLR_MANUAL_Q_TXT),
+                                    QueueItemKind::Current | QueueItemKind::Auto => {
+                                        (RowPill::None, CLR_TEXT)
+                                    }
+                                }
+                            };
+                            theme::paint_rounded_single_row(cd.nmcd.hdc, &rc, pill, fg, &text);
+                        }
+                        Ok(None) => {
+                            theme::paint_rounded_single_row(
+                                cd.nmcd.hdc,
+                                &rc,
+                                RowPill::None,
+                                CLR_TEXT,
+                                "",
+                            );
+                        }
+                    }
+                    return LRESULT(CDRF_SKIPDEFAULT_VAL);
                 }
                 LRESULT(0)
             }
@@ -3963,32 +4715,68 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
             NM_CUSTOMDRAW => {
                 let cd = &mut *(lparam.0 as *mut NMLVCUSTOMDRAW);
                 if cd.nmcd.dwDrawStage == CDDS_PREPAINT {
-                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize);
+                    return LRESULT(CDRF_NOTIFYITEMDRAW as isize | CDRF_NOTIFYPOSTPAINT_VAL);
+                }
+                if cd.nmcd.dwDrawStage.0 == CDDS_POSTPAINT_VAL {
+                    theme::clear_listview_postpaint(cd.nmcd.hdc, hdr.hwndFrom, false);
+                    return LRESULT(0);
                 }
                 if cd.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
                     let row = cd.nmcd.dwItemSpec;
-                    let _ = (cd.nmcd.uItemState.0 & CDIS_SELECTED.0) != 0;
-                    cd.nmcd.uItemState.0 &= !(CDIS_SELECTED.0 | CDIS_FOCUS.0);
-                    let is_cur = APP.with(|a| {
-                        a.try_borrow()
-                            .ok()
-                            .and_then(|b| {
-                                let app = b.as_ref()?;
-                                let t = app.vk_search_tracks.get(row)?;
-                                let ext = app.current_external_track.as_ref()?;
-                                Some(ext.owner_id == t.owner_id && ext.id == t.id)
-                            })
-                            .unwrap_or(false)
-                    });
+                    let cols = INTERACT.with(|s| s.get().col_widths);
                     let pal = THEME.with(|t| t.get().palette);
-                    let (bk, fg) = if is_cur {
-                        (pal.accent_row, pal.accent_txt)
-                    } else {
-                        (CLR_PANEL, CLR_TEXT)
+                    let mut cli = RECT::default();
+                    let _ = GetClientRect(hdr.hwndFrom, &mut cli);
+                    let rc = RECT {
+                        left: 0,
+                        top: cd.nmcd.rc.top,
+                        right: if cli.right > 0 { cli.right } else { cd.nmcd.rc.right },
+                        bottom: cd.nmcd.rc.bottom,
                     };
-                    cd.clrTextBk = COLORREF(bk);
-                    cd.clrText = COLORREF(fg);
-                    return LRESULT(CDRF_NEWFONT as isize);
+                    let painted = APP.with(|a| {
+                        let Ok(b) = a.try_borrow() else {
+                            return false;
+                        };
+                        let Some(app) = b.as_ref() else {
+                            return true;
+                        };
+                        if let Some(t) = app.vk_search_tracks.get(row) {
+                            let is_cur = app
+                                .current_external_track
+                                .as_ref()
+                                .is_some_and(|e| e.owner_id == t.owner_id && e.id == t.id);
+                            let is_paused = app
+                                .audio
+                                .as_ref()
+                                .is_some_and(|e| e.state.is_paused.load(Ordering::Relaxed));
+                            let mut num_buf = [0u8; 20];
+                            let mut dur_buf = [0u8; 16];
+                            let col0 = if is_cur {
+                                if is_paused { "||" } else { "▶" }
+                            } else {
+                                fmt_usize_buf(row + 1, &mut num_buf)
+                            };
+                            let col3 = fmt_dur_buf(t.duration, &mut dur_buf);
+                            let (pill, fg) = if is_cur {
+                                (RowPill::AccentRow, pal.accent_txt)
+                            } else {
+                                (RowPill::None, CLR_TEXT)
+                            };
+                            theme::paint_rounded_track_row(
+                                cd.nmcd.hdc,
+                                &rc,
+                                cols,
+                                pill,
+                                fg,
+                                [col0, t.artist.as_ref(), t.title.as_ref(), col3],
+                            );
+                        }
+                        true
+                    });
+                    if !painted {
+                        let _ = InvalidateRect(Some(hdr.hwndFrom), Some(&rc), false);
+                    }
+                    return LRESULT(CDRF_SKIPDEFAULT_VAL);
                 }
                 LRESULT(0)
             }
@@ -4043,7 +4831,7 @@ fn prompt_save_mp3_dialog(owner: HWND, suggested_name: &str) -> Option<std::path
         lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
         lpstrDefExt: PCWSTR(def_ext.as_ptr()),
-        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST,
+        Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
     unsafe {
@@ -4055,11 +4843,12 @@ fn prompt_save_mp3_dialog(owner: HWND, suggested_name: &str) -> Option<std::path
     None
 }
 
-fn show_cookie_input_dialog(owner: HWND) -> Option<String> {
+fn show_cookie_input_dialog(owner: HWND, english: bool) -> Option<String> {
     COOKIE_DLG_RESULT.with(|r| *r.borrow_mut() = None);
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
     let cls = w!("VkMusicCookieF12DlgClass");
     let theme = THEME.with(|t| t.get());
+    let s = i18n::tr(english);
 
     unsafe {
         RegisterClassW(&WNDCLASSW {
@@ -4071,15 +4860,28 @@ fn show_cookie_input_dialog(owner: HWND) -> Option<String> {
             ..Default::default()
         });
 
+        let dlg_w = 600;
+        let dlg_h = 315;
+        let mut orc = RECT::default();
+        let (dx, dy) = if GetWindowRect(owner, &mut orc).is_ok() {
+            (
+                orc.left + ((orc.right - orc.left - dlg_w) / 2).max(0),
+                orc.top + ((orc.bottom - orc.top - dlg_h) / 2).max(0),
+            )
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        };
+
+        let w_title = to_wide(s.cookie_dlg_title);
         let dlg = CreateWindowExW(
             Default::default(),
             cls,
-            w!("Вход в VK через F12"),
+            PCWSTR(w_title.as_ptr()),
             WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            600,
-            310,
+            dx,
+            dy,
+            dlg_w,
+            dlg_h,
             Some(owner),
             None,
             Some(hinst),
@@ -4102,15 +4904,9 @@ fn show_cookie_input_dialog(owner: HWND) -> Option<String> {
         let pad = 14;
         let inner_w = cw - pad * 2;
 
-        let font = create_ui_font(-14, FW_NORMAL.0 as i32);
-        let mut help_txt = to_wide(
-            "1. Откройте vk.ru в браузере и нажмите F12 → вкладка Network (Сеть).\n\
-             2. Нажмите сверху фильтр «Doc» и обновите страницу (F5) — останется 1 строка.\n\
-             3. ПКМ по этой строке → Copy → Copy as cURL (bash или cmd).\n\
-             4. Вставьте сюда (Ctrl+V) и нажмите «Войти»:",
-        );
+        let font = theme.font_normal;
+        let mut help_txt = to_wide(s.cookie_dlg_help);
 
-        // Measure actual wrapped text height so lines 3 & 4 are NEVER clipped at any DPI!
         let mut text_rc = RECT {
             left: 0,
             top: 0,
@@ -4173,10 +4969,14 @@ fn show_cookie_input_dialog(owner: HWND) -> Option<String> {
         )
         .unwrap_or_default();
 
+        let w_open = to_wide(s.cookie_dlg_open_vk);
+        let w_ok = to_wide(s.cookie_dlg_ok);
+        let w_cancel = to_wide(s.cookie_dlg_cancel);
+
         let btn_open = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
-            w!("Открыть vk.ru"),
+            PCWSTR(w_open.as_ptr()),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
             pad,
             btn_y,
@@ -4195,7 +4995,7 @@ fn show_cookie_input_dialog(owner: HWND) -> Option<String> {
         let btn_ok = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
-            w!("Войти"),
+            PCWSTR(w_ok.as_ptr()),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
             btn_ok_x,
             btn_y,
@@ -4211,7 +5011,7 @@ fn show_cookie_input_dialog(owner: HWND) -> Option<String> {
         let btn_cancel = CreateWindowExW(
             Default::default(),
             w!("BUTTON"),
-            w!("Отмена"),
+            PCWSTR(w_cancel.as_ptr()),
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
             btn_cancel_x,
             btn_y,
@@ -4233,14 +5033,23 @@ fn show_cookie_input_dialog(owner: HWND) -> Option<String> {
         }
 
         let _ = EnableWindow(owner, false);
+        let _ = SetFocus(Some(edit));
         let mut msg = MSG::default();
-        while IsWindow(Some(dlg)).as_bool() && GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        while IsWindow(Some(dlg)).as_bool() {
+            let gm = GetMessageW(&mut msg, None, 0, 0);
+            if !gm.as_bool() {
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
+            if !IsDialogMessageW(dlg, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
         let _ = EnableWindow(owner, true);
         let _ = SetForegroundWindow(owner);
-        let _ = DeleteObject(font.into());
     }
 
     COOKIE_DLG_RESULT.with(|r| r.borrow_mut().take())

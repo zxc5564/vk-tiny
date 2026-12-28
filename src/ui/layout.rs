@@ -1,21 +1,26 @@
 //! Pure responsive 3-panel + split-search + compact-height + mini-mode layout engine
-//! using atomic borrow-free `DeferWindowPos` and targeted label repaints (no eaten/clipped text).
+//! using atomic borrow-free `DeferWindowPos`, cached `HRGN` updates, and targeted label repaints.
 
 use super::{get_text, set_text, Controls, INTERACT};
 use crate::config::AppConfig;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    CreateRoundRectRgn, DeleteObject, GetDC, GetTextExtentPoint32W, InvalidateRect, ReleaseDC,
+    SelectObject, SetWindowRgn,
+};
 use windows::Win32::UI::Controls::LVM_SETCOLUMNWIDTH;
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClientRect, SendMessageW,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos, GetClientRect, GetWindowTextLengthW,
+    SendMessageW, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW,
 };
 
 pub struct LayoutPlan {
     entries: Vec<(HWND, i32, i32, i32, i32, bool)>,
-    repaint_labels: Vec<HWND>,
+    repaint_labels: [HWND; 10],
     search_box_rc: Option<RECT>,
     q_search_box_rc: Option<RECT>,
+    q_hdr_div_rc: Option<RECT>,
+    player_div_rc: Option<RECT>,
     main_hwnd: HWND,
     pl_col_w: Option<i32>,
     q_col_w: Option<i32>,
@@ -29,6 +34,34 @@ pub struct LayoutPlan {
     btn_shuffle_all: HWND,
     shuffle_all_compact: bool,
     english: bool,
+}
+
+#[inline]
+fn has_text(hwnd: HWND) -> bool {
+    unsafe { GetWindowTextLengthW(hwnd) > 0 }
+}
+
+/// Measures the exact pixel width needed by `lbl_ram_status` so `"ОЗУ: 13.5 МБ"` never steals
+/// 170-300 px from the track title!
+fn measure_ram_label_w(hwnd: HWND, max_w: i32) -> i32 {
+    let txt = get_text(hwnd);
+    if txt.is_empty() {
+        return 96;
+    }
+    let w16: Vec<u16> = txt.encode_utf16().collect();
+    let font = super::THEME.with(|t| t.get().font_normal);
+    unsafe {
+        let hdc = GetDC(Some(hwnd));
+        if hdc.is_invalid() {
+            return 104.min(max_w);
+        }
+        let old = SelectObject(hdc, font.into());
+        let mut sz = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &w16, &mut sz);
+        SelectObject(hdc, old);
+        ReleaseDC(Some(hwnd), hdc);
+        (sz.cx + 8).clamp(84, max_w.max(84))
+    }
 }
 
 /// Pure geometry computation — never invokes Win32 move/redraw while `APP` is borrowed.
@@ -46,11 +79,10 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         entries.push((hwnd, x, y, cw, ch, show));
     };
 
-    let repaint_labels = vec![
+    let repaint_labels = [
         ctrl.lbl_now_playing,
         ctrl.lbl_ram_status,
         ctrl.lbl_time,
-        ctrl.lbl_pl_hdr,
         ctrl.lbl_q_hdr,
         ctrl.lbl_vk_hdr,
         ctrl.btn_shuffle_all,
@@ -61,8 +93,9 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
     ];
     let mut search_box_rc: Option<RECT> = None;
     let mut q_search_box_rc: Option<RECT> = None;
-    let top_has_text = !get_text(ctrl.edit_search).is_empty();
-    let q_has_text = !get_text(ctrl.edit_queue_search).is_empty();
+    let q_hdr_div_rc: Option<RECT>;
+    let top_has_text = has_text(ctrl.edit_search);
+    let q_has_text = has_text(ctrl.edit_queue_search);
 
     // Ultra-mini mode (h < 170): hides top bar & 48x48 cover; fills any leftover height with Queue.
     if h < 170 {
@@ -74,7 +107,6 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             ctrl.btn_clear_search,
             ctrl.btn_account,
             ctrl.btn_tray,
-            ctrl.lbl_pl_hdr,
             ctrl.lv_playlists,
             ctrl.splitter_left,
             ctrl.hdr_tracks,
@@ -151,6 +183,8 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             repaint_labels,
             search_box_rc: None,
             q_search_box_rc: None,
+            q_hdr_div_rc: None,
+            player_div_rc: None,
             main_hwnd: ctrl.hwnd,
             pl_col_w: None,
             q_col_w,
@@ -197,7 +231,6 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         }
 
         let search_w = acc_x - 8 - x;
-        // When ONLY Queue is visible (`!show_tracks`), put the Queue search right in the top bar slot!
         let (active_edit, active_clear, inactive_edit, inactive_clear, has_txt) = if show_tracks {
             (
                 ctrl.edit_search,
@@ -274,12 +307,15 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
     //   w >= 680: [Playlists] | [Tracks (+ optional VK Search split)] | [Queue]
     //   w >= 440: [Tracks (+ optional VK Search split)] | [Queue]
     //   w <  440: [Queue] ONLY
-    let bottom_h = 94;
+    let bottom_h = 98;
     let hdr_h = 22;
     let mid_y = hdr_y + hdr_h;
     let mid_h = (h - mid_y - bottom_h - pad).max(40);
 
-    let split_w = 4;
+    let py = mid_y + mid_h + 12;
+    let div_y = py - 7;
+    let v_div_h = (div_y - hdr_y).max(40);
+    let split_w = 2;
     let show_pl = w >= 680;
     let mut pl_col_w = None;
     let mut tr_cols = None;
@@ -292,22 +328,21 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
 
         if show_pl {
             let pl_w = cfg.playlist_width.clamp(100, (w - 440).max(110));
-            put(ctrl.lbl_pl_hdr, pad + 2, hdr_y + 2, pl_w - 4, hdr_h - 2, true);
-            put(ctrl.lv_playlists, pad, mid_y, pl_w, mid_h, true);
-            put(ctrl.splitter_left, pad + pl_w, mid_y, split_w, mid_h, true);
-            pl_col_w = Some((pl_w - 2).max(70));
-            tracks_x = pad + pl_w + split_w;
+            let pl_list_w = (pl_w - 6).max(80);
+            put(ctrl.lv_playlists, pad, hdr_y, pl_list_w, mid_h + hdr_h, true);
+            put(ctrl.splitter_left, pad + pl_w - 1, hdr_y, split_w, v_div_h, true);
+            pl_col_w = Some(pl_list_w.max(70));
+            tracks_x = pad + pl_w + 5;
         } else {
-            put(ctrl.lbl_pl_hdr, 0, 0, 4, 4, false);
             put(ctrl.lv_playlists, 0, 0, 4, 4, false);
             put(ctrl.splitter_left, 0, 0, 4, 4, false);
         }
 
         let min_tracks = if show_pl { 220 } else { 190 };
-        let max_q = (w - pad - tracks_x - min_tracks - split_w).max(110);
+        let max_q = (w - pad - tracks_x - min_tracks - 10).max(110);
         let q_w = cfg.queue_width.clamp(110, max_q);
         let q_x = w - pad - q_w;
-        put(ctrl.splitter_right, q_x - split_w, mid_y, split_w, mid_h, true);
+        put(ctrl.splitter_right, q_x - 5, hdr_y, split_w, v_div_h, true);
         if q_w >= 190 {
             let q_search_w = (q_w / 2 - 4).clamp(70, 118);
             let q_hdr_w = (q_w - q_search_w - 6).max(60);
@@ -347,19 +382,36 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             put(ctrl.edit_queue_search, 0, 0, 4, 4, false);
             put(ctrl.btn_clear_queue_search, 0, 0, 4, 4, false);
         }
-        put(ctrl.lv_queue, q_x, mid_y, q_w, mid_h, true);
-        q_col_w = Some((q_w - 17).max(70));
-        tracks_right = q_x - split_w;
+        put(ctrl.lv_queue, q_x + 2, mid_y + 2, (q_w - 2).max(80), (mid_h - 2).max(30), true);
+        q_hdr_div_rc = Some(RECT {
+            left: q_x - 4,
+            top: mid_y,
+            right: w,
+            bottom: mid_y + 1,
+        });
+        q_col_w = Some((q_w - 19).max(70));
+        tracks_right = q_x - 9;
 
         let tracks_w = (tracks_right - tracks_x).max(160);
         put(ctrl.hdr_tracks, tracks_x, hdr_y, tracks_w, hdr_h, true);
 
-        let inner_w = (tracks_w - 17).max(140);
-        let col_num = cfg.col_num_w.clamp(32, (inner_w / 3).max(36));
-        let col_time = cfg.col_time_w.clamp(46, (inner_w / 3).max(50));
-        let rem = (inner_w - col_num - col_time).max(80);
-        let col_artist = cfg.col_artist_w.clamp(56, (rem - 56).max(56));
-        let col_title = (rem - col_artist).max(56);
+        let inner_w = (tracks_w - 17).max(120);
+        let col_num = if cfg.show_col_num {
+            cfg.col_num_w.clamp(28, (inner_w / 4).max(28))
+        } else {
+            0
+        };
+        let col_time = if cfg.show_col_time {
+            cfg.col_time_w.clamp(42, (inner_w / 3).max(42))
+        } else {
+            0
+        };
+        // Strict invariant: `col_num + col_artist + col_title + col_time == inner_w`
+        // so the Time column can NEVER be pushed off-screen at any window width!
+        let rem = (inner_w - col_num - col_time).max(40);
+        let min_each = (rem / 2).min(56);
+        let col_artist = cfg.col_artist_w.clamp(min_each, (rem - min_each).max(min_each));
+        let col_title = (rem - col_artist).max(0);
         let cols = [col_num, col_artist, col_title, col_time];
         tr_cols = Some(cols);
 
@@ -388,7 +440,6 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         }
     } else {
         for ctl in [
-            ctrl.lbl_pl_hdr,
             ctrl.lv_playlists,
             ctrl.splitter_left,
             ctrl.hdr_tracks,
@@ -405,12 +456,23 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             put(ctrl.edit_queue_search, 0, 0, 4, 4, false);
             put(ctrl.btn_clear_queue_search, 0, 0, 4, 4, false);
         }
-        put(ctrl.lv_queue, pad, mid_y, full_w, mid_h, true);
+        put(ctrl.lv_queue, pad, mid_y + 2, full_w, (mid_h - 2).max(30), true);
+        q_hdr_div_rc = Some(RECT {
+            left: 0,
+            top: mid_y,
+            right: w,
+            bottom: mid_y + 1,
+        });
         q_col_w = Some((full_w - 17).max(70));
     }
 
-    // Bottom bar: [48x48 cover] + Row 1 (now playing + RAM) + Row 2 (seek + time) + Row 3 (buttons + vol)
-    let py = mid_y + mid_h + pad;
+    // Bottom bar: [48x48 cover] + Row 1 (now playing + optional temp status) + Row 2 (seek + time) + Row 3 (buttons + vol)
+    let player_div_rc = Some(RECT {
+        left: 0,
+        top: div_y,
+        right: w,
+        bottom: div_y + 1,
+    });
     let show_cover = w >= 320;
     let text_x = if show_cover {
         put(ctrl.cover_ctrl, pad, py, 48, 48, true);
@@ -420,9 +482,11 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         pad
     };
 
-    // Hide track count & RAM label earlier (< 580px) so track title stays cleanly readable
-    if w >= 580 {
-        let ram_w = (w / 3).clamp(170, 300);
+    let show_status = w >= 580 && has_text(ctrl.lbl_ram_status);
+    if show_status {
+        let avail_after_cover = (w - text_x - pad - 10).max(160);
+        let max_ram = (avail_after_cover * 40 / 100).clamp(110, 280);
+        let ram_w = measure_ram_label_w(ctrl.lbl_ram_status, max_ram);
         put(
             ctrl.lbl_now_playing,
             text_x,
@@ -490,6 +554,8 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         repaint_labels,
         search_box_rc,
         q_search_box_rc,
+        q_hdr_div_rc,
+        player_div_rc,
         main_hwnd: ctrl.hwnd,
         pl_col_w,
         q_col_w,
@@ -507,9 +573,23 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
 }
 
 /// Applies the precomputed plan atomically with ZERO `APP` RefCell borrow held,
-/// then invalidates text labels so truncated text ALWAYS redraws cleanly when widened!
+/// caching `HRGN` dimensions so keystrokes & unchanged panels cause zero GDI region churn.
 pub fn apply(plan: &LayoutPlan) {
     unsafe {
+        // Update `INTERACT.col_widths` BEFORE `EndDeferWindowPos` so any synchronous WM_PAINT
+        // fired by Windows during window resizing already renders with the NEW column geometry!
+        let cols_changed = if let Some(cols) = plan.tr_cols {
+            INTERACT.with(|s| {
+                let mut st = s.get();
+                let ch = st.col_widths != cols;
+                st.col_widths = cols;
+                s.set(st);
+                ch
+            })
+        } else {
+            false
+        };
+
         if let Ok(mut hdwp) = BeginDeferWindowPos(plan.entries.len() as i32) {
             for &(hwnd, x, y, cw, ch, show) in &plan.entries {
                 let flags = SWP_NOZORDER
@@ -523,6 +603,44 @@ pub fn apply(plan: &LayoutPlan) {
             let _ = EndDeferWindowPos(hdwp);
         }
 
+        // Update rounded regions AND remember which ListViews changed size so we fully repaint them
+        // (prevents partial stale-column slices like missing Time column after resizing!).
+        let mut rgn_changed = [false; 4];
+        for &(hwnd, _, _, cw, ch, show) in &plan.entries {
+            let slot = if hwnd == plan.lv_playlists {
+                Some(0)
+            } else if hwnd == plan.lv_tracks {
+                Some(1)
+            } else if hwnd == plan.lv_vk_search {
+                Some(2)
+            } else if hwnd == plan.lv_queue {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(idx) = slot {
+                if show && cw > 24 && ch > 24 {
+                    let changed = INTERACT.with(|s| {
+                        let mut st = s.get();
+                        if st.lv_rgn_sizes[idx] != (cw, ch) {
+                            st.lv_rgn_sizes[idx] = (cw, ch);
+                            s.set(st);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if changed {
+                        rgn_changed[idx] = true;
+                        let rgn = CreateRoundRectRgn(0, 0, cw + 1, ch + 1, 8, 8);
+                        if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+                            let _ = DeleteObject(rgn.into());
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some(w) = plan.pl_col_w {
             SendMessageW(
                 plan.lv_playlists,
@@ -530,6 +648,9 @@ pub fn apply(plan: &LayoutPlan) {
                 Some(WPARAM(0)),
                 Some(LPARAM(w as isize)),
             );
+            if rgn_changed[0] {
+                let _ = InvalidateRect(Some(plan.lv_playlists), None, false);
+            }
         }
         if let Some(w) = plan.q_col_w {
             SendMessageW(
@@ -538,13 +659,11 @@ pub fn apply(plan: &LayoutPlan) {
                 Some(WPARAM(0)),
                 Some(LPARAM(w as isize)),
             );
+            if rgn_changed[3] {
+                let _ = InvalidateRect(Some(plan.lv_queue), None, false);
+            }
         }
         if let Some(cols) = plan.tr_cols {
-            INTERACT.with(|s| {
-                let mut st = s.get();
-                st.col_widths = cols;
-                s.set(st);
-            });
             for (idx, &cw) in cols.iter().enumerate() {
                 SendMessageW(
                     plan.lv_tracks,
@@ -553,7 +672,10 @@ pub fn apply(plan: &LayoutPlan) {
                     Some(LPARAM(cw as isize)),
                 );
             }
-            let _ = InvalidateRect(Some(plan.hdr_tracks), None, false);
+            if cols_changed || rgn_changed[1] {
+                let _ = InvalidateRect(Some(plan.hdr_tracks), None, false);
+                let _ = InvalidateRect(Some(plan.lv_tracks), None, false);
+            }
         }
         if let Some(cols) = plan.vk_cols {
             for (idx, &cw) in cols.iter().enumerate() {
@@ -563,6 +685,9 @@ pub fn apply(plan: &LayoutPlan) {
                     Some(WPARAM(idx)),
                     Some(LPARAM(cw as isize)),
                 );
+            }
+            if cols_changed || rgn_changed[2] {
+                let _ = InvalidateRect(Some(plan.lv_vk_search), None, false);
             }
         }
 
@@ -576,27 +701,36 @@ pub fn apply(plan: &LayoutPlan) {
             set_text(plan.btn_shuffle_all, want);
         }
 
-        // Save search pill rects for parent `WM_ERASEBKGND` border painting and invalidate them cleanly
-        let (old_s, old_q) = INTERACT.with(|s| {
+        let (old_s, old_q, old_qh, old_p) = INTERACT.with(|s| {
             let mut st = s.get();
-            let prev = (st.search_box_rc, st.q_search_box_rc);
+            let prev = (
+                st.search_box_rc,
+                st.q_search_box_rc,
+                st.q_hdr_div_rc,
+                st.player_div_rc,
+            );
             st.search_box_rc = plan.search_box_rc.unwrap_or_default();
             st.q_search_box_rc = plan.q_search_box_rc.unwrap_or_default();
+            st.q_hdr_div_rc = plan.q_hdr_div_rc.unwrap_or_default();
+            st.player_div_rc = plan.player_div_rc.unwrap_or_default();
             s.set(st);
             prev
         });
         for rc in [
             old_s,
             old_q,
+            old_qh,
+            old_p,
             plan.search_box_rc.unwrap_or_default(),
             plan.q_search_box_rc.unwrap_or_default(),
+            plan.q_hdr_div_rc.unwrap_or_default(),
+            plan.player_div_rc.unwrap_or_default(),
         ] {
             if rc.right > rc.left && rc.bottom > rc.top {
                 let _ = InvalidateRect(Some(plan.main_hwnd), Some(&rc), true);
             }
         }
 
-        // Force clean redraw of text labels so shrunk-then-widened `SS_ENDELLIPSIS` labels never stay eaten!
         for &lbl in &plan.repaint_labels {
             let _ = InvalidateRect(Some(lbl), None, true);
         }

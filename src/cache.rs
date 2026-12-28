@@ -1,40 +1,104 @@
 //! Ultra-compact binary disk cache for playlists and tracks (`%LOCALAPPDATA%\VkMusicLite\cache\`).
 //! - Zero serde overhead: loads 3,200+ tracks in ~1–2 ms.
 //! - Tiny footprint: omits expiring `initial_url`.
-//! - Safe magic/version header: corrupted or outdated files are simply ignored and rebuilt.
+//! - Atomic writes + safe magic/version header: corrupted or outdated files are simply ignored and rebuilt.
 
-use crate::config::app_data_dir;
+use crate::config::{app_data_dir, atomic_write};
 use crate::vk_api::{Playlist, Track};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 const PLAYLISTS_MAGIC: &[u8; 4] = b"VKP2";
 const TRACKS_MAGIC: &[u8; 4] = b"VKT2";
+const QUEUE_MAGIC: &[u8; 4] = b"VKQ1";
 
-fn cache_dir() -> PathBuf {
-    let dir = app_data_dir().join("cache");
-    let _ = fs::create_dir_all(&dir);
-    dir
+pub struct SavedQueue {
+    pub playlist_owner_id: i64,
+    pub playlist_id: i64,
+    pub current_pos: Option<usize>,
+    /// `(track_owner_id, track_id, is_manual)`
+    pub entries: Vec<(i64, i64, bool)>,
+}
+
+fn cache_dir_path() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| app_data_dir().join("cache"))
+}
+
+fn queue_path() -> PathBuf {
+    cache_dir_path().join("queue.bin")
 }
 
 fn playlists_path() -> PathBuf {
-    cache_dir().join("playlists.bin")
+    cache_dir_path().join("playlists.bin")
 }
 
 fn tracks_path(owner_id: i64, playlist_id: i64) -> PathBuf {
-    cache_dir().join(format!("pl_{owner_id}_{playlist_id}.bin"))
+    cache_dir_path().join(format!("pl_{owner_id}_{playlist_id}.bin"))
+}
+
+pub fn save_queue(saved: &SavedQueue) {
+    let mut buf = Vec::with_capacity(28 + saved.entries.len() * 17);
+    buf.extend_from_slice(QUEUE_MAGIC);
+    buf.extend_from_slice(&saved.playlist_owner_id.to_le_bytes());
+    buf.extend_from_slice(&saved.playlist_id.to_le_bytes());
+    let cur = saved.current_pos.map_or(u32::MAX, |p| p as u32);
+    buf.extend_from_slice(&cur.to_le_bytes());
+    buf.extend_from_slice(&(saved.entries.len() as u32).to_le_bytes());
+    for &(oid, tid, manual) in &saved.entries {
+        buf.extend_from_slice(&oid.to_le_bytes());
+        buf.extend_from_slice(&tid.to_le_bytes());
+        buf.push(u8::from(manual));
+    }
+    let _ = atomic_write(&queue_path(), &buf);
+}
+
+pub fn load_queue() -> Option<SavedQueue> {
+    let data = fs::read(queue_path()).ok()?;
+    if data.len() < 28 || &data[0..4] != QUEUE_MAGIC {
+        return None;
+    }
+    let mut pos = 4;
+    let playlist_owner_id = read_i64(&data, &mut pos)?;
+    let playlist_id = read_i64(&data, &mut pos)?;
+    let cur_raw = read_u32(&data, &mut pos)?;
+    let count = read_u32(&data, &mut pos)? as usize;
+    let max_possible = (data.len().saturating_sub(pos)) / 17;
+    if count > 50_000 || count > max_possible {
+        return None;
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        let oid = read_i64(&data, &mut pos)?;
+        let tid = read_i64(&data, &mut pos)?;
+        let manual = *data.get(pos)? != 0;
+        pos += 1;
+        entries.push((oid, tid, manual));
+    }
+    let current_pos = (cur_raw != u32::MAX && (cur_raw as usize) < entries.len())
+        .then_some(cur_raw as usize);
+    Some(SavedQueue {
+        playlist_owner_id,
+        playlist_id,
+        current_pos,
+        entries,
+    })
 }
 
 pub fn clear_all() {
-    let _ = fs::remove_dir_all(app_data_dir().join("cache"));
+    let _ = fs::remove_dir_all(cache_dir_path());
 }
 
 #[inline]
 fn put_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    let len = bytes.len().min(u16::MAX as usize);
+    let mut len = s.len().min(u16::MAX as usize);
+    // Never slice mid-UTF-8 character!
+    while len > 0 && !s.is_char_boundary(len) {
+        len -= 1;
+    }
     buf.extend_from_slice(&(len as u16).to_le_bytes());
-    buf.extend_from_slice(&bytes[..len]);
+    buf.extend_from_slice(&s.as_bytes()[..len]);
 }
 
 #[inline]
@@ -88,7 +152,7 @@ pub fn save_playlists(playlists: &[Playlist]) {
         put_str(&mut buf, &pl.access_hash);
         put_str(&mut buf, &pl.title);
     }
-    let _ = fs::write(playlists_path(), buf);
+    let _ = atomic_write(&playlists_path(), &buf);
 }
 
 pub fn load_playlists() -> Option<Vec<Playlist>> {
@@ -98,7 +162,8 @@ pub fn load_playlists() -> Option<Vec<Playlist>> {
     }
     let mut pos = 4;
     let count = read_u32(&data, &mut pos)? as usize;
-    if count == 0 || count > 2000 {
+    let max_possible = (data.len().saturating_sub(pos)) / 21;
+    if count == 0 || count > 2000 || count > max_possible {
         return None;
     }
     let mut out = Vec::with_capacity(count);
@@ -134,7 +199,7 @@ pub fn save_tracks(owner_id: i64, playlist_id: i64, tracks: &[Track]) {
         put_opt_str(&mut buf, t.add_hash.as_deref());
         put_opt_str(&mut buf, t.cover_url.as_deref());
     }
-    let _ = fs::write(tracks_path(owner_id, playlist_id), buf);
+    let _ = atomic_write(&tracks_path(owner_id, playlist_id), &buf);
 }
 
 pub fn load_tracks(owner_id: i64, playlist_id: i64) -> Option<Vec<Track>> {
@@ -144,7 +209,9 @@ pub fn load_tracks(owner_id: i64, playlist_id: i64) -> Option<Vec<Track>> {
     }
     let mut pos = 4;
     let count = read_u32(&data, &mut pos)? as usize;
-    if count > 50_000 {
+    // Each track takes at least 30 bytes (8+8+4 + 5*2 length prefixes)
+    let max_possible = (data.len().saturating_sub(pos)) / 30;
+    if count > 50_000 || count > max_possible {
         return None;
     }
     let mut out = Vec::with_capacity(count);

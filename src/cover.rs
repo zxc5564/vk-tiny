@@ -6,7 +6,7 @@ use std::io::Read;
 use std::ptr;
 use std::sync::OnceLock;
 use windows::Win32::Graphics::Gdi::{
-    CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
+    CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
@@ -24,9 +24,8 @@ fn cover_agent() -> &'static ureq::Agent {
     AGENT.get_or_init(|| build_http_agent(8, true))
 }
 
-/// Downloads a single small cover JPEG and decodes/scales it to a `48x48` 32-bit BGRA `HBITMAP`.
+/// Downloads a single small cover JPEG and decodes/scales it directly into a `48x48` 32-bit BGRA `HBITMAP`.
 /// Returns raw `HBITMAP` handle as `isize` so the caller owns it and deletes it on track change.
-/// Reuses a single keep-alive HTTP/TLS agent across tracks to avoid per-track TLS/allocation churn.
 pub fn fetch_and_decode_cover(url: &str, user_agent: &str) -> Option<isize> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
@@ -92,11 +91,6 @@ fn decode_with_wic_to_hbitmap(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<
                 )
                 .ok()?;
 
-            let mut pixels = vec![0u8; (dst_w * dst_h * 4) as usize];
-            converter
-                .CopyPixels(ptr::null(), dst_w * 4, &mut pixels)
-                .ok()?;
-
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -121,9 +115,17 @@ fn decode_with_wic_to_hbitmap(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<
             )
             .ok()?;
             if bits.is_null() {
+                let _ = DeleteObject(hbmp.into());
                 return None;
             }
-            ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u8, pixels.len());
+
+            // Copy directly from WIC into the DIB section (avoids extra 9 KB heap Vec!)
+            let byte_len = (dst_w * dst_h * 4) as usize;
+            let dst_slice = std::slice::from_raw_parts_mut(bits as *mut u8, byte_len);
+            if converter.CopyPixels(ptr::null(), dst_w * 4, dst_slice).is_err() {
+                let _ = DeleteObject(hbmp.into());
+                return None;
+            }
             Some(hbmp.0 as isize)
         })();
 

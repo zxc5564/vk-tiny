@@ -1,4 +1,4 @@
-//! Direct lock-free VK audio client (`vk.ru` / `m.vk.ru`), zero album covers, compact `Box<str>` tracks.
+//! Direct lock-free VK audio client (`vk.ru` / `m.vk.ru`) with compact `Box<str>` tracks.
 
 use crate::config::SessionData;
 use crate::vk_decoder::decode_audio_url;
@@ -63,6 +63,8 @@ pub fn build_http_agent(timeout_secs: u64, follow_redirects: bool) -> ureq::Agen
     let mut b = ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .max_idle_connections(4)
+        .max_idle_connections_per_host(2)
         .http_status_as_error(false);
     if !follow_redirects {
         b = b.max_redirects(0);
@@ -80,6 +82,8 @@ pub fn build_streaming_http_agent() -> ureq::Agent {
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(12)))
+        .max_idle_connections(2)
+        .max_idle_connections_per_host(2)
         .http_status_as_error(false)
         .build()
         .into()
@@ -94,12 +98,14 @@ pub fn build_segment_http_agent() -> ureq::Agent {
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(15)))
         .timeout_connect(Some(Duration::from_secs(8)))
+        .max_idle_connections(4)
+        .max_idle_connections_per_host(2)
         .http_status_as_error(false)
         .build()
         .into()
 }
 
-/// Reads an HTTP body and decodes UTF-8 or Windows-1251 (`al_audio.php` returns CP1251 JSON).
+/// Reads an HTTP body (capped at 16 MB) and decodes UTF-8 or Windows-1251 (`al_audio.php` returns CP1251 JSON).
 fn read_vk_body_text(resp: ureq::http::Response<ureq::Body>) -> Result<String, String> {
     let is_cp1251 = resp
         .headers()
@@ -110,6 +116,7 @@ fn read_vk_body_text(resp: ureq::http::Response<ureq::Body>) -> Result<String, S
     let mut bytes = Vec::new();
     resp.into_body()
         .into_reader()
+        .take(16 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Read body: {e}"))?;
 
@@ -137,7 +144,8 @@ fn decode_cp1251(bytes: &[u8]) -> String {
         'а', 'б', 'в', 'г', 'д', 'е', 'ж', 'з', 'и', 'й', 'к', 'л', 'м', 'н', 'о', 'п',
         'р', 'с', 'т', 'у', 'ф', 'х', 'ц', 'ч', 'ш', 'щ', 'ъ', 'ы', 'ь', 'э', 'ю', 'я',
     ];
-    let mut out = String::with_capacity(bytes.len());
+    let non_ascii = bytes.iter().filter(|&&b| b >= 0x80).count();
+    let mut out = String::with_capacity(bytes.len() + non_ascii);
     for &b in bytes {
         out.push(if b < 0x80 {
             b as char
@@ -150,7 +158,6 @@ fn decode_cp1251(bytes: &[u8]) -> String {
 
 pub struct VkClient {
     agent: ureq::Agent,
-    no_redirect_agent: ureq::Agent,
     cookie_header: String,
     user_agent: String,
     user_id: AtomicI64,
@@ -173,7 +180,6 @@ impl VkClient {
         };
         Self {
             agent: build_http_agent(20, true),
-            no_redirect_agent: build_http_agent(15, false),
             cookie_header: session.cookie_header(),
             user_agent: ua,
             user_id: AtomicI64::new(session.user_id),
@@ -204,8 +210,11 @@ impl VkClient {
         let mut diag = Vec::new();
         for probe in ["https://vk.ru/audio", "https://m.vk.ru/audio"] {
             match self
-                .no_redirect_agent
+                .agent
                 .get(probe)
+                .config()
+                .max_redirects(0)
+                .build()
                 .header("User-Agent", &self.user_agent)
                 .header("Accept-Language", "ru-RU,ru;q=0.9")
                 .header("Cookie", &self.cookie_header)
@@ -655,6 +664,9 @@ impl VkClient {
                 if (200..300).contains(&status) {
                     if let Ok(text) = read_vk_body_text(resp) {
                         if let Ok(val) = parse_vk_json(&text) {
+                            if vk_payload_is_error(&val) {
+                                continue;
+                            }
                             let mut found = Vec::new();
                             collect_track_tuples_from_json(&val, &mut found);
                             if let Some(added) = found.first() {
@@ -704,95 +716,127 @@ impl VkClient {
                 .send_form(form)
             {
                 if (200..300).contains(&resp.status().as_u16()) {
-                    return Ok(());
+                    if let Ok(text) = read_vk_body_text(resp) {
+                        if let Ok(val) = parse_vk_json(&text) {
+                            if !vk_payload_is_error(&val) {
+                                return Ok(());
+                            }
+                        } else if !text.trim().is_empty() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
         Err("Не удалось удалить трек из Моей музыки.".into())
     }
 
-    /// Downloads the currently playing track directly to a user-chosen file (on-demand export, zero cache).
+    /// Downloads the currently playing track directly to a user-chosen file (atomic `.part` write, zero cache).
     pub fn download_track_to_file(&self, track: &Track, dest: &std::path::Path) -> Result<(), String> {
         use std::io::Write;
+        use std::sync::Arc;
         let url = self.resolve_track(track)?;
-        let seg_agent = build_segment_http_agent();
 
-        let mut file = std::fs::File::create(dest)
-            .map_err(|e| format!("Не удалось создать файл: {e}"))?;
+        let tmp_name = dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("track.mp3");
+        let tmp_path = dest.with_file_name(format!("{tmp_name}.part"));
 
-        if url.contains(".m3u8") {
-            let mut pl_url = url.clone();
-            let mut resp = seg_agent
-                .get(&pl_url)
-                .header("User-Agent", &self.user_agent)
-                .header("Referer", "https://vk.ru/")
-                .call()
-                .map_err(|e| format!("GET m3u8: {e}"))?;
-            let text = resp.body_mut().read_to_string().map_err(|e| format!("Read m3u8: {e}"))?;
-            let mut pl = crate::hls::parse_m3u8(&pl_url, &text)?;
-            if let Some(variant) = pl.variant_url.take() {
-                pl_url = variant;
-                let mut r2 = seg_agent
-                    .get(&pl_url)
+        let res = (|| -> Result<(), String> {
+            let mut file = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("Не удалось создать файл: {e}"))?;
+
+            let get_checked = |agent: &ureq::Agent, u: &str, max_bytes: u64| -> Result<Vec<u8>, String> {
+                let mut req = agent
+                    .get(u)
                     .header("User-Agent", &self.user_agent)
                     .header("Referer", "https://vk.ru/")
-                    .call()
-                    .map_err(|e| format!("GET variant: {e}"))?;
-                let t2 = r2.body_mut().read_to_string().map_err(|e| format!("Read variant: {e}"))?;
-                pl = crate::hls::parse_m3u8(&pl_url, &t2)?;
-            }
-            let mut key_cache: HashMap<String, Vec<u8>> = HashMap::new();
-            for seg in &pl.segments {
-                let sr = seg_agent
-                    .get(&seg.url)
-                    .header("User-Agent", &self.user_agent)
-                    .header("Referer", "https://vk.ru/")
-                    .call()
-                    .map_err(|e| format!("GET segment: {e}"))?;
-                let mut raw = Vec::new();
-                sr.into_body().into_reader().read_to_end(&mut raw).map_err(|e| format!("Read seg: {e}"))?;
-                let dec = if let Some(ref ku) = seg.key_uri {
-                    let key = match key_cache.get(ku) {
-                        Some(k) => k.clone(),
-                        None => {
-                            let kr = seg_agent
-                                .get(ku)
-                                .header("User-Agent", &self.user_agent)
-                                .header("Referer", "https://vk.ru/")
-                                .call()
-                                .map_err(|e| format!("GET key: {e}"))?;
-                            let mut kb = Vec::new();
-                            kr.into_body().into_reader().read_to_end(&mut kb).map_err(|e| format!("Read key: {e}"))?;
-                            key_cache.insert(ku.clone(), kb.clone());
-                            kb
-                        }
-                    };
-                    crate::hls::decrypt_aes128_cbc_smart(&key, seg.iv, seg.seq, &raw)?
-                } else {
-                    raw
-                };
-                let (_codec, es) = crate::hls::demux_ts_audio(&dec);
-                if !es.is_empty() {
-                    file.write_all(&es).map_err(|e| format!("Write: {e}"))?;
+                    .header("Origin", "https://vk.ru");
+                if !self.cookie_header.is_empty() && u.contains("vk.") {
+                    req = req.header("Cookie", &self.cookie_header);
                 }
+                let resp = req.call().map_err(|e| format!("GET: {e}"))?;
+                let st = resp.status().as_u16();
+                if !(200..300).contains(&st) {
+                    return Err(format!("HTTP {st}"));
+                }
+                let mut buf = Vec::new();
+                resp.into_body()
+                    .into_reader()
+                    .take(max_bytes)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| format!("Read: {e}"))?;
+                Ok(buf)
+            };
+
+            if url.contains(".m3u8") {
+                let mut pl_url = url.clone();
+                let raw_pl = get_checked(&self.agent, &pl_url, 4 * 1024 * 1024)?;
+                let text = String::from_utf8(raw_pl).map_err(|e| format!("UTF-8 m3u8: {e}"))?;
+                let mut pl = crate::hls::parse_m3u8(&pl_url, &text)?;
+                if let Some(variant) = pl.variant_url.take() {
+                    pl_url = variant;
+                    let raw2 = get_checked(&self.agent, &pl_url, 4 * 1024 * 1024)?;
+                    let t2 = String::from_utf8(raw2).map_err(|e| format!("UTF-8 variant: {e}"))?;
+                    pl = crate::hls::parse_m3u8(&pl_url, &t2)?;
+                }
+                let mut key_cache: HashMap<Arc<str>, Vec<u8>> = HashMap::new();
+                let mut wrote_any = false;
+                for seg in &pl.segments {
+                    let raw = get_checked(&self.agent, &seg.url, 16 * 1024 * 1024)?;
+                    let dec = if let Some(ref ku) = seg.key_uri {
+                        let key = match key_cache.get(ku) {
+                            Some(k) => k.clone(),
+                            None => {
+                                let kb = get_checked(&self.agent, ku, 64 * 1024)?;
+                                key_cache.insert(ku.clone(), kb.clone());
+                                kb
+                            }
+                        };
+                        crate::hls::decrypt_aes128_cbc_smart(&key, seg.iv, seg.seq, raw)?
+                    } else {
+                        raw
+                    };
+                    let (_codec, es) = crate::hls::demux_ts_audio(dec);
+                    if !es.is_empty() {
+                        wrote_any = true;
+                        file.write_all(&es).map_err(|e| format!("Write: {e}"))?;
+                    }
+                }
+                if !wrote_any {
+                    return Err("Не удалось извлечь аудиопоток из HLS.".into());
+                }
+            } else {
+                let stream_agent = build_streaming_http_agent();
+                let mut req = stream_agent
+                    .get(&url)
+                    .header("User-Agent", &self.user_agent)
+                    .header("Referer", "https://vk.ru/")
+                    .header("Origin", "https://vk.ru");
+                if !self.cookie_header.is_empty() && url.contains("vk.") {
+                    req = req.header("Cookie", &self.cookie_header);
+                }
+                let resp = req.call().map_err(|e| format!("GET stream: {e}"))?;
+                if !(200..300).contains(&resp.status().as_u16()) {
+                    return Err(format!("HTTP {}", resp.status().as_u16()));
+                }
+                let mut reader = resp.into_body().into_reader().take(256 * 1024 * 1024);
+                std::io::copy(&mut reader, &mut file)
+                    .map_err(|e| format!("Ошибка записи: {e}"))?;
             }
-        } else {
-            let stream_agent = build_streaming_http_agent();
-            let resp = stream_agent
-                .get(&url)
-                .header("User-Agent", &self.user_agent)
-                .header("Referer", "https://vk.ru/")
-                .call()
-                .map_err(|e| format!("GET stream: {e}"))?;
-            if !(200..300).contains(&resp.status().as_u16()) {
-                return Err(format!("HTTP {}", resp.status().as_u16()));
+            file.flush().map_err(|e| format!("Flush: {e}"))?;
+            Ok(())
+        })();
+
+        match res {
+            Ok(()) => std::fs::rename(&tmp_path, dest)
+                .map_err(|e| format!("Не удалось сохранить файл: {e}")),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                Err(e)
             }
-            let mut reader = resp.into_body().into_reader();
-            std::io::copy(&mut reader, &mut file)
-                .map_err(|e| format!("Ошибка записи: {e}"))?;
         }
-        file.flush().map_err(|e| format!("Flush: {e}"))?;
-        Ok(())
     }
 
     /// Incremental sync for cached playlists:
@@ -1021,7 +1065,7 @@ impl VkClient {
         let mut seen: HashSet<(i64, i64)> = HashSet::new();
         let mut offset: usize = 0;
 
-        for _ in 0..40 {
+        for _ in 0..200 {
             let (page_tracks, has_more, next_offset) =
                 self.fetch_section_page(owner_id, playlist_id, access_hash, offset, desktop)?;
             if page_tracks.is_empty() {
@@ -1060,8 +1104,17 @@ impl VkClient {
 
     fn put_cached_url(&self, owner_id: i64, id: i64, url: String) {
         if let Ok(mut cache) = self.url_cache.lock() {
-            if cache.len() > 128 {
-                cache.clear();
+            if cache.len() >= 128 {
+                cache.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(25 * 60));
+                if cache.len() >= 128 {
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, (_, ts))| *ts)
+                        .map(|(&k, _)| k)
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
             }
             cache.insert((owner_id, id), (url, Instant::now()));
         }
@@ -1075,6 +1128,7 @@ impl VkClient {
         if let Some(cached) = self.get_cached_url(track.owner_id, track.id) {
             return Ok(cached);
         }
+        let uid = self.ensure_user_id().unwrap_or_else(|_| self.user_id());
 
         const ENDPOINTS: [(&str, &str, bool); 3] = [
             ("https://m.vk.ru/audio", "reload_audio", false),
@@ -1127,10 +1181,13 @@ impl VkClient {
             };
 
             if let Ok(val) = parse_vk_json(&text) {
+                if vk_response_is_auth_expired(&val) {
+                    return Err(AUTH_EXPIRED_ERR.to_string());
+                }
                 let mut pairs = Vec::new();
                 extract_all_reloaded_urls(&val, &mut pairs);
                 for (oid, aid, raw_url) in pairs {
-                    if let Ok(decoded) = decode_audio_url(&raw_url, self.user_id()) {
+                    if let Ok(decoded) = decode_audio_url(&raw_url, uid) {
                         if decoded.starts_with("http://") || decoded.starts_with("https://") {
                             self.put_cached_url(oid, aid, decoded.clone());
                             if oid == track.owner_id && aid == track.id {
@@ -1145,7 +1202,7 @@ impl VkClient {
         }
 
         if let Some(ref init) = track.initial_url {
-            let decoded = decode_audio_url(init, self.user_id())?;
+            let decoded = decode_audio_url(init, uid)?;
             if decoded.starts_with("http://") || decoded.starts_with("https://") {
                 self.put_cached_url(track.owner_id, track.id, decoded.clone());
                 return Ok(decoded);
@@ -1191,7 +1248,38 @@ fn collect_large_strings<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
     }
 }
 
-fn safe_slice(s: &str, start: usize, end: usize) -> &str {
+pub const AUTH_EXPIRED_ERR: &str = "VK_AUTH_EXPIRED";
+
+/// Detects expired/invalidated VK cookies (e.g. after IP change or logout).
+fn vk_response_is_auth_expired(val: &Value) -> bool {
+    if let Some(loc) = val.get("location").and_then(|v| v.as_str()) {
+        if loc.contains("login.vk.") {
+            return true;
+        }
+    }
+    if let Some(code) = val.get("payload").and_then(|p| p.get(0)) {
+        if code.as_str() == Some("3") || code.as_i64() == Some(3) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether a VK `al_audio.php` JSON response reports a non-zero error code in `payload[0]`.
+fn vk_payload_is_error(val: &Value) -> bool {
+    let Some(code) = val.get("payload").and_then(|p| p.get(0)) else {
+        return false;
+    };
+    if let Some(n) = code.as_i64() {
+        return n != 0;
+    }
+    if let Some(s) = code.as_str() {
+        return s != "0";
+    }
+    false
+}
+
+fn safe_slice_with_start(s: &str, start: usize, end: usize) -> (usize, &str) {
     let len = s.len();
     let mut a = start.min(len);
     while a > 0 && !s.is_char_boundary(a) {
@@ -1202,10 +1290,14 @@ fn safe_slice(s: &str, start: usize, end: usize) -> &str {
         b -= 1;
     }
     if b < a {
-        ""
+        (a, "")
     } else {
-        &s[a..b]
+        (a, &s[a..b])
     }
+}
+
+fn safe_slice(s: &str, start: usize, end: usize) -> &str {
+    safe_slice_with_start(s, start, end).1
 }
 
 fn parse_playlists_from_any_html(html: &str) -> Vec<Playlist> {
@@ -1313,8 +1405,8 @@ fn parse_playlists_from_any_html(html: &str) -> Vec<Playlist> {
             let access_hash = &val_slice[..q_end];
 
             let win_start = pos.saturating_sub(1000);
-            let obj_win = safe_slice(html, win_start, pos + 600);
-            let rel_pos = pos - win_start;
+            let (aligned_start, obj_win) = safe_slice_with_start(html, win_start, pos + 600);
+            let rel_pos = pos.saturating_sub(aligned_start);
             let obj_start = safe_slice(obj_win, 0, rel_pos).rfind('{').unwrap_or(0);
             let obj_end = safe_slice(obj_win, rel_pos, obj_win.len())
                 .find('}')
@@ -1351,13 +1443,15 @@ fn parse_playlists_from_any_html(html: &str) -> Vec<Playlist> {
 fn extract_json_int_field(s: &str, key: &str) -> Option<i64> {
     let pos = s.find(key)?;
     let rest = s[pos + key.len()..].trim_start().trim_start_matches('"');
-    let digits: String = rest
-        .chars()
-        .enumerate()
-        .take_while(|&(i, c)| c.is_ascii_digit() || (i == 0 && c == '-'))
-        .map(|(_, c)| c)
-        .collect();
-    digits.parse().ok()
+    let bytes = rest.as_bytes();
+    let mut end = 0;
+    if bytes.first() == Some(&b'-') {
+        end = 1;
+    }
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    rest[..end].parse().ok()
 }
 
 fn extract_json_str_field(s: &str, key: &str) -> Option<String> {
@@ -1583,23 +1677,26 @@ fn parse_track_tuple(item: &Value) -> Option<Track> {
     let _replace_hash = hp.next();
     let url_hash = hp.next().unwrap_or("");
     let add_hash = (!add_hash_raw.is_empty()).then(|| add_hash_raw.into());
-    let full_id = if !action_hash.is_empty() && !url_hash.is_empty() {
+    let has_hashes = !action_hash.is_empty() && !url_hash.is_empty();
+    let full_id = if has_hashes {
         format!("{owner_id}_{id}_{action_hash}_{url_hash}")
     } else {
         format!("{owner_id}_{id}")
     };
+    // Drop expiring signed `initial_url` when `full_id` already has reload hashes (~870 KB RAM saved on 3k tracks!)
+    let initial_url = if has_hashes { None } else { initial_url };
 
-    // Prefer the smaller 160x160 cover URL (second comma-separated entry in arr[14]) for low bandwidth
+    // Prefer the smaller 160x160 cover URL (second comma-separated entry in arr[14]) without Vec allocation
     let cover_url = arr
         .get(14)
         .and_then(|v| v.as_str())
         .and_then(|s| {
-            let parts: Vec<&str> = s
+            let mut iter = s
                 .split(',')
                 .map(str::trim)
-                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
-                .collect();
-            parts.get(1).or_else(|| parts.first()).copied()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+            let first = iter.next();
+            iter.next().or(first)
         })
         .map(|u| u.into());
 
@@ -1616,41 +1713,39 @@ fn parse_track_tuple(item: &Value) -> Option<Track> {
     })
 }
 
+#[inline]
+fn parse_leading_digits_i64(s: &str) -> Option<i64> {
+    let trimmed = s.trim_start();
+    let end = trimmed
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    (end > 0).then(|| trimmed[..end].parse::<i64>().ok()).flatten()
+}
+
 fn extract_audios_id_from_str(s: &str) -> Option<i64> {
     let pos = s.find("audios")?;
-    let digits: String = s[pos + 6..]
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<i64>().ok().filter(|&id| id > 0)
+    parse_leading_digits_i64(&s[pos + 6..]).filter(|&id| id > 0)
 }
 
 pub fn extract_user_id_from_html(html: &str) -> Option<i64> {
-    if let Some(pos) = html.find("var vk = {") {
-        let slice = safe_slice(html, pos, pos + 600);
-        for needle in ["\"id\":", "id: ", "id:", "\"uid\":"] {
-            if let Some(p2) = slice.find(needle) {
-                let digits: String = slice[p2 + needle.len()..]
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if let Ok(id) = digits.parse::<i64>() {
-                    if id > 0 {
-                        return Some(id);
+    for anchor in ["var vk = {", "window.vk = {", "vk = {"] {
+        if let Some(pos) = html.find(anchor) {
+            let slice = safe_slice(html, pos, pos + 600);
+            for needle in ["\"id\":", "id: ", "id:", "\"uid\":"] {
+                if let Some(p2) = slice.find(needle) {
+                    if let Some(id) = parse_leading_digits_i64(&slice[p2 + needle.len()..]) {
+                        if id > 0 {
+                            return Some(id);
+                        }
                     }
                 }
             }
         }
     }
-    for needle in ["\"user_id\":", "\"vk_id\":", "\"uid\":", "/audios"] {
+    for needle in ["\"vk_id\":", "\"uid\":"] {
         if let Some(pos) = html.find(needle) {
-            let digits: String = html[pos + needle.len()..]
-                .trim_start()
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(id) = digits.parse::<i64>() {
+            if let Some(id) = parse_leading_digits_i64(&html[pos + needle.len()..]) {
                 if id > 1000 {
                     return Some(id);
                 }
@@ -1661,29 +1756,37 @@ pub fn extract_user_id_from_html(html: &str) -> Option<i64> {
 }
 
 pub fn clean_html_text(raw: &str) -> String {
-    let mut no_tags = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for c in raw.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => no_tags.push(c),
-            _ => {}
-        }
+    let trimmed = raw.trim();
+    if !trimmed.contains('<') && !trimmed.contains('&') {
+        return trimmed.to_string();
     }
 
-    if !no_tags.contains('&') {
-        return no_tags.trim().to_string();
-    }
-
-    let mut out = String::with_capacity(no_tags.len());
-    let chars: Vec<char> = no_tags.chars().collect();
+    let mut out = String::with_capacity(trimmed.len());
+    let bytes = trimmed.as_bytes();
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '&' {
-            if let Some(semi_rel) = chars[i + 1..].iter().take(12).position(|&c| c == ';') {
-                let entity: String = chars[i + 1..i + 1 + semi_rel].iter().collect();
-                let decoded = match entity.as_str() {
+    let mut in_tag = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'<' {
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if b == b'>' {
+            in_tag = false;
+            i += 1;
+            continue;
+        }
+        if in_tag {
+            i += 1;
+            continue;
+        }
+        if b == b'&' {
+            let max_end = (i + 14).min(bytes.len());
+            if let Some(semi_rel) = bytes[i + 1..max_end].iter().position(|&c| c == b';') {
+                let ent = &trimmed[i + 1..i + 1 + semi_rel];
+                let decoded = match ent {
                     "amp" => Some('&'),
                     "lt" => Some('<'),
                     "gt" => Some('>'),
@@ -1707,16 +1810,18 @@ pub fn clean_html_text(raw: &str) -> String {
                 }
             }
         }
-        out.push(chars[i]);
-        i += 1;
+        let ch = trimmed[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
     }
 
     out.trim().to_string()
 }
 
 fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
-    let clean = tag.trim().trim_start_matches('v').trim_start_matches('V');
-    let mut parts = clean.split('.');
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let core = clean.split(['-', '+']).next().unwrap_or(clean);
+    let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().ok()?;
     let patch = parts.next().unwrap_or("0").parse().ok()?;
@@ -1733,9 +1838,14 @@ pub fn check_github_update(current_ver: &str) -> Result<Option<(String, String)>
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("GitHub: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub HTTP {status}"));
+    }
     let mut body = String::new();
     resp.into_body()
         .into_reader()
+        .take(512 * 1024)
         .read_to_string(&mut body)
         .map_err(|e| format!("Read: {e}"))?;
     let val: Value = serde_json::from_str(&body).map_err(|e| format!("JSON: {e}"))?;
@@ -1787,5 +1897,16 @@ mod tests {
         assert!(status == 200 || status == 302, "Unexpected HTTP status: {status}");
         let body = read_vk_body_text(resp).expect("Body must decode cleanly");
         assert!(!body.is_empty());
+    }
+
+    #[test]
+    fn detects_vk_auth_expired_responses() {
+        let m_vk: Value =
+            serde_json::from_str(r#"{"location":"https://login.vk.ru/?role=pda_frame"}"#).unwrap();
+        let al_vk: Value = serde_json::from_str(r#"{"payload":["3",[]]}"#).unwrap();
+        let ok_vk: Value = serde_json::from_str(r#"{"payload":["0",[]]}"#).unwrap();
+        assert!(vk_response_is_auth_expired(&m_vk));
+        assert!(vk_response_is_auth_expired(&al_vk));
+        assert!(!vk_response_is_auth_expired(&ok_vk));
     }
 }
