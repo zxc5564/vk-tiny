@@ -15,10 +15,10 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, W
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetTextExtentPoint32W, InvalidateRect, LineTo, MoveToEx, Polygon, RoundRect, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HPEN, PAINTSTRUCT, PS_SOLID,
-    SRCCOPY, TRANSPARENT,
+    GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, Polygon,
+    RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    HBITMAP, HBRUSH, HDC, HPEN, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED};
@@ -100,6 +100,11 @@ struct GdiCache {
 struct MarqueeState {
     text_w16: Vec<u16>,
     text_w: i32,
+    has_split: bool,
+    title_w16: Vec<u16>,
+    title_w: i32,
+    artist_w16: Vec<u16>,
+    artist_w: i32,
     offset_px: i32,
     dir: i32, // +1 = scrolling left (showing end), -1 = returning right (showing start)
     pause_ticks: u32,
@@ -115,6 +120,11 @@ impl Default for MarqueeState {
         Self {
             text_w16: Vec::new(),
             text_w: 0,
+            has_split: false,
+            title_w16: Vec::new(),
+            title_w: 0,
+            artist_w16: Vec::new(),
+            artist_w: 0,
             offset_px: 0,
             dir: 1,
             pause_ticks: MARQUEE_PAUSE_SHORT_OFF,
@@ -125,6 +135,28 @@ impl Default for MarqueeState {
             buf_h: 0,
         }
     }
+}
+
+const MARQUEE_STACKED_MIN_H: i32 = 40;
+
+#[inline]
+fn marquee_overflow(st: &MarqueeState, cw: i32, ch: i32) -> i32 {
+    if ch >= MARQUEE_STACKED_MIN_H && st.has_split {
+        st.title_w.max(st.artist_w) - cw
+    } else {
+        st.text_w - cw
+    }
+}
+
+unsafe fn measure_w16(hdc: HDC, font: windows::Win32::Graphics::Gdi::HFONT, w16: &[u16]) -> i32 {
+    if w16.is_empty() {
+        return 0;
+    }
+    let old = SelectObject(hdc, font.into());
+    let mut sz = SIZE::default();
+    let _ = GetTextExtentPoint32W(hdc, w16, &mut sz);
+    SelectObject(hdc, old);
+    sz.cx
 }
 
 const MARQUEE_TIMER_ID: usize = 1;
@@ -153,6 +185,37 @@ thread_local! {
     static PAINT_WBUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     static MARQUEE: RefCell<MarqueeState> = RefCell::new(MarqueeState::default());
     static MARQUEE_ENABLED: Cell<bool> = const { Cell::new(true) };
+    static TWO_LINE_LISTS: Cell<bool> = const { Cell::new(false) };
+    static LIST_COVERS: Cell<bool> = const { Cell::new(false) };
+    static ENGLISH_UI: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_english(enabled: bool) {
+    ENGLISH_UI.with(|f| f.set(enabled));
+}
+
+#[inline]
+pub fn is_english() -> bool {
+    ENGLISH_UI.with(|f| f.get())
+}
+
+/// Updates the cached two-line list view flag so `NM_CUSTOMDRAW` / header never need to borrow `APP`.
+pub fn set_two_line_lists(enabled: bool) {
+    TWO_LINE_LISTS.with(|f| f.set(enabled));
+}
+
+#[inline]
+pub fn is_two_line_lists() -> bool {
+    TWO_LINE_LISTS.with(|f| f.get())
+}
+
+pub fn set_list_covers(enabled: bool) {
+    LIST_COVERS.with(|f| f.set(enabled));
+}
+
+#[inline]
+pub fn is_list_covers() -> bool {
+    LIST_COVERS.with(|f| f.get())
 }
 
 /// Updates the cached marquee flag so `WM_SETTEXT` / `WM_TIMER` / `WM_PAINT` never need to borrow `APP`.
@@ -289,6 +352,19 @@ pub unsafe fn paint_search_pill(hdc: HDC, rc: &RECT) {
     let op = SelectObject(hdc, g.pen_divider.into());
     let ob = SelectObject(hdc, g.br_edit.into());
     let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 8, 8);
+    SelectObject(hdc, op);
+    SelectObject(hdc, ob);
+}
+
+/// Paints the exact same rounded dark header pill used by `hdr_tracks` (e.g. behind `ОЧЕРЕДЬ`).
+pub unsafe fn paint_header_pill(hdc: HDC, rc: &RECT) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized || rc.right <= rc.left || rc.bottom <= rc.top {
+        return;
+    }
+    let op = SelectObject(hdc, g.pen_btn_border.into());
+    let ob = SelectObject(hdc, g.br_hdr.into());
+    let _ = RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
     SelectObject(hdc, op);
     SelectObject(hdc, ob);
 }
@@ -474,6 +550,249 @@ pub unsafe fn paint_rounded_single_row(
     SelectObject(hdc, old_font);
 }
 
+/// Paints a smooth two-line single-column row (e.g. Queue: optional 32x32 cover + Title bold / Artist muted).
+pub unsafe fn paint_rounded_two_line_single_row(
+    hdc: HDC,
+    rc: &RECT,
+    pill: RowPill,
+    title_fg: u32,
+    title: &str,
+    artist: &str,
+    thumb_key: Option<(i64, i64)>,
+) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized {
+        return;
+    }
+    let saved_dc = SaveDC(hdc);
+    let _ = IntersectClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
+    FillRect(hdc, rc, g.br_bg);
+
+    if pill != RowPill::None && rc.right > rc.left + 4 {
+        let (br, pen) = match pill {
+            RowPill::AccentRow => (g.br_accent_row, g.pen_accent_row),
+            RowPill::DragActive => (g.br_btn_active, g.pen_btn_active),
+            RowPill::None => unreachable!(),
+        };
+        let op = SelectObject(hdc, pen.into());
+        let ob = SelectObject(hdc, br.into());
+        let _ = RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 10, 10);
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+    }
+
+    let th = THEME.with(|t| t.get());
+    let text_left = if let Some(key) = thumb_key {
+        let ty = rc.top + ((rc.bottom - rc.top) - super::thumbs::THUMB_SIZE) / 2;
+        super::thumbs::draw_thumb(
+            hdc,
+            key,
+            rc.left + 6,
+            ty,
+            g.br_btn,
+            g.pen_btn_border,
+            th.font_normal,
+            CLR_MUTED,
+        );
+        rc.left + 6 + super::thumbs::THUMB_SIZE + 8
+    } else {
+        rc.left + 8
+    };
+    let mid = (rc.top + rc.bottom) / 2;
+    let right = (rc.right - 8).max(text_left);
+    SetBkMode(hdc, TRANSPARENT);
+
+    let old_font = SelectObject(hdc, th.font_bold.into());
+    SetTextColor(hdc, COLORREF(title_fg));
+    let mut top_rc = RECT {
+        left: text_left,
+        top: rc.top + 2,
+        right,
+        bottom: (mid + 1).max(rc.top + 4),
+    };
+    draw_text_cached(
+        hdc,
+        title,
+        &mut top_rc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+
+    let _ = SelectObject(hdc, th.font_normal.into());
+    SetTextColor(hdc, COLORREF(CLR_MUTED));
+    let mut bot_rc = RECT {
+        left: text_left,
+        top: mid,
+        right,
+        bottom: (rc.bottom - 2).max(mid + 2),
+    };
+    draw_text_cached(
+        hdc,
+        artist,
+        &mut bot_rc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    SelectObject(hdc, old_font);
+    let _ = RestoreDC(hdc, saved_dc);
+}
+
+/// Paints a smooth two-line track row:
+/// `[# (centered)] | [optional 32x32 cover + Title bold / Artist muted] | [Time (right)]`.
+pub unsafe fn paint_rounded_two_line_track_row(
+    hdc: HDC,
+    rc: &RECT,
+    cols: [i32; 4],
+    pill: RowPill,
+    fg_clr: u32,
+    num: &str,
+    title: &str,
+    artist: &str,
+    dur: &str,
+    thumb_key: Option<(i64, i64)>,
+) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized {
+        return;
+    }
+    let saved_dc = SaveDC(hdc);
+    let _ = IntersectClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
+    FillRect(hdc, rc, g.br_bg);
+
+    let fitted = fit_cols_to_width(cols, rc.right - rc.left);
+    let col_num = fitted[0];
+    let col_mid = fitted[1] + fitted[2];
+    let col_time = fitted[3];
+
+    if pill == RowPill::None {
+        let div_pen = SelectObject(hdc, g.pen_divider.into());
+        let mut dx = rc.left;
+        if col_num > 0 {
+            dx += col_num;
+            if col_mid > 0 || col_time > 0 {
+                let _ = MoveToEx(hdc, dx, rc.top, None);
+                let _ = LineTo(hdc, dx, rc.bottom);
+            }
+        }
+        if col_mid > 0 && col_time > 0 {
+            dx += col_mid;
+            let _ = MoveToEx(hdc, dx, rc.top, None);
+            let _ = LineTo(hdc, dx, rc.bottom);
+        }
+        SelectObject(hdc, div_pen);
+    }
+
+    if pill != RowPill::None && rc.right > rc.left + 4 {
+        let (br, pen) = match pill {
+            RowPill::AccentRow => (g.br_accent_row, g.pen_accent_row),
+            RowPill::DragActive => (g.br_btn_active, g.pen_btn_active),
+            RowPill::None => unreachable!(),
+        };
+        let op = SelectObject(hdc, pen.into());
+        let ob = SelectObject(hdc, br.into());
+        let _ = RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 10, 10);
+        SelectObject(hdc, op);
+        SelectObject(hdc, ob);
+    }
+
+    let th = THEME.with(|t| t.get());
+    let old_font = SelectObject(hdc, th.font_normal.into());
+    SetBkMode(hdc, TRANSPARENT);
+    let mut x = rc.left;
+
+    if col_num > 0 {
+        SetTextColor(
+            hdc,
+            COLORREF(if pill != RowPill::None { fg_clr } else { CLR_MUTED }),
+        );
+        let mut cell = RECT {
+            left: x + 2,
+            top: rc.top,
+            right: (x + col_num - 2).max(x + 2),
+            bottom: rc.bottom,
+        };
+        draw_text_cached(
+            hdc,
+            num,
+            &mut cell,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        x += col_num;
+    }
+
+    if col_mid > 0 {
+        let text_left = if let Some(key) = thumb_key {
+            let ty = rc.top + ((rc.bottom - rc.top) - super::thumbs::THUMB_SIZE) / 2;
+            super::thumbs::draw_thumb(
+                hdc,
+                key,
+                x + 6,
+                ty,
+                g.br_btn,
+                g.pen_btn_border,
+                th.font_normal,
+                CLR_MUTED,
+            );
+            x + 6 + super::thumbs::THUMB_SIZE + 8
+        } else {
+            x + 6
+        };
+        let mid_y = (rc.top + rc.bottom) / 2;
+        let right = (x + col_mid - 8).max(text_left);
+
+        let _ = SelectObject(hdc, th.font_bold.into());
+        SetTextColor(hdc, COLORREF(fg_clr));
+        let mut top_rc = RECT {
+            left: text_left,
+            top: rc.top + 2,
+            right,
+            bottom: (mid_y + 1).max(rc.top + 4),
+        };
+        draw_text_cached(
+            hdc,
+            title,
+            &mut top_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let _ = SelectObject(hdc, th.font_normal.into());
+        SetTextColor(hdc, COLORREF(CLR_MUTED));
+        let mut bot_rc = RECT {
+            left: text_left,
+            top: mid_y,
+            right,
+            bottom: (rc.bottom - 2).max(mid_y + 2),
+        };
+        draw_text_cached(
+            hdc,
+            artist,
+            &mut bot_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        x += col_mid;
+    }
+
+    if col_time > 0 {
+        SetTextColor(
+            hdc,
+            COLORREF(if pill != RowPill::None { fg_clr } else { CLR_MUTED }),
+        );
+        let mut cell = RECT {
+            left: x + 2,
+            top: rc.top,
+            right: (x + col_time - 2).max(x + 2),
+            bottom: rc.bottom,
+        };
+        draw_text_cached(
+            hdc,
+            dur,
+            &mut cell,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+    }
+
+    SelectObject(hdc, old_font);
+    let _ = RestoreDC(hdc, saved_dc);
+}
+
 /// Fits 4 column widths into `avail_w` so `#` and `Время` can NEVER clip past the right edge
 /// even if the OS scrollbar width differs from 17 px or during rapid window resizing.
 #[inline]
@@ -556,17 +875,24 @@ pub unsafe fn paint_rounded_track_row(
         if cw <= 0 {
             continue;
         }
+        let (pad_l, pad_r, align) = if i == 0 {
+            (1, 1, DT_CENTER)
+        } else if i == 3 {
+            (2, 2, DT_CENTER)
+        } else {
+            (6, 6, aligns[i])
+        };
         let mut cell = RECT {
-            left: x + 6,
+            left: x + pad_l,
             top: rc.top,
-            right: (x + cw - 6).max(x + 6),
+            right: (x + cw - pad_r).max(x + pad_l),
             bottom: rc.bottom,
         };
         draw_text_cached(
             hdc,
             cells[i],
             &mut cell,
-            aligns[i] | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
         x += cw;
     }
@@ -631,15 +957,9 @@ pub unsafe fn clear_listview_postpaint(hdc: HDC, hwnd: HWND, is_single_col: bool
 }
 
 fn header_hit_divider(x: i32, cols: [i32; 4]) -> i32 {
-    let d0 = cols[0];
-    let d1 = d0 + cols[1];
-    let d2 = d1 + cols[2];
-    if cols[0] > 0 && (x - d0).abs() <= 5 {
-        0
-    } else if (x - d1).abs() <= 5 {
+    let d1 = cols[0] + cols[1];
+    if !is_two_line_lists() && (x - d1).abs() <= 5 {
         1
-    } else if cols[3] > 0 && (x - d2).abs() <= 5 {
-        2
     } else {
         -1
     }
@@ -678,12 +998,7 @@ pub unsafe extern "system" fn header_wnd_proc(
             let div = header_hit_divider(x, cols);
             if div >= 0 {
                 SetCapture(hwnd);
-                let start_w = match div {
-                    0 => cols[0],
-                    1 => cols[1],
-                    2 => cols[3],
-                    _ => 0,
-                };
+                let start_w = cols[1];
                 INTERACT.with(|s| {
                     let mut st = s.get();
                     st.hdr_drag_div = div;
@@ -699,34 +1014,15 @@ pub unsafe extern "system" fn header_wnd_proc(
                 let st = s.get();
                 (st.hdr_drag_div, st.hdr_drag_start_x, st.hdr_drag_start_w)
             });
-            if div >= 0 {
+            if div == 1 {
                 let dx = ((lparam.0 & 0xFFFF) as i16 as i32) - start_x;
                 let changed = APP.with(|a| {
                     if let Ok(mut b) = a.try_borrow_mut() {
                         if let Some(app) = b.as_mut() {
-                            match div {
-                                0 => {
-                                    let nw = (start_w + dx).clamp(32, 120);
-                                    if app.cfg.col_num_w != nw {
-                                        app.cfg.col_num_w = nw;
-                                        return true;
-                                    }
-                                }
-                                1 => {
-                                    let nw = (start_w + dx).clamp(56, 480);
-                                    if app.cfg.col_artist_w != nw {
-                                        app.cfg.col_artist_w = nw;
-                                        return true;
-                                    }
-                                }
-                                2 => {
-                                    let nw = (start_w - dx).clamp(46, 140);
-                                    if app.cfg.col_time_w != nw {
-                                        app.cfg.col_time_w = nw;
-                                        return true;
-                                    }
-                                }
-                                _ => {}
+                            let nw = (start_w + dx).clamp(56, 480);
+                            if app.cfg.col_artist_w != nw {
+                                app.cfg.col_artist_w = nw;
+                                return true;
                             }
                         }
                     }
@@ -808,38 +1104,83 @@ pub unsafe extern "system" fn header_wnd_proc(
                 SetTextColor(hdc, COLORREF(CLR_MUTED));
 
                 let cols = INTERACT.with(|s| s.get().col_widths);
-                let en = APP.with(|a| {
-                    a.try_borrow()
-                        .ok()
-                        .is_some_and(|b| b.as_ref().is_some_and(|app| app.cfg.english))
-                });
+                let en = is_english();
                 let s = super::i18n::tr(en);
-                let labels = ["#", s.col_artist, s.col_title, s.col_time];
-                let aligns = [DT_LEFT, DT_LEFT, DT_LEFT, DT_RIGHT];
-
+                let two_line = is_two_line_lists();
                 let _ = SelectObject(hdc, g.pen_divider.into());
-                let mut x = 0;
-                for i in 0..4 {
-                    let cw = cols[i];
-                    if cw <= 0 {
-                        continue;
+                if two_line {
+                    let mid_w = cols[1] + cols[2];
+                    let parts = [
+                        (cols[0], "#", DT_CENTER),
+                        (mid_w, s.col_title_artist, DT_LEFT),
+                        (cols[3], s.col_time, DT_CENTER),
+                    ];
+                    let mut x = 0;
+                    for (idx, &(cw, label, align)) in parts.iter().enumerate() {
+                        if cw <= 0 {
+                            continue;
+                        }
+                        let (pad_l, pad_r, cell_r, final_align) = if idx == 0 {
+                            (1, 1, (x + cw - 1).max(x + 1), align)
+                        } else if idx == 2 {
+                            // Extend header text into the empty strip above the scrollbar so "Время" never clips!
+                            (4, 2, (rc.right - 2).max(x + 4), DT_LEFT)
+                        } else {
+                            (6, 6, (x + cw - 6).max(x + 6), align)
+                        };
+                        let mut cell = RECT {
+                            left: x + pad_l,
+                            top: rc.top,
+                            right: cell_r,
+                            bottom: rc.bottom,
+                        };
+                        let _ = pad_r;
+                        draw_text_cached(
+                            hdc,
+                            label,
+                            &mut cell,
+                            final_align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        x += cw;
+                        if parts[idx + 1..].iter().any(|&(w, _, _)| w > 0) {
+                            let _ = MoveToEx(hdc, x, rc.top + 3, None);
+                            let _ = LineTo(hdc, x, rc.bottom);
+                        }
                     }
-                    let mut cell = RECT {
-                        left: x + 6,
-                        top: rc.top,
-                        right: (x + cw - 6).max(x + 6),
-                        bottom: rc.bottom,
-                    };
-                    draw_text_cached(
-                        hdc,
-                        labels[i],
-                        &mut cell,
-                        aligns[i] | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                    );
-                    x += cw;
-                    if cols[i + 1..].iter().any(|&w| w > 0) {
-                        let _ = MoveToEx(hdc, x, rc.top + 3, None);
-                        let _ = LineTo(hdc, x, rc.bottom);
+                } else {
+                    let labels = ["#", s.col_artist, s.col_title, s.col_time];
+                    let aligns = [DT_CENTER, DT_LEFT, DT_LEFT, DT_CENTER];
+
+                    let mut x = 0;
+                    for i in 0..4 {
+                        let cw = cols[i];
+                        if cw <= 0 {
+                            continue;
+                        }
+                        let (pad_l, cell_r, final_align) = if i == 0 {
+                            (1, (x + cw - 1).max(x + 1), aligns[i])
+                        } else if i == 3 {
+                            (4, (rc.right - 2).max(x + 4), DT_LEFT)
+                        } else {
+                            (6, (x + cw - 6).max(x + 6), aligns[i])
+                        };
+                        let mut cell = RECT {
+                            left: x + pad_l,
+                            top: rc.top,
+                            right: cell_r,
+                            bottom: rc.bottom,
+                        };
+                        draw_text_cached(
+                            hdc,
+                            labels[i],
+                            &mut cell,
+                            final_align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        x += cw;
+                        if cols[i + 1..].iter().any(|&w| w > 0) {
+                            let _ = MoveToEx(hdc, x, rc.top + 3, None);
+                            let _ = LineTo(hdc, x, rc.bottom);
+                        }
                     }
                 }
 
@@ -1159,10 +1500,11 @@ pub unsafe fn sync_marquee_timer(hwnd: HWND) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let cw = rc.right - rc.left;
+    let ch = rc.bottom - rc.top;
 
     MARQUEE.with(|m| {
         let mut st = m.borrow_mut();
-        let overflow = st.text_w - cw;
+        let overflow = marquee_overflow(&st, cw, ch);
         let should_run = enabled && visible && cw > 10 && overflow >= MARQUEE_MIN_OVERFLOW;
         let pause = marquee_pause_for_overflow(overflow + 4);
         if should_run && !st.timer_active {
@@ -1202,25 +1544,42 @@ pub unsafe extern "system" fn marquee_wnd_proc(
         WM_SETTEXT => {
             let res = DefWindowProcW(hwnd, msg, wparam, lparam);
             let txt = get_text(hwnd);
-            let font = THEME.with(|t| t.get().font_bold);
+            let (font_bold, font_normal) = THEME.with(|t| {
+                let th = t.get();
+                (th.font_bold, th.font_normal)
+            });
             MARQUEE.with(|m| {
                 let mut st = m.borrow_mut();
                 st.text_w16.clear();
                 st.text_w16.extend(OsStr::new(&txt).encode_wide());
+                st.title_w16.clear();
+                st.artist_w16.clear();
+                if let Some((artist, title)) = txt.split_once(" — ") {
+                    st.has_split = true;
+                    st.title_w16.extend(OsStr::new(title).encode_wide());
+                    st.artist_w16.extend(OsStr::new(artist).encode_wide());
+                } else {
+                    st.has_split = false;
+                }
                 st.offset_px = 0;
                 st.dir = 1;
                 st.pause_ticks = MARQUEE_PAUSE_SHORT_OFF;
                 if st.text_w16.is_empty() {
                     st.text_w = 0;
+                    st.title_w = 0;
+                    st.artist_w = 0;
                 } else {
                     let hdc = windows::Win32::Graphics::Gdi::GetDC(Some(hwnd));
                     if !hdc.is_invalid() {
-                        let old = SelectObject(hdc, font.into());
-                        let mut sz = SIZE::default();
-                        let _ = GetTextExtentPoint32W(hdc, &st.text_w16, &mut sz);
-                        SelectObject(hdc, old);
+                        st.text_w = measure_w16(hdc, font_bold, &st.text_w16);
+                        if st.has_split {
+                            st.title_w = measure_w16(hdc, font_bold, &st.title_w16);
+                            st.artist_w = measure_w16(hdc, font_normal, &st.artist_w16);
+                        } else {
+                            st.title_w = 0;
+                            st.artist_w = 0;
+                        }
                         windows::Win32::Graphics::Gdi::ReleaseDC(Some(hwnd), hdc);
-                        st.text_w = sz.cx;
                     }
                 }
             });
@@ -1240,11 +1599,7 @@ pub unsafe extern "system" fn marquee_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == MARQUEE_TIMER_ID => {
-            let enabled = APP.with(|a| {
-                a.try_borrow()
-                    .ok()
-                    .is_some_and(|b| b.as_ref().is_some_and(|app| app.cfg.marquee_title))
-            });
+            let enabled = MARQUEE_ENABLED.with(|f| f.get());
             let main_hwnd = THEME.with(|t| t.get().main_hwnd);
             let visible = !main_hwnd.is_invalid()
                 && IsWindowVisible(main_hwnd).as_bool()
@@ -1252,12 +1607,13 @@ pub unsafe extern "system" fn marquee_wnd_proc(
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let cw = rc.right - rc.left;
+            let ch = rc.bottom - rc.top;
 
             let mut need_kill = false;
             let mut need_paint = false;
             MARQUEE.with(|m| {
                 let mut st = m.borrow_mut();
-                let overflow = st.text_w - cw;
+                let overflow = marquee_overflow(&st, cw, ch);
                 let max_off = (overflow + 4).max(0);
                 let pause = marquee_pause_for_overflow(max_off);
                 if !enabled || !visible || cw <= 10 || overflow < MARQUEE_MIN_OVERFLOW {
@@ -1299,7 +1655,10 @@ pub unsafe extern "system" fn marquee_wnd_proc(
             let cw = (rc.right - rc.left).max(1);
             let ch = (rc.bottom - rc.top).max(1);
             let g = GDI.with(|c| c.get());
-            let font = THEME.with(|t| t.get().font_bold);
+            let (font_bold, font_normal) = THEME.with(|t| {
+                let th = t.get();
+                (th.font_bold, th.font_normal)
+            });
             let marquee_on = MARQUEE_ENABLED.with(|f| f.get());
 
             if g.initialized {
@@ -1324,11 +1683,66 @@ pub unsafe extern "system" fn marquee_wnd_proc(
                         bottom: ch,
                     };
                     FillRect(st.mem_dc, &fill_rc, g.br_bg);
-                    let old_font = SelectObject(st.mem_dc, font.into());
+                    let old_font = SelectObject(st.mem_dc, font_bold.into());
                     SetBkMode(st.mem_dc, TRANSPARENT);
-                    SetTextColor(st.mem_dc, COLORREF(CLR_TEXT));
 
-                    if !st.text_w16.is_empty() {
+                    if ch >= MARQUEE_STACKED_MIN_H && st.has_split {
+                        let draw_line = |dc: HDC,
+                                         buf: &mut Vec<u16>,
+                                         line_w: i32,
+                                         top: i32,
+                                         bottom: i32,
+                                         off_px: i32| {
+                            if buf.is_empty() {
+                                return;
+                            }
+                            if line_w - cw < MARQUEE_MIN_OVERFLOW || !marquee_on {
+                                let mut trc = RECT {
+                                    left: 0,
+                                    top,
+                                    right: cw,
+                                    bottom,
+                                };
+                                DrawTextW(
+                                    dc,
+                                    buf,
+                                    &mut trc,
+                                    DT_LEFT
+                                        | DT_VCENTER
+                                        | DT_SINGLELINE
+                                        | DT_END_ELLIPSIS
+                                        | DT_NOPREFIX,
+                                );
+                            } else {
+                                let max_l = (line_w - cw + 4).max(0);
+                                let x = -off_px.clamp(0, max_l);
+                                let mut trc = RECT {
+                                    left: x,
+                                    top,
+                                    right: x + line_w + 4,
+                                    bottom,
+                                };
+                                DrawTextW(
+                                    dc,
+                                    buf,
+                                    &mut trc,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                                );
+                            }
+                        };
+                        let off = st.offset_px;
+                        let title_w = st.title_w;
+                        let artist_w = st.artist_w;
+                        let mid = (ch / 2).clamp(20, (ch - 18).max(20));
+
+                        SetTextColor(st.mem_dc, COLORREF(CLR_TEXT));
+                        draw_line(st.mem_dc, &mut st.title_w16, title_w, 1, mid, off);
+
+                        let _ = SelectObject(st.mem_dc, font_normal.into());
+                        SetTextColor(st.mem_dc, COLORREF(CLR_MUTED));
+                        draw_line(st.mem_dc, &mut st.artist_w16, artist_w, mid, ch - 1, off);
+                    } else if !st.text_w16.is_empty() {
+                        SetTextColor(st.mem_dc, COLORREF(CLR_TEXT));
                         if st.text_w - cw < MARQUEE_MIN_OVERFLOW || !marquee_on {
                             let mut trc = fill_rc;
                             DrawTextW(
@@ -1395,13 +1809,28 @@ pub unsafe extern "system" fn cover_wnd_proc(
 
             let theme = THEME.with(|t| t.get());
             if theme.cover_bmp != 0 {
-                let mem = CreateCompatibleDC(Some(hdc));
+                let g = GDI.with(|c| c.get());
+                if g.initialized {
+                    FillRect(hdc, &rc, g.br_bg);
+                }
+                thread_local! {
+                    static COVER_MEM_DC: Cell<HDC> = Cell::new(HDC::default());
+                }
+                let mem = COVER_MEM_DC.with(|c| {
+                    let dc = c.get();
+                    if !dc.is_invalid() {
+                        dc
+                    } else {
+                        let ndc = CreateCompatibleDC(Some(hdc));
+                        c.set(ndc);
+                        ndc
+                    }
+                });
                 if !mem.is_invalid() {
                     let hbmp = HBITMAP(theme.cover_bmp as *mut _);
                     let old = SelectObject(mem, hbmp.into());
-                    let _ = BitBlt(hdc, 0, 0, 48, 48, Some(mem), 0, 0, SRCCOPY);
+                    super::thumbs::alpha_blend_48(hdc, mem, 0, 0);
                     SelectObject(mem, old);
-                    let _ = DeleteDC(mem);
                 }
             } else {
                 let g = GDI.with(|c| c.get());

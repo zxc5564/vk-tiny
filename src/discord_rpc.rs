@@ -46,18 +46,18 @@ impl DiscordRpc {
         }
     }
 
-    fn ensure_worker(&mut self) -> &Arc<(Mutex<RpcSlot>, Condvar)> {
+    fn ensure_worker(&mut self) -> Option<&Arc<(Mutex<RpcSlot>, Condvar)>> {
         if self.shared.is_none() {
             let shared = Arc::new((Mutex::new(RpcSlot { pending: None }), Condvar::new()));
             let bg = shared.clone();
             let handle = thread::Builder::new()
                 .name("vk-discord-rpc".into())
                 .spawn(move || rpc_worker_loop(bg))
-                .ok();
+                .ok()?;
             self.shared = Some(shared);
-            self.worker = handle;
+            self.worker = Some(handle);
         }
-        self.shared.as_ref().expect("worker initialized")
+        self.shared.as_ref()
     }
 
     fn send_cmd(&mut self, cmd: RpcCmd) {
@@ -122,6 +122,7 @@ impl Drop for DiscordRpc {
 struct PipeClient {
     pipe: Option<File>,
     client_id: String,
+    next_retry_at: Option<std::time::Instant>,
 }
 
 impl PipeClient {
@@ -129,6 +130,7 @@ impl PipeClient {
         Self {
             pipe: None,
             client_id: String::new(),
+            next_retry_at: None,
         }
     }
 
@@ -152,6 +154,12 @@ impl PipeClient {
         if self.pipe.is_some() && self.client_id == cid {
             return true;
         }
+        if self
+            .next_retry_at
+            .is_some_and(|t| std::time::Instant::now() < t)
+        {
+            return false;
+        }
         self.pipe = None;
         for i in 0..10 {
             let path = format!(r"\\.\pipe\discord-ipc-{i}");
@@ -162,10 +170,12 @@ impl PipeClient {
                 {
                     self.client_id = cid.to_string();
                     self.pipe = Some(f);
+                    self.next_retry_at = None;
                     return true;
                 }
             }
         }
+        self.next_retry_at = Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
         false
     }
 
@@ -310,7 +320,55 @@ fn write_packet(file: &mut File, op: u32, json_body: &str) -> io::Result<()> {
     file.flush()
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn PeekNamedPipe(
+        h_named_pipe: isize,
+        lp_buffer: *mut u8,
+        n_buffer_size: u32,
+        lp_bytes_read: *mut u32,
+        lp_total_bytes_avail: *mut u32,
+        lp_bytes_left_this_message: *mut u32,
+    ) -> i32;
+}
+
+fn wait_pipe_readable(file: &File, need_bytes: usize, timeout_ms: u64) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    let handle = file.as_raw_handle() as isize;
+    loop {
+        let mut avail: u32 = 0;
+        let ok = unsafe {
+            PeekNamedPipe(
+                handle,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "Discord IPC pipe closed",
+            ));
+        }
+        if (avail as usize) >= need_bytes {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Discord IPC read timed out",
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+}
+
 fn read_packet_discard(file: &mut File) -> io::Result<()> {
+    wait_pipe_readable(file, 8, 1500)?;
     let mut header = [0u8; 8];
     file.read_exact(&mut header)?;
     let op = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
@@ -325,6 +383,7 @@ fn read_packet_discard(file: &mut File) -> io::Result<()> {
     let mut scratch = [0u8; 1024];
     while remaining > 0 {
         let take = remaining.min(scratch.len());
+        wait_pipe_readable(file, take, 1500)?;
         file.read_exact(&mut scratch[..take])?;
         remaining -= take;
     }

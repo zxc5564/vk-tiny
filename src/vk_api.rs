@@ -12,6 +12,34 @@ use ureq::tls::{TlsConfig, TlsProvider};
 
 pub const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+/// Returns true ONLY for HTTPS URLs hosted on VK's own domains (never plaintext HTTP or substring spoofs!).
+pub(crate) fn vk_url_allows_cookie(url: &str) -> bool {
+    let Some(rest) = url
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .and_then(|_| url.get(8..))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority
+        .split('@')
+        .next_back()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    const EXACT: [&str; 4] = ["vk.ru", "vk.com", "vkuseraudio.ru", "vkuseraudio.net"];
+    const SUFFIX: [&str; 4] = [".vk.ru", ".vk.com", ".vkuseraudio.ru", ".vkuseraudio.net"];
+    EXACT.iter().any(|d| host.eq_ignore_ascii_case(d))
+        || SUFFIX.iter().any(|sfx| {
+            host.len() >= sfx.len()
+                && host
+                    .get(host.len() - sfx.len()..)
+                    .is_some_and(|tail| tail.eq_ignore_ascii_case(sfx))
+        })
+}
+
 /// Compact track representation (`Box<str>` avoids `String` capacity overhead across 3,000+ tracks).
 #[derive(Clone, Debug)]
 pub struct Track {
@@ -114,8 +142,15 @@ fn read_vk_body_text(resp: ureq::http::Response<ureq::Body>) -> Result<String, S
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .is_some_and(|s| s.to_ascii_lowercase().contains("1251"));
+    let cap = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0)
+        .min(16 * 1024 * 1024);
 
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(cap);
     resp.into_body()
         .into_reader()
         .take(16 * 1024 * 1024)
@@ -279,7 +314,7 @@ impl VkClient {
             .and_then(|v| v.as_str())
             .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
         if let Some(u) = url_opt {
-            self.put_cached_url(owner_id, id, u.to_string());
+            self.put_cached_url_if_room(owner_id, id, u);
         }
         Some(Track {
             id,
@@ -400,44 +435,107 @@ impl VkClient {
         }];
         if self.access_token.is_some() {
             let uid_s = uid.to_string();
-            if let Ok(resp) = self.call_api(
+            match self.call_api(
                 "audio.getPlaylists",
                 &[("owner_id", uid_s.as_str()), ("count", "100")],
             ) {
-                if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
-                    for it in items {
-                        let (Some(id), Some(owner_id)) = (
-                            it.get("id").and_then(|v| v.as_i64()),
-                            it.get("owner_id").and_then(|v| v.as_i64()),
-                        ) else {
-                            continue;
-                        };
-                        let title = it
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .map(clean_html_text)
-                            .unwrap_or_else(|| "Плейлист".into());
-                        let access_key = it
-                            .get("access_key")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        playlists.push(Playlist {
-                            id,
-                            owner_id,
-                            access_hash: access_key.into(),
-                            title: title.into(),
-                            is_mix: false,
-                        });
+                Ok(resp) => {
+                    if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
+                        for it in items {
+                            let (Some(id), Some(owner_id)) = (
+                                it.get("id").and_then(|v| v.as_i64()),
+                                it.get("owner_id").and_then(|v| v.as_i64()),
+                            ) else {
+                                continue;
+                            };
+                            let title = it
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(clean_html_text)
+                                .unwrap_or_else(|| "Плейлист".into());
+                            let access_key = it
+                                .get("access_key")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            playlists.push(Playlist {
+                                id,
+                                owner_id,
+                                access_hash: access_key.into(),
+                                title: title.into(),
+                                is_mix: false,
+                            });
+                        }
                     }
                 }
+                Err(e) if e == AUTH_EXPIRED_ERR => return Err(e),
+                Err(_) => {}
             }
-            playlists.push(Playlist {
-                id: -2,
-                owner_id: uid,
-                access_hash: "recoms".into(),
-                title: "Для вас".into(),
-                is_mix: true,
-            });
+            // Load up to 4 personal algorithmic mixes (e.g. Для вас, Новый год, Открытия, Новинки)
+            // directly from `catalog.getAudio`, keeping VK's exact order and falling back to `-2` only if empty.
+            let mut mixes = Vec::new();
+            match self.call_api(
+                "catalog.getAudio",
+                &[("owner_id", uid_s.as_str()), ("need_blocks", "1")],
+            ) {
+                Ok(cat) => {
+                    if let Some(items) = cat.get("playlists").and_then(|v| v.as_array()) {
+                        let mut seen_mix = HashSet::new();
+                        let mut algo = Vec::new();
+                        for it in items {
+                            let (Some(id), Some(owner_id)) = (
+                                it.get("id").and_then(|v| v.as_i64()),
+                                it.get("owner_id").and_then(|v| v.as_i64()),
+                            ) else {
+                                continue;
+                            };
+                            if id > -20 || !seen_mix.insert((owner_id, id)) {
+                                continue;
+                            }
+                            let title = it
+                                .get("title")
+                                .and_then(|v| v.as_str())
+                                .map(clean_html_text)
+                                .unwrap_or_else(|| "Для вас".into());
+                            let access_key = it
+                                .get("access_key")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            algo.push(Playlist {
+                                id,
+                                owner_id,
+                                access_hash: access_key.into(),
+                                title: title.into(),
+                                is_mix: true,
+                            });
+                        }
+                        let mut primary = Vec::with_capacity(4);
+                        let mut rest = Vec::new();
+                        for p in algo {
+                            if p.title.to_lowercase().starts_with("плейлист дня") {
+                                rest.push(p);
+                            } else {
+                                primary.push(p);
+                            }
+                        }
+                        primary.extend(rest);
+                        primary.truncate(4);
+                        mixes = primary;
+                    }
+                }
+                Err(e) if e == AUTH_EXPIRED_ERR => return Err(e),
+                Err(_) => {}
+            }
+            if mixes.is_empty() {
+                playlists.push(Playlist {
+                    id: -2,
+                    owner_id: uid,
+                    access_hash: "recoms".into(),
+                    title: "Для вас".into(),
+                    is_mix: true,
+                });
+            } else {
+                playlists.extend(mixes);
+            }
             return Ok(playlists);
         }
         let mut seen: HashSet<(i64, i64)> = HashSet::from([(uid, -1), (uid, -2)]);
@@ -473,7 +571,16 @@ impl VkClient {
                 .send_form(form)
             {
                 if let Ok(text) = read_vk_body_text(resp) {
-                    self.extract_playlists_from_body(&text, &mut seen, &mut playlists, false);
+                    let mut tmp = Vec::new();
+                    self.extract_playlists_from_body(&text, &mut seen, &mut tmp, false);
+                    for pl in tmp {
+                        if section_name == "all" && pl.id <= -20 {
+                            // Leave algorithmic mixes for `load_for_you_mixes` so they keep `is_mix = true`!
+                            seen.remove(&(pl.owner_id, pl.id));
+                        } else {
+                            playlists.push(pl);
+                        }
+                    }
                 }
             }
             if playlists.len() > 1 && section_name == "playlists" {
@@ -662,7 +769,7 @@ impl VkClient {
                     ("count", "500"),
                     ("offset", off_s.as_str()),
                 ];
-                if playlist.id > 0 {
+                if playlist.id != -1 {
                     params.push(("album_id", pid_s.as_str()));
                     if !playlist.access_hash.is_empty() {
                         params.push(("access_key", playlist.access_hash.as_ref()));
@@ -933,24 +1040,27 @@ impl VkClient {
         Err("Не удалось добавить трек в Мою музыку.".into())
     }
 
-    /// Sets or clears the user's VK audio status broadcast synchronously (invalidating older queued updates).
-    pub fn set_broadcast(&self, track: Option<(i64, i64)>) -> Result<(), String> {
-        let seq = self.broadcast_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        self.set_broadcast_seq(track, seq)
-    }
-
     /// Reserves a monotonic sequence ID for async broadcast updates so rapid track switches
     /// can NEVER finish out of order and wipe out the newer track's VK status!
     pub fn next_broadcast_seq(&self) -> u64 {
         self.broadcast_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    pub fn set_broadcast_seq(&self, track: Option<(i64, i64)>, seq: u64) -> Result<(), String> {
+    /// Single best-effort broadcast clear with no retries/sleeps (safe for shutdown/logout threads).
+    pub fn clear_broadcast_once(&self) {
         if self.access_token.is_none() {
-            return Ok(());
+            return;
         }
+        let seq = self.broadcast_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _guard = self.broadcast_lock.lock().ok();
         if self.broadcast_seq.load(Ordering::SeqCst) != seq {
+            return;
+        }
+        let _ = self.call_api("audio.setBroadcast", &[]);
+    }
+
+    pub fn set_broadcast_seq(&self, track: Option<(i64, i64)>, seq: u64) -> Result<(), String> {
+        if self.access_token.is_none() {
             return Ok(());
         }
         let mut last_err = String::new();
@@ -958,19 +1068,25 @@ impl VkClient {
             if self.broadcast_seq.load(Ordering::SeqCst) != seq {
                 return Ok(());
             }
-            let res = match track {
-                Some((oid, aid)) => {
-                    let id_s = format!("{oid}_{aid}");
-                    self.call_api("audio.setBroadcast", &[("audio", id_s.as_str())])
+            let res = {
+                let _guard = self.broadcast_lock.lock().ok();
+                if self.broadcast_seq.load(Ordering::SeqCst) != seq {
+                    return Ok(());
                 }
-                None => self.call_api("audio.setBroadcast", &[]),
+                match track {
+                    Some((oid, aid)) => {
+                        let id_s = format!("{oid}_{aid}");
+                        self.call_api("audio.setBroadcast", &[("audio", id_s.as_str())])
+                    }
+                    None => self.call_api("audio.setBroadcast", &[]),
+                }
             };
             match res {
                 Ok(_) => return Ok(()),
                 Err(e) if e == AUTH_EXPIRED_ERR => return Err(e),
                 Err(e) => last_err = e,
             }
-            if attempt < 2 {
+            if attempt < 2 && self.broadcast_seq.load(Ordering::SeqCst) == seq {
                 std::thread::sleep(Duration::from_millis(300));
             }
         }
@@ -998,8 +1114,9 @@ impl VkClient {
         if tc.is_empty() {
             return;
         }
-        let host = self
-            .get_cached_url(owner_id, audio_id)
+        let cached_url = self.get_cached_url(owner_id, audio_id);
+        let host = cached_url
+            .as_deref()
             .and_then(|u| {
                 let no_scheme = u
                     .strip_prefix("https://")
@@ -1007,10 +1124,7 @@ impl VkClient {
                 no_scheme.split('/').next().map(String::from)
             })
             .unwrap_or_default();
-        let src_kind = if self
-            .get_cached_url(owner_id, audio_id)
-            .is_some_and(|u| u.contains(".m3u8"))
-        {
+        let src_kind = if cached_url.as_deref().is_some_and(|u| u.contains(".m3u8")) {
             "DASH"
         } else {
             "MUSIC_SOURCE_MP3"
@@ -1027,9 +1141,33 @@ impl VkClient {
             (1, 7, 0)
         };
         let full = format!("{owner_id}_{audio_id}");
-        let events = format!(
-            r#"[[{now},"audio_sts",{ev_a},{ev_b},1,"{full}","{tc}",3,"","playlist",56,{listened_sec},{fin_flag},0,{listened_sec},"",0,"",null,null,null,null,"{host}","{src_kind}"]]"#
-        );
+        let events = serde_json::json!([[
+            now,
+            "audio_sts",
+            ev_a,
+            ev_b,
+            1,
+            full,
+            tc,
+            3,
+            "",
+            "playlist",
+            56,
+            listened_sec,
+            fin_flag,
+            0,
+            listened_sec,
+            "",
+            0,
+            "",
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            host,
+            src_kind
+        ]])
+        .to_string();
         let rand_s = rand_id.to_string();
         let _ = self.call_api(
             "statEvents.addWebLegacy",
@@ -1044,8 +1182,10 @@ impl VkClient {
 
     fn put_track_code(&self, owner_id: i64, id: i64, tc: &str) {
         if let Ok(mut m) = self.track_code_cache.lock() {
-            if m.len() >= 128 {
-                m.clear();
+            if m.len() >= 512 && !m.contains_key(&(owner_id, id)) {
+                if let Some(evict) = m.keys().next().copied() {
+                    m.remove(&evict);
+                }
             }
             m.insert((owner_id, id), tc.into());
         }
@@ -1100,8 +1240,6 @@ impl VkClient {
                             if !vk_payload_is_error(&val) {
                                 return Ok(());
                             }
-                        } else if !text.trim().is_empty() {
-                            return Ok(());
                         }
                     }
                 }
@@ -1116,15 +1254,15 @@ impl VkClient {
         use std::sync::Arc;
         let url = self.resolve_track(track)?;
 
-        let tmp_name = dest
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("track.mp3");
-        let tmp_path = dest.with_file_name(format!("{tmp_name}.part"));
+        static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = dest.with_file_name(format!(".vktiny.{}.{seq}.part", std::process::id()));
+        let mut final_dest = dest.to_path_buf();
 
         let res = (|| -> Result<(), String> {
-            let mut file = std::fs::File::create(&tmp_path)
+            let raw_file = std::fs::File::create(&tmp_path)
                 .map_err(|e| format!("Не удалось создать файл: {e}"))?;
+            let mut file = std::io::BufWriter::with_capacity(64 * 1024, raw_file);
 
             let get_checked = |agent: &ureq::Agent, u: &str, max_bytes: u64| -> Result<Vec<u8>, String> {
                 let mut req = agent
@@ -1132,7 +1270,7 @@ impl VkClient {
                     .header("User-Agent", &self.user_agent)
                     .header("Referer", "https://vk.ru/")
                     .header("Origin", "https://vk.ru");
-                if !self.cookie_header.is_empty() && u.contains("vk.") {
+                if !self.cookie_header.is_empty() && vk_url_allows_cookie(u) {
                     req = req.header("Cookie", &self.cookie_header);
                 }
                 let resp = req.call().map_err(|e| format!("GET: {e}"))?;
@@ -1140,7 +1278,14 @@ impl VkClient {
                 if !(200..300).contains(&st) {
                     return Err(format!("HTTP {st}"));
                 }
-                let mut buf = Vec::new();
+                let cap = resp
+                    .headers()
+                    .get("content-length")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .min(max_bytes) as usize;
+                let mut buf = Vec::with_capacity(cap);
                 resp.into_body()
                     .into_reader()
                     .take(max_bytes)
@@ -1160,25 +1305,26 @@ impl VkClient {
                     let t2 = String::from_utf8(raw2).map_err(|e| format!("UTF-8 variant: {e}"))?;
                     pl = crate::hls::parse_m3u8(&pl_url, &t2)?;
                 }
-                let mut key_cache: HashMap<Arc<str>, Vec<u8>> = HashMap::new();
+                let mut key_cache: HashMap<Arc<str>, Box<[u8]>> = HashMap::new();
                 let mut wrote_any = false;
+                let mut is_aac = false;
                 for seg in &pl.segments {
                     let raw = get_checked(&self.agent, &seg.url, 16 * 1024 * 1024)?;
                     let dec = if let Some(ref ku) = seg.key_uri {
-                        let key = match key_cache.get(ku) {
-                            Some(k) => k.clone(),
-                            None => {
-                                let kb = get_checked(&self.agent, ku, 64 * 1024)?;
-                                key_cache.insert(ku.clone(), kb.clone());
-                                kb
-                            }
-                        };
-                        crate::hls::decrypt_aes128_cbc_smart(&key, seg.iv, seg.seq, raw)?
+                        if !key_cache.contains_key(ku) {
+                            let kb = get_checked(&self.agent, ku, 64 * 1024)?;
+                            key_cache.insert(ku.clone(), kb.into_boxed_slice());
+                        }
+                        let key = key_cache.get(ku).map(|b| &**b).unwrap_or(&[]);
+                        crate::hls::decrypt_aes128_cbc_smart(key, seg.iv, seg.seq, raw)?
                     } else {
                         raw
                     };
-                    let (_codec, es) = crate::hls::demux_ts_audio(dec);
+                    let (codec, es) = crate::hls::demux_ts_audio(dec);
                     if !es.is_empty() {
+                        if codec == crate::hls::AudioCodecHint::Aac {
+                            is_aac = true;
+                        }
                         wrote_any = true;
                         file.write_all(&es).map_err(|e| format!("Write: {e}"))?;
                     }
@@ -1186,14 +1332,22 @@ impl VkClient {
                 if !wrote_any {
                     return Err("Не удалось извлечь аудиопоток из HLS.".into());
                 }
+                if is_aac
+                    && final_dest
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
+                {
+                    final_dest.set_extension("aac");
+                }
             } else {
-                let stream_agent = build_streaming_http_agent();
-                let mut req = stream_agent
+                let mut req = self
+                    .agent
                     .get(&url)
                     .header("User-Agent", &self.user_agent)
                     .header("Referer", "https://vk.ru/")
                     .header("Origin", "https://vk.ru");
-                if !self.cookie_header.is_empty() && url.contains("vk.") {
+                if !self.cookie_header.is_empty() && vk_url_allows_cookie(&url) {
                     req = req.header("Cookie", &self.cookie_header);
                 }
                 let resp = req.call().map_err(|e| format!("GET stream: {e}"))?;
@@ -1209,8 +1363,10 @@ impl VkClient {
         })();
 
         match res {
-            Ok(()) => std::fs::rename(&tmp_path, dest)
-                .map_err(|e| format!("Не удалось сохранить файл: {e}")),
+            Ok(()) => std::fs::rename(&tmp_path, &final_dest).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("Не удалось сохранить файл: {e}")
+            }),
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp_path);
                 Err(e)
@@ -1233,7 +1389,15 @@ impl VkClient {
             uid
         };
 
-        if self.access_token.is_some() && playlist.id != -2 {
+        if self.access_token.is_some() {
+            if playlist.id == -2 {
+                // Fallback recommendations mix is refreshed via `load_playlist_tracks`, not cookie scraper.
+                return Ok(SyncResult {
+                    tracks: Vec::new(),
+                    added_count: 0,
+                    changed: false,
+                });
+            }
             let mut existing_pos: HashMap<(i64, i64), usize> =
                 HashMap::with_capacity(existing.len());
             for (i, t) in existing.iter().enumerate() {
@@ -1241,46 +1405,66 @@ impl VkClient {
             }
             let oid_s = owner_id.to_string();
             let pid_s = playlist.id.to_string();
-            let mut params = vec![
-                ("owner_id", oid_s.as_str()),
-                ("count", "100"),
-                ("offset", "0"),
-            ];
-            if playlist.id > 0 {
-                params.push(("album_id", pid_s.as_str()));
-                if !playlist.access_hash.is_empty() {
-                    params.push(("access_key", playlist.access_hash.as_ref()));
-                }
-            }
-            let resp = self.call_api("audio.get", &params)?;
-            let Some(items) = resp.get("items").and_then(|v| v.as_array()) else {
-                return Ok(SyncResult {
-                    tracks: existing.to_vec(),
-                    added_count: 0,
-                    changed: false,
-                });
-            };
             let mut new_tracks = Vec::new();
             let mut new_seen = HashSet::new();
-            for it in items {
-                if let Some(t) = self.parse_api_track(it) {
-                    if !existing_pos.contains_key(&(t.owner_id, t.id))
-                        && new_seen.insert((t.owner_id, t.id))
-                    {
-                        new_tracks.push(t);
+            let mut cover_updates: Vec<(usize, Box<str>)> = Vec::new();
+            for page in 0..10usize {
+                let offset_s = (page * 100).to_string();
+                let mut params = vec![
+                    ("owner_id", oid_s.as_str()),
+                    ("count", "100"),
+                    ("offset", offset_s.as_str()),
+                ];
+                if playlist.id != -1 {
+                    params.push(("album_id", pid_s.as_str()));
+                    if !playlist.access_hash.is_empty() {
+                        params.push(("access_key", playlist.access_hash.as_ref()));
                     }
                 }
+                let resp = self.call_api("audio.get", &params)?;
+                let Some(items) = resp.get("items").and_then(|v| v.as_array()) else {
+                    break;
+                };
+                if items.is_empty() {
+                    break;
+                }
+                let mut added_this_page = 0usize;
+                let mut updated_this_page = 0usize;
+                for it in items {
+                    if let Some(t) = self.parse_api_track(it) {
+                        if let Some(&idx) = existing_pos.get(&(t.owner_id, t.id)) {
+                            if existing[idx].cover_url.is_none() {
+                                if let Some(cu) = t.cover_url {
+                                    cover_updates.push((idx, cu));
+                                    updated_this_page += 1;
+                                }
+                            }
+                        } else if new_seen.insert((t.owner_id, t.id)) {
+                            new_tracks.push(t);
+                            added_this_page += 1;
+                        }
+                    }
+                }
+                if (added_this_page == 0 && updated_this_page == 0) || items.len() < 100 {
+                    break;
+                }
             }
-            if new_tracks.is_empty() {
+            if new_tracks.is_empty() && cover_updates.is_empty() {
                 return Ok(SyncResult {
-                    tracks: existing.to_vec(),
+                    tracks: Vec::new(),
                     added_count: 0,
                     changed: false,
                 });
             }
             let added_count = new_tracks.len();
             let mut merged = new_tracks;
+            let offset = merged.len();
             merged.extend_from_slice(existing);
+            for (idx, cu) in cover_updates {
+                if let Some(slot) = merged.get_mut(offset + idx) {
+                    slot.cover_url = Some(cu);
+                }
+            }
             return Ok(SyncResult {
                 tracks: merged,
                 added_count,
@@ -1534,6 +1718,31 @@ impl VkClient {
         let cache = self.url_cache.lock().ok()?;
         let (url, ts) = cache.get(&(owner_id, id))?;
         (ts.elapsed() < Duration::from_secs(25 * 60)).then(|| url.clone())
+    }
+
+    /// Fast bulk-load helper: keeps up to 128 fresh track URLs without O(128) thrashing.
+    /// Periodically prunes expired (>25 min) entries so stale URLs never permanently lock out fresh ones.
+    fn put_cached_url_if_room(&self, owner_id: i64, id: i64, url: &str) {
+        static LAST_PRUNE_SEC: AtomicU64 = AtomicU64::new(0);
+        if let Ok(mut cache) = self.url_cache.lock() {
+            if cache.len() >= 128 {
+                let now_sec = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let prev = LAST_PRUNE_SEC.load(Ordering::Relaxed);
+                if now_sec.saturating_sub(prev) >= 60
+                    && LAST_PRUNE_SEC
+                        .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    cache.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(25 * 60));
+                }
+            }
+            if cache.len() < 128 || cache.contains_key(&(owner_id, id)) {
+                cache.insert((owner_id, id), (url.to_string(), Instant::now()));
+            }
+        }
     }
 
     fn put_cached_url(&self, owner_id: i64, id: i64, url: String) {
@@ -2366,5 +2575,17 @@ mod tests {
         assert!(vk_response_is_auth_expired(&m_vk));
         assert!(vk_response_is_auth_expired(&al_vk));
         assert!(!vk_response_is_auth_expired(&ok_vk));
+    }
+
+    #[test]
+    fn vk_url_allows_cookie_strictly_matches_https_vk_hosts() {
+        assert!(vk_url_allows_cookie("https://vk.ru/al_audio.php"));
+        assert!(vk_url_allows_cookie("https://m.vk.com/audio"));
+        assert!(vk_url_allows_cookie("https://cs1.vkuseraudio.net/p1/a.mp3"));
+        assert!(vk_url_allows_cookie("https://psv4.vkuseraudio.ru/s/v1/a.mp3"));
+        assert!(!vk_url_allows_cookie("http://vk.ru/al_audio.php"));
+        assert!(!vk_url_allows_cookie("https://evil.com/?r=https://vk.ru"));
+        assert!(!vk_url_allows_cookie("https://notvk.ru/a.mp3"));
+        assert!(!vk_url_allows_cookie("https://vk.ru.evil.com/a.mp3"));
     }
 }

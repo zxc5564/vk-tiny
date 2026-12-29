@@ -37,20 +37,68 @@ pub struct LayoutPlan {
 }
 
 #[inline]
+/// Measures a tight, jitter-free width for `lbl_time` based on its digit bucket
+/// (`"8:88 / 8:88"`, `"88:88 / 88:88"`, `"888:88 / 888:88"`) so `slider_seek` stretches cleanly.
+fn measure_time_label_w(hwnd: HWND) -> i32 {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    let bucket = if len > 13 { 2 } else if len > 11 { 1 } else { 0 };
+    thread_local! {
+        static CACHED_TIME_W: std::cell::Cell<[i32; 3]> = const { std::cell::Cell::new([0; 3]) };
+    }
+    let cached = CACHED_TIME_W.with(|c| c.get());
+    if cached[bucket] > 0 {
+        return cached[bucket];
+    }
+    let sample = match bucket {
+        2 => "888:88 / 888:88",
+        1 => "88:88 / 88:88",
+        _ => "8:88 / 8:88",
+    };
+    let w16: Vec<u16> = sample.encode_utf16().collect();
+    let font = super::THEME.with(|t| t.get().font_normal);
+    let w = unsafe {
+        let hdc = GetDC(Some(hwnd));
+        if hdc.is_invalid() {
+            return if bucket == 2 { 94 } else if bucket == 1 { 76 } else { 64 };
+        }
+        let old = SelectObject(hdc, font.into());
+        let mut sz = SIZE::default();
+        let _ = GetTextExtentPoint32W(hdc, &w16, &mut sz);
+        SelectObject(hdc, old);
+        ReleaseDC(Some(hwnd), hdc);
+        (sz.cx + 2).clamp(58, 108)
+    };
+    CACHED_TIME_W.with(|c| {
+        let mut arr = c.get();
+        arr[bucket] = w;
+        c.set(arr);
+    });
+    w
+}
+
 fn has_text(hwnd: HWND) -> bool {
     unsafe { GetWindowTextLengthW(hwnd) > 0 }
 }
 
-/// Measures the exact pixel width needed by `lbl_ram_status` so `"ОЗУ: 13.5 МБ"` never steals
-/// 170-300 px from the track title!
+/// Measures `lbl_ram_status` width with caching so repeated resize/drag events avoid `GetDC`.
 fn measure_ram_label_w(hwnd: HWND, max_w: i32) -> i32 {
-    let txt = get_text(hwnd);
-    if txt.is_empty() {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
         return 96;
+    }
+    thread_local! {
+        static RAM_W_CACHE: std::cell::RefCell<(String, i32)> = const { std::cell::RefCell::new((String::new(), 0)) };
+    }
+    let txt = get_text(hwnd);
+    if let Some(w) = RAM_W_CACHE.with(|c| {
+        let r = c.borrow();
+        (r.0 == txt && r.1 > 0).then_some(r.1)
+    }) {
+        return w.clamp(84, max_w.max(84));
     }
     let w16: Vec<u16> = txt.encode_utf16().collect();
     let font = super::THEME.with(|t| t.get().font_normal);
-    unsafe {
+    let measured = unsafe {
         let hdc = GetDC(Some(hwnd));
         if hdc.is_invalid() {
             return 104.min(max_w);
@@ -60,8 +108,12 @@ fn measure_ram_label_w(hwnd: HWND, max_w: i32) -> i32 {
         let _ = GetTextExtentPoint32W(hdc, &w16, &mut sz);
         SelectObject(hdc, old);
         ReleaseDC(Some(hwnd), hdc);
-        (sz.cx + 8).clamp(84, max_w.max(84))
-    }
+        sz.cx + 8
+    };
+    RAM_W_CACHE.with(|c| {
+        *c.borrow_mut() = (txt, measured);
+    });
+    measured.clamp(84, max_w.max(84))
 }
 
 /// Pure geometry computation — never invokes Win32 move/redraw while `APP` is borrowed.
@@ -97,8 +149,15 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
     let top_has_text = has_text(ctrl.edit_search);
     let q_has_text = has_text(ctrl.edit_queue_search);
 
-    // Ultra-mini mode (h < 170): hides top bar & 48x48 cover; fills any leftover height with Queue.
-    if h < 170 {
+    let time_w = measure_time_label_w(ctrl.lbl_time);
+
+    // Ultra-mini mode (no 48x48 cover, 1-line title, extra room for Queue):
+    //   - Two-line lists: switch whenever fewer than 2 full 40px tracks fit in the normal layout (h < 234).
+    //     Below 234px, hiding the cover frees enough space for up to 3 full two-line tracks!
+    //   - One-line lists: switch whenever fewer than 2 full 23px tracks fit (h < 196).
+    //   - h < 130:        compact player WITH 48x48 cover + stacked Title/Artist, NO queue.
+    let mini_h_threshold = if cfg.two_line_lists { 234 } else { 196 };
+    if h < mini_h_threshold {
         for ctl in [
             ctrl.btn_shuffle_all,
             ctrl.btn_refresh,
@@ -117,23 +176,112 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             ctrl.lbl_q_hdr,
             ctrl.edit_queue_search,
             ctrl.btn_clear_queue_search,
-            ctrl.cover_ctrl,
             ctrl.lbl_ram_status,
             ctrl.btn_lib_action,
         ] {
             put(ctl, 0, 0, 4, 4, false);
         }
 
+        if h < 130 {
+            put(ctrl.lv_queue, 0, 0, 4, 4, false);
+
+            // Stacked mini player (99px tall — matches main bottom bar pixel-for-pixel!):
+            //   [48x48 cover] + Title (top, bold) / Artist (bottom, muted)
+            //   Full-width seekbar + time
+            //   Transport buttons (+ volume slider when widened)
+            let py = ((h - 99) / 2).max(4);
+            let show_cover = w >= 232;
+            let text_x = if show_cover {
+                put(ctrl.cover_ctrl, pad, py, 48, 48, true);
+                pad + 48 + 8
+            } else {
+                put(ctrl.cover_ctrl, 0, 0, 4, 4, false);
+                pad
+            };
+
+            put(
+                ctrl.lbl_now_playing,
+                text_x,
+                py,
+                (w - text_x - pad).max(80),
+                48,
+                true,
+            );
+
+            let sy = py + 49;
+            put(
+                ctrl.slider_seek,
+                pad,
+                sy,
+                (w - pad * 2 - time_w - 2).max(70),
+                20,
+                true,
+            );
+            put(ctrl.lbl_time, w - pad - time_w, sy + 1, time_w, 18, true);
+
+            let cy = py + 71;
+            let bh = 28;
+            let gap = 6;
+            let mut cx = pad;
+            put(ctrl.btn_prev, cx, cy, 36, bh, true);
+            cx += 36 + gap;
+            put(ctrl.btn_play_pause, cx, cy, 44, bh, true);
+            cx += 44 + gap;
+            put(ctrl.btn_next, cx, cy, 36, bh, true);
+            cx += 36 + gap + 6;
+
+            if cx + 36 + gap + 36 <= w - pad {
+                put(ctrl.btn_shuffle, cx, cy, 36, bh, true);
+                cx += 36 + gap;
+                put(ctrl.btn_repeat, cx, cy, 36, bh, true);
+                cx += 36 + gap;
+            } else {
+                put(ctrl.btn_shuffle, 0, 0, 4, 4, false);
+                put(ctrl.btn_repeat, 0, 0, 4, 4, false);
+            }
+
+            let vol_avail = w - pad - cx - 4;
+            if vol_avail >= 60 {
+                let vol_w = vol_avail.min(138);
+                put(ctrl.slider_vol, w - pad - vol_w, cy + 3, vol_w, 22, true);
+            } else {
+                put(ctrl.slider_vol, 0, 0, 4, 4, false);
+            }
+
+            return LayoutPlan {
+                entries,
+                repaint_labels,
+                search_box_rc: None,
+                q_search_box_rc: None,
+                q_hdr_div_rc: None,
+                player_div_rc: None,
+                main_hwnd: ctrl.hwnd,
+                pl_col_w: None,
+                q_col_w: None,
+                tr_cols: None,
+                vk_cols: None,
+                lv_playlists: ctrl.lv_playlists,
+                lv_tracks: ctrl.listview,
+                lv_vk_search: ctrl.lv_vk_search,
+                lv_queue: ctrl.lv_queue,
+                hdr_tracks: ctrl.hdr_tracks,
+                btn_shuffle_all: ctrl.btn_shuffle_all,
+                shuffle_all_compact: false,
+                english: cfg.english,
+            };
+        }
+
+        put(ctrl.cover_ctrl, 0, 0, 4, 4, false);
+
         let y1 = 6;
         put(ctrl.lbl_now_playing, pad, y1, w - pad * 2, 22, true);
 
         let y2 = y1 + 24;
-        let time_w = 78;
         put(
             ctrl.slider_seek,
             pad,
             y2,
-            (w - pad * 2 - time_w - 4).max(70),
+            (w - pad * 2 - time_w - 2).max(70),
             22,
             true,
         );
@@ -201,8 +349,8 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         };
     }
 
-    // Compact height (170..260): HIDE top bar so Queue gets all extra height while 48x48 cover stays visible!
-    let show_top = h >= 260;
+    // Compact height: HIDE top bar so Queue gets extra height (2 full two-line tracks before top bar shows!).
+    let show_top = if cfg.two_line_lists { h >= 270 } else { h >= 260 };
     let show_tracks = w >= 440;
     let mut shuffle_all_compact = false;
     let hdr_y = if show_top {
@@ -307,13 +455,13 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
     //   w >= 680: [Playlists] | [Tracks (+ optional VK Search split)] | [Queue]
     //   w >= 440: [Tracks (+ optional VK Search split)] | [Queue]
     //   w <  440: [Queue] ONLY
-    let bottom_h = 98;
-    let hdr_h = 22;
+    let bottom_h = 110;
+    let hdr_h = 24;
     let mid_y = hdr_y + hdr_h;
     let mid_h = (h - mid_y - bottom_h - pad).max(40);
 
-    let py = mid_y + mid_h + 12;
-    let div_y = py - 7;
+    let py = mid_y + mid_h + 10;
+    let div_y = py - 5;
     let v_div_h = (div_y - hdr_y).max(40);
     let split_w = 2;
     let show_pl = w >= 680;
@@ -345,13 +493,13 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         put(ctrl.splitter_right, q_x - 5, hdr_y, split_w, v_div_h, true);
         if q_w >= 190 {
             let q_search_w = (q_w / 2 - 4).clamp(70, 118);
-            let q_hdr_w = (q_w - q_search_w - 6).max(60);
-            put(ctrl.lbl_q_hdr, q_x + 2, hdr_y + 2, q_hdr_w, hdr_h - 2, true);
+            let q_hdr_w = (q_w - q_search_w - 14).max(56);
+            put(ctrl.lbl_q_hdr, q_x + 8, hdr_y + 3, q_hdr_w, hdr_h - 6, true);
             let q_box = RECT {
-                left: q_x + q_hdr_w + 4,
-                top: hdr_y,
-                right: q_x + q_hdr_w + 4 + q_search_w,
-                bottom: hdr_y + 20,
+                left: q_x + q_w - q_search_w - 3,
+                top: hdr_y + 2,
+                right: q_x + q_w - 3,
+                bottom: hdr_y + hdr_h - 2,
             };
             q_search_box_rc = Some(q_box);
             let clear_w = if q_has_text { 16 } else { 0 };
@@ -378,16 +526,16 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
                 put(ctrl.btn_clear_queue_search, 0, 0, 4, 4, false);
             }
         } else {
-            put(ctrl.lbl_q_hdr, q_x + 2, hdr_y + 2, q_w - 4, hdr_h - 2, true);
+            put(ctrl.lbl_q_hdr, q_x + 8, hdr_y + 3, (q_w - 14).max(40), hdr_h - 6, true);
             put(ctrl.edit_queue_search, 0, 0, 4, 4, false);
             put(ctrl.btn_clear_queue_search, 0, 0, 4, 4, false);
         }
-        put(ctrl.lv_queue, q_x + 2, mid_y + 2, (q_w - 2).max(80), (mid_h - 2).max(30), true);
+        put(ctrl.lv_queue, q_x + 2, mid_y + 1, (q_w - 2).max(80), (mid_h - 1).max(30), true);
         q_hdr_div_rc = Some(RECT {
-            left: q_x - 4,
-            top: mid_y,
-            right: w,
-            bottom: mid_y + 1,
+            left: q_x + 2,
+            top: hdr_y,
+            right: q_x + q_w,
+            bottom: hdr_y + hdr_h,
         });
         q_col_w = Some((q_w - 19).max(70));
         tracks_right = q_x - 9;
@@ -396,13 +544,22 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         put(ctrl.hdr_tracks, tracks_x, hdr_y, tracks_w, hdr_h, true);
 
         let inner_w = (tracks_w - 17).max(120);
+        // Automatic tight `#` column:
+        //   - 30 px whenever all visible rows are <= 999 (minimal neat width for 1..999, no wasted side space!)
+        //   - 42 px ONLY when track 1000+ is actually on screen (one single threshold, zero scroll jitter!)
+        // Compact `Время`: 38 px row cell; header label borrows the scrollbar strip above it.
+        let row_count = unsafe { SendMessageW(ctrl.listview, 0x1004 /* LVM_GETITEMCOUNT */, None, None).0.max(0) };
+        let top_idx = unsafe { SendMessageW(ctrl.listview, 0x1027 /* LVM_GETTOPINDEX */, None, None).0.max(0) };
+        let page = unsafe { SendMessageW(ctrl.listview, 0x1028 /* LVM_GETCOUNTPERPAGE */, None, None).0.max(1) };
+        let max_vis_num = (top_idx + page).min(row_count);
+        let auto_num_w = if max_vis_num >= 1000 { 42 } else { 30 };
         let col_num = if cfg.show_col_num {
-            cfg.col_num_w.clamp(28, (inner_w / 4).max(28))
+            auto_num_w.min(inner_w / 4).max(24)
         } else {
             0
         };
         let col_time = if cfg.show_col_time {
-            cfg.col_time_w.clamp(42, (inner_w / 3).max(42))
+            38.min(inner_w / 3).max(24)
         } else {
             0
         };
@@ -451,29 +608,32 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             put(ctl, 0, 0, 4, 4, false);
         }
         let full_w = w - pad * 2;
-        put(ctrl.lbl_q_hdr, pad + 2, hdr_y + 2, full_w - 4, hdr_h - 2, true);
+        put(ctrl.lbl_q_hdr, pad + 8, hdr_y + 3, (full_w - 16).max(40), hdr_h - 6, true);
         if !show_top {
             put(ctrl.edit_queue_search, 0, 0, 4, 4, false);
             put(ctrl.btn_clear_queue_search, 0, 0, 4, 4, false);
         }
-        put(ctrl.lv_queue, pad, mid_y + 2, full_w, (mid_h - 2).max(30), true);
+        put(ctrl.lv_queue, pad, mid_y + 1, full_w, (mid_h - 1).max(30), true);
         q_hdr_div_rc = Some(RECT {
-            left: 0,
-            top: mid_y,
-            right: w,
-            bottom: mid_y + 1,
+            left: pad,
+            top: hdr_y,
+            right: pad + full_w,
+            bottom: hdr_y + hdr_h,
         });
         q_col_w = Some((full_w - 17).max(70));
     }
 
-    // Bottom bar: [48x48 cover] + Row 1 (now playing + optional temp status) + Row 2 (seek + time) + Row 3 (buttons + vol)
+    // Bottom bar (99px content, pixel-aligned with ultra-mini):
+    //   [48x48 cover] + Stacked Title (top, bold) / Artist (bottom, muted) + optional temp status
+    //   Full-width seekbar + tight measured time
+    //   Transport buttons + volume slider
     let player_div_rc = Some(RECT {
         left: 0,
         top: div_y,
         right: w,
         bottom: div_y + 1,
     });
-    let show_cover = w >= 320;
+    let show_cover = w >= 232;
     let text_x = if show_cover {
         put(ctrl.cover_ctrl, pad, py, 48, 48, true);
         pad + 48 + 8
@@ -492,35 +652,34 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             text_x,
             py,
             (w - text_x - pad - ram_w - 8).max(80),
-            22,
+            48,
             true,
         );
-        put(ctrl.lbl_ram_status, w - pad - ram_w, py + 2, ram_w, 20, true);
+        put(ctrl.lbl_ram_status, w - pad - ram_w, py + 4, ram_w, 20, true);
     } else {
         put(
             ctrl.lbl_now_playing,
             text_x,
             py,
             (w - text_x - pad).max(80),
-            22,
+            48,
             true,
         );
         put(ctrl.lbl_ram_status, 0, 0, 4, 4, false);
     }
 
-    let sy = py + 24;
-    let time_w = 84;
+    let sy = py + 49;
     put(
         ctrl.slider_seek,
-        text_x,
+        pad,
         sy,
-        (w - text_x - pad - time_w - 6).max(70),
-        24,
+        (w - pad * 2 - time_w - 2).max(70),
+        20,
         true,
     );
-    put(ctrl.lbl_time, w - pad - time_w, sy + 3, time_w, 20, true);
+    put(ctrl.lbl_time, w - pad - time_w, sy + 1, time_w, 18, true);
 
-    let cy = sy + 28;
+    let cy = py + 71;
     let gap = 6;
     let mut cx = pad;
     put(ctrl.btn_prev, cx, cy, 36, 28, true);
@@ -544,7 +703,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
     let vol_avail = w - pad - cx - 4;
     if vol_avail >= 60 {
         let vol_w = vol_avail.min(138);
-        put(ctrl.slider_vol, w - pad - vol_w, cy + 2, vol_w, 24, true);
+        put(ctrl.slider_vol, w - pad - vol_w, cy + 3, vol_w, 22, true);
     } else {
         put(ctrl.slider_vol, 0, 0, 4, 4, false);
     }
@@ -641,65 +800,94 @@ pub fn apply(plan: &LayoutPlan) {
             }
         }
 
-        if let Some(w) = plan.pl_col_w {
-            SendMessageW(
-                plan.lv_playlists,
-                LVM_SETCOLUMNWIDTH,
-                Some(WPARAM(0)),
-                Some(LPARAM(w as isize)),
-            );
-            if rgn_changed[0] {
-                let _ = InvalidateRect(Some(plan.lv_playlists), None, false);
-            }
+        thread_local! {
+            static LAST_APPLIED: std::cell::RefCell<LastApplied> = std::cell::RefCell::new(LastApplied::default());
         }
-        if let Some(w) = plan.q_col_w {
-            SendMessageW(
-                plan.lv_queue,
-                LVM_SETCOLUMNWIDTH,
-                Some(WPARAM(0)),
-                Some(LPARAM(w as isize)),
-            );
-            if rgn_changed[3] {
-                let _ = InvalidateRect(Some(plan.lv_queue), None, false);
-            }
-        }
-        if let Some(cols) = plan.tr_cols {
-            for (idx, &cw) in cols.iter().enumerate() {
-                SendMessageW(
-                    plan.lv_tracks,
-                    LVM_SETCOLUMNWIDTH,
-                    Some(WPARAM(idx)),
-                    Some(LPARAM(cw as isize)),
-                );
-            }
-            if cols_changed || rgn_changed[1] {
-                let _ = InvalidateRect(Some(plan.hdr_tracks), None, false);
-                let _ = InvalidateRect(Some(plan.lv_tracks), None, false);
-            }
-        }
-        if let Some(cols) = plan.vk_cols {
-            for (idx, &cw) in cols.iter().enumerate() {
-                SendMessageW(
-                    plan.lv_vk_search,
-                    LVM_SETCOLUMNWIDTH,
-                    Some(WPARAM(idx)),
-                    Some(LPARAM(cw as isize)),
-                );
-            }
-            if cols_changed || rgn_changed[2] {
-                let _ = InvalidateRect(Some(plan.lv_vk_search), None, false);
-            }
+        #[derive(Default)]
+        struct LastApplied {
+            pl_col: i32,
+            q_col: i32,
+            tr_cols: [i32; 4],
+            vk_cols: [i32; 4],
+            shuffle_compact: Option<(bool, bool)>, // (compact, english)
         }
 
-        let t = super::i18n::tr(plan.english);
-        let want = if plan.shuffle_all_compact {
-            t.mix_short
-        } else {
-            t.shuffle_all
-        };
-        if get_text(plan.btn_shuffle_all) != want {
-            set_text(plan.btn_shuffle_all, want);
-        }
+        LAST_APPLIED.with(|la| {
+            let mut last = la.borrow_mut();
+            if let Some(w) = plan.pl_col_w {
+                if last.pl_col != w {
+                    last.pl_col = w;
+                    SendMessageW(
+                        plan.lv_playlists,
+                        LVM_SETCOLUMNWIDTH,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(w as isize)),
+                    );
+                }
+                if rgn_changed[0] {
+                    let _ = InvalidateRect(Some(plan.lv_playlists), None, false);
+                }
+            }
+            if let Some(w) = plan.q_col_w {
+                if last.q_col != w {
+                    last.q_col = w;
+                    SendMessageW(
+                        plan.lv_queue,
+                        LVM_SETCOLUMNWIDTH,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(w as isize)),
+                    );
+                }
+                if rgn_changed[3] {
+                    let _ = InvalidateRect(Some(plan.lv_queue), None, false);
+                }
+            }
+            if let Some(cols) = plan.tr_cols {
+                if last.tr_cols != cols {
+                    last.tr_cols = cols;
+                    for (idx, &cw) in cols.iter().enumerate() {
+                        SendMessageW(
+                            plan.lv_tracks,
+                            LVM_SETCOLUMNWIDTH,
+                            Some(WPARAM(idx)),
+                            Some(LPARAM(cw as isize)),
+                        );
+                    }
+                }
+                if cols_changed || rgn_changed[1] {
+                    let _ = InvalidateRect(Some(plan.hdr_tracks), None, false);
+                    let _ = InvalidateRect(Some(plan.lv_tracks), None, false);
+                }
+            }
+            if let Some(cols) = plan.vk_cols {
+                if last.vk_cols != cols {
+                    last.vk_cols = cols;
+                    for (idx, &cw) in cols.iter().enumerate() {
+                        SendMessageW(
+                            plan.lv_vk_search,
+                            LVM_SETCOLUMNWIDTH,
+                            Some(WPARAM(idx)),
+                            Some(LPARAM(cw as isize)),
+                        );
+                    }
+                }
+                if cols_changed || rgn_changed[2] {
+                    let _ = InvalidateRect(Some(plan.lv_vk_search), None, false);
+                }
+            }
+
+            let skey = (plan.shuffle_all_compact, plan.english);
+            if last.shuffle_compact != Some(skey) {
+                last.shuffle_compact = Some(skey);
+                let t = super::i18n::tr(plan.english);
+                let want = if plan.shuffle_all_compact {
+                    t.mix_short
+                } else {
+                    t.shuffle_all
+                };
+                set_text(plan.btn_shuffle_all, want);
+            }
+        });
 
         let (old_s, old_q, old_qh, old_p) = INTERACT.with(|s| {
             let mut st = s.get();
@@ -716,23 +904,27 @@ pub fn apply(plan: &LayoutPlan) {
             s.set(st);
             prev
         });
-        for rc in [
-            old_s,
-            old_q,
-            old_qh,
-            old_p,
-            plan.search_box_rc.unwrap_or_default(),
-            plan.q_search_box_rc.unwrap_or_default(),
-            plan.q_hdr_div_rc.unwrap_or_default(),
-            plan.player_div_rc.unwrap_or_default(),
-        ] {
-            if rc.right > rc.left && rc.bottom > rc.top {
-                let _ = InvalidateRect(Some(plan.main_hwnd), Some(&rc), true);
+        let new_s = plan.search_box_rc.unwrap_or_default();
+        let new_q = plan.q_search_box_rc.unwrap_or_default();
+        let new_qh = plan.q_hdr_div_rc.unwrap_or_default();
+        let new_p = plan.player_div_rc.unwrap_or_default();
+        let any_rect_changed = old_s != new_s || old_q != new_q || old_qh != new_qh || old_p != new_p;
+        if any_rect_changed {
+            for (old, new) in [(old_s, new_s), (old_q, new_q), (old_qh, new_qh), (old_p, new_p)] {
+                if old != new {
+                    for rc in [old, new] {
+                        if rc.right > rc.left && rc.bottom > rc.top {
+                            let _ = InvalidateRect(Some(plan.main_hwnd), Some(&rc), true);
+                        }
+                    }
+                }
             }
         }
 
-        for &lbl in &plan.repaint_labels {
-            let _ = InvalidateRect(Some(lbl), None, true);
+        if any_rect_changed || cols_changed || rgn_changed.iter().any(|&b| b) {
+            for &lbl in &plan.repaint_labels {
+                let _ = InvalidateRect(Some(lbl), None, true);
+            }
         }
     }
 }

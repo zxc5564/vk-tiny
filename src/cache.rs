@@ -5,7 +5,9 @@
 
 use crate::config::{app_data_dir, atomic_write};
 use crate::vk_api::{Playlist, Track};
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -36,6 +38,123 @@ fn playlists_path() -> PathBuf {
 
 fn tracks_path(owner_id: i64, playlist_id: i64) -> PathBuf {
     cache_dir_path().join(format!("pl_{owner_id}_{playlist_id}.bin"))
+}
+
+fn covers_dir_path() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| cache_dir_path().join("covers"))
+}
+
+#[inline]
+fn cover_thumb_path(owner_id: i64, track_id: i64) -> PathBuf {
+    covers_dir_path().join(format!("{owner_id}_{track_id}.raw"))
+}
+
+const MAX_DISK_COVERS: usize = 5_000; // ~45 MB max on disk
+
+/// Returns the set of `(owner_id, track_id)` cover thumbnails currently cached on disk
+/// with exact valid size using a single `fs::read_dir` scan.
+pub fn list_cached_cover_keys() -> HashSet<(i64, i64)> {
+    let mut out = HashSet::new();
+    let Ok(rd) = fs::read_dir(covers_dir_path()) else {
+        return out;
+    };
+    let want = crate::cover::THUMB_BYTES as u64;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(stem) = s.strip_suffix(".raw") else {
+            continue;
+        };
+        let Some((oid_s, tid_s)) = stem.split_once('_') else {
+            continue;
+        };
+        let (Ok(oid), Ok(tid)) = (oid_s.parse::<i64>(), tid_s.parse::<i64>()) else {
+            continue;
+        };
+        if entry.metadata().is_ok_and(|m| m.len() == want) {
+            out.insert((oid, tid));
+        }
+    }
+    out
+}
+
+pub fn load_cover_thumb(owner_id: i64, track_id: i64) -> Option<Box<[u8]>> {
+    let p = cover_thumb_path(owner_id, track_id);
+    // Open once via handle so size validation + bounded read use a single NTFS lookup (race-safe).
+    let file = File::open(&p).ok()?;
+    let want = crate::cover::THUMB_BYTES;
+    let len = file.metadata().ok()?.len();
+    if len != want as u64 {
+        drop(file);
+        let _ = fs::remove_file(&p);
+        return None;
+    }
+    let mut data = Vec::with_capacity(want);
+    file.take((want + 1) as u64).read_to_end(&mut data).ok()?;
+    if data.len() != want {
+        return None;
+    }
+    Some(data.into_boxed_slice())
+}
+
+pub fn save_cover_thumb(owner_id: i64, track_id: i64, bgra: &[u8]) {
+    if bgra.len() != crate::cover::THUMB_BYTES {
+        return;
+    }
+    let _ = atomic_write(&cover_thumb_path(owner_id, track_id), bgra);
+}
+
+pub fn delete_cover_thumb(owner_id: i64, track_id: i64) {
+    let _ = fs::remove_file(cover_thumb_path(owner_id, track_id));
+}
+
+/// Removes outdated cover files from previous resolutions, orphaned `.tmp` files,
+/// and trims oldest entries if the disk cache ever exceeds `MAX_DISK_COVERS`.
+pub fn clear_legacy_covers() {
+    let Ok(rd) = fs::read_dir(covers_dir_path()) else {
+        return;
+    };
+    let want = crate::cover::THUMB_BYTES as u64;
+    let mut valid: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        match p.extension().and_then(|e| e.to_str()) {
+            Some("raw") => {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.len() != want {
+                        let _ = fs::remove_file(p);
+                    } else {
+                        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                        valid.push((mtime, p));
+                    }
+                }
+            }
+            Some("tmp") => {
+                // Only clean orphaned `.tmp` files older than 60s so concurrent `atomic_write()` calls
+                // from thumbnail workers are never unlinked before their rename finishes!
+                let is_stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(60));
+                if is_stale {
+                    let _ = fs::remove_file(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    if valid.len() > MAX_DISK_COVERS {
+        valid.sort_unstable_by_key(|(ts, _)| *ts);
+        let drop_n = valid.len() - MAX_DISK_COVERS;
+        for (_, p) in valid.into_iter().take(drop_n) {
+            let _ = fs::remove_file(p);
+        }
+    }
 }
 
 pub fn save_queue(saved: &SavedQueue) {

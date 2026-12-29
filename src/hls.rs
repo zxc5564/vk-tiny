@@ -33,9 +33,8 @@ pub enum AudioCodecHint {
 /// Compact RFC-3986 relative URL resolver (replaces the ~300 KB `url` + `idna` crate tree).
 pub fn resolve_relative_url(base: &str, rel: &str) -> String {
     let rel = rel.trim();
-    if rel.len() >= 7
-        && (rel[..7].eq_ignore_ascii_case("http://")
-            || (rel.len() >= 8 && rel[..8].eq_ignore_ascii_case("https://")))
+    if rel.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || rel.get(..8).is_some_and(|s| s.eq_ignore_ascii_case("https://"))
     {
         return rel.to_string();
     }
@@ -282,22 +281,26 @@ pub fn decrypt_aes128_cbc_smart(
         return Err(format!("Invalid AES-128-CBC length: {}", data.len()));
     }
 
-    let mut candidates = Vec::with_capacity(3);
+    let mut candidates = [[0u8; 16]; 3];
+    let mut cand_len = 0usize;
     if let Some(iv) = explicit_iv {
-        candidates.push(iv);
+        candidates[cand_len] = iv;
+        cand_len += 1;
     }
     let seq_iv = default_seq_iv(seq);
-    if !candidates.contains(&seq_iv) {
-        candidates.push(seq_iv);
+    if !candidates[..cand_len].contains(&seq_iv) {
+        candidates[cand_len] = seq_iv;
+        cand_len += 1;
     }
     let zero_iv = [0u8; 16];
-    if !candidates.contains(&zero_iv) {
-        candidates.push(zero_iv);
+    if !candidates[..cand_len].contains(&zero_iv) {
+        candidates[cand_len] = zero_iv;
+        cand_len += 1;
     }
 
     // Pick the IV whose decrypted block 0 has a valid TS/ID3/ADTS/MP3 header at offset 0.
     let mut chosen_iv = candidates[0];
-    for &iv in &candidates {
+    for &iv in &candidates[..cand_len] {
         if let Ok(mut dec) = Aes128CbcDec::new_from_slices(&key16, &iv) {
             let mut blk0 = [0u8; 16];
             blk0.copy_from_slice(&data[..16]);
@@ -312,9 +315,6 @@ pub fn decrypt_aes128_cbc_smart(
 
     let dec = Aes128CbcDec::new_from_slices(&key16, &chosen_iv)
         .map_err(|_| "AES-128-CBC init failed".to_string())?;
-    let mut backup_tail = [0u8; 16];
-    let n = data.len();
-    backup_tail.copy_from_slice(&data[n - 16..]);
     match dec.decrypt_padded_mut::<Pkcs7>(&mut data) {
         Ok(plain) => {
             let plain_len = plain.len();
@@ -322,14 +322,11 @@ pub fn decrypt_aes128_cbc_smart(
             Ok(data)
         }
         Err(_) => {
-            // Fallback: raw unpadded CBC decrypt (rare non-compliant packagers)
-            let mut dec_raw = Aes128CbcDec::new_from_slices(&key16, &chosen_iv)
-                .map_err(|_| "AES-128-CBC init failed".to_string())?;
-            // Restore last block ciphertext wasn't needed because decrypt_padded_mut modifies in-place;
-            // wait: decrypt_padded_mut already decrypted every block in-place and only failed on padding validation!
-            // Verify block 0 directly on the already-decrypted buffer.
-            let _ = (&mut dec_raw, &backup_tail);
-            if data.len() >= 16 && block0_looks_valid(data[..16].try_into().unwrap_or(&[0; 16])) {
+            // `decrypt_padded_mut` already decrypted in-place and only rejected PKCS#7 padding.
+            // Accept rare unpadded streams only with a strong TS sync or ID3 header check!
+            let looks_ts = find_ts_sync(&data) == Some(0);
+            let looks_id3 = data.starts_with(b"ID3") && data.len() >= 10;
+            if looks_ts || looks_id3 {
                 Ok(data)
             } else {
                 Err("AES-128-CBC decrypt failed".to_string())
@@ -463,7 +460,7 @@ pub fn demux_ts_audio(data: Vec<u8>) -> (AudioCodecHint, Vec<u8>) {
         return (AudioCodecHint::Unknown, Vec::new());
     };
 
-    let mut es = Vec::with_capacity(ts.len() * 3 / 4);
+    let mut es = Vec::with_capacity(ts.len().saturating_mul(184) / 188);
     for pkt in ts.chunks_exact(188) {
         if pkt[0] != 0x47 {
             continue;
@@ -495,11 +492,16 @@ pub fn demux_ts_audio(data: Vec<u8>) -> (AudioCodecHint, Vec<u8>) {
 }
 
 fn find_ts_sync(data: &[u8]) -> Option<usize> {
-    if data.len() < 188 {
+    if data.len() < 188 * 2 {
         return None;
     }
     let limit = data.len().saturating_sub(188).min(512);
-    (0..=limit).find(|&i| data[i] == 0x47 && (i + 188 >= data.len() || data[i + 188] == 0x47))
+    // Require 3 consecutive 0x47 sync bytes when enough data is available (2 otherwise)
+    (0..=limit).find(|&i| {
+        data[i] == 0x47
+            && data[i + 188] == 0x47
+            && (i + 376 >= data.len() || data[i + 376] == 0x47)
+    })
 }
 
 fn ts_payload(pkt: &[u8], afc: u8) -> Option<&[u8]> {
@@ -601,5 +603,14 @@ seg-2.ts\n\
     fn parse_hex_iv_rejects_non_ascii_without_panic() {
         assert_eq!(parse_hex_iv("0xкириллица"), None);
         assert_eq!(parse_hex_iv("0x00ff"), Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff]));
+    }
+
+    #[test]
+    fn resolve_relative_url_handles_non_ascii_without_panic() {
+        let base = "https://cs1.vkuseraudio.net/p1/abc/index.m3u8";
+        assert_eq!(
+            resolve_relative_url(base, "трек.ts"),
+            "https://cs1.vkuseraudio.net/p1/abc/трек.ts"
+        );
     }
 }

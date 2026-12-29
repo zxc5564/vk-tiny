@@ -6,6 +6,7 @@ use crate::config::SessionData;
 use crate::vk_qr::{self, QrChallenge, QrPollState};
 use qrcodegen::{QrCode, QrCodeEcc};
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -53,8 +54,9 @@ struct QrDlgState {
     outcome: QrDialogOutcome,
     status_hwnd: HWND,
     canvas_hwnd: HWND,
+    btn_refresh: HWND,
     modules: Option<(usize, Vec<bool>)>,
-    inbox: Arc<Mutex<Option<QrWorkerMsg>>>,
+    inbox: Arc<Mutex<VecDeque<QrWorkerMsg>>>,
     stop: Arc<AtomicBool>,
     english: bool,
 }
@@ -75,16 +77,23 @@ fn encode_qr(url: &str) -> Option<(usize, Vec<bool>)> {
     Some((sz, mods))
 }
 
-fn spawn_qr_worker(hwnd: HWND, english: bool) -> (Arc<Mutex<Option<QrWorkerMsg>>>, Arc<AtomicBool>) {
-    let inbox = Arc::new(Mutex::new(None));
+fn spawn_qr_worker(
+    hwnd: HWND,
+    english: bool,
+) -> (Arc<Mutex<VecDeque<QrWorkerMsg>>>, Arc<AtomicBool>) {
+    let inbox = Arc::new(Mutex::new(VecDeque::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let inbox_w = inbox.clone();
     let stop_w = stop.clone();
+    let stop_send = stop.clone();
     let hwnd_raw = hwnd.0 as isize;
 
     let send = move |msg: QrWorkerMsg| {
-        if let Ok(mut slot) = inbox_w.lock() {
-            *slot = Some(msg);
+        if stop_send.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut q) = inbox_w.lock() {
+            q.push_back(msg);
         }
         unsafe {
             let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_QR_EVENT, WPARAM(0), LPARAM(0));
@@ -103,7 +112,9 @@ fn spawn_qr_worker(hwnd: HWND, english: bool) -> (Arc<Mutex<Option<QrWorkerMsg>>
             let ch = match vk_qr::start_qr_session() {
                 Ok(c) => c,
                 Err(e) => {
-                    send(QrWorkerMsg::Error(e));
+                    if !stop_w.load(Ordering::Relaxed) {
+                        send(QrWorkerMsg::Error(e));
+                    }
                     return;
                 }
             };
@@ -120,7 +131,11 @@ fn spawn_qr_worker(hwnd: HWND, english: bool) -> (Arc<Mutex<Option<QrWorkerMsg>>
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
-                match vk_qr::poll_qr_status(&ch) {
+                let poll = vk_qr::poll_qr_status(&ch);
+                if stop_w.load(Ordering::Relaxed) {
+                    return;
+                }
+                match poll {
                     QrPollState::Waiting => {}
                     QrPollState::Scanned => {
                         if !scanned_shown {
@@ -145,7 +160,11 @@ fn spawn_qr_worker(hwnd: HWND, english: bool) -> (Arc<Mutex<Option<QrWorkerMsg>>
                                 "Проверяю доступ к музыке...".into()
                             },
                         ));
-                        match vk_qr::finalize_token_session(access_token, user_id) {
+                        let fin = vk_qr::finalize_token_session(access_token, user_id);
+                        if stop_w.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match fin {
                             Ok(sess) => {
                                 send(QrWorkerMsg::Success(sess));
                                 return;
@@ -364,6 +383,7 @@ pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
                 outcome: QrDialogOutcome::Cancelled,
                 status_hwnd: status,
                 canvas_hwnd: canvas,
+                btn_refresh: b_ref,
                 modules: None,
                 inbox,
                 stop,
@@ -375,8 +395,9 @@ pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
         let mut msg = MSG::default();
         while IsWindow(Some(dlg)).as_bool() {
             let gm = GetMessageW(&mut msg, None, 0, 0);
-            if !gm.as_bool() {
+            if gm.0 <= 0 {
                 if msg.message == WM_QUIT {
+                    let _ = DestroyWindow(dlg);
                     PostQuitMessage(msg.wParam.0 as i32);
                 }
                 break;
@@ -470,20 +491,27 @@ unsafe extern "system" fn qr_dlg_proc(
             LRESULT(t.brush_bg.0 as isize)
         }
         WM_QR_EVENT => {
-            let msg_opt = QR_STATE.with(|s| {
-                s.borrow()
-                    .as_ref()
-                    .and_then(|st| st.inbox.lock().ok()?.take())
+            let events: Vec<QrWorkerMsg> = QR_STATE.with(|s| {
+                let mut out = Vec::new();
+                if let Some(ref st) = *s.borrow() {
+                    if let Ok(mut q) = st.inbox.lock() {
+                        while let Some(ev) = q.pop_front() {
+                            out.push(ev);
+                        }
+                    }
+                }
+                out
             });
-            if let Some(ev) = msg_opt {
-                let mut finish = false;
-                let mut canvas_to_paint = HWND::default();
+            let mut finish = false;
+            let mut canvas_to_paint = HWND::default();
+            for ev in events {
                 QR_STATE.with(|s| {
                     if let Some(ref mut st) = *s.borrow_mut() {
                         match ev {
                             QrWorkerMsg::Ready(ch) => {
                                 st.modules = encode_qr(&ch.auth_url);
                                 canvas_to_paint = st.canvas_hwnd;
+                                let _ = EnableWindow(st.btn_refresh, true);
                                 set_text(
                                     st.status_hwnd,
                                     if st.english {
@@ -494,7 +522,10 @@ unsafe extern "system" fn qr_dlg_proc(
                                 );
                             }
                             QrWorkerMsg::Status(txt) => set_text(st.status_hwnd, &txt),
-                            QrWorkerMsg::Error(err) => set_text(st.status_hwnd, &err),
+                            QrWorkerMsg::Error(err) => {
+                                let _ = EnableWindow(st.btn_refresh, true);
+                                set_text(st.status_hwnd, &err);
+                            }
                             QrWorkerMsg::Success(sess) => {
                                 st.outcome = QrDialogOutcome::Session(sess);
                                 st.stop.store(true, Ordering::Relaxed);
@@ -503,12 +534,12 @@ unsafe extern "system" fn qr_dlg_proc(
                         }
                     }
                 });
-                if !canvas_to_paint.is_invalid() {
-                    let _ = InvalidateRect(Some(canvas_to_paint), None, false);
-                }
-                if finish {
-                    let _ = DestroyWindow(hwnd);
-                }
+            }
+            if !canvas_to_paint.is_invalid() {
+                let _ = InvalidateRect(Some(canvas_to_paint), None, false);
+            }
+            if finish {
+                let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
@@ -516,17 +547,21 @@ unsafe extern "system" fn qr_dlg_proc(
             let id = wparam.0 & 0xFFFF;
             match id {
                 ID_QR_BTN_REFRESH => {
-                    let en = QR_STATE.with(|s| {
+                    let ui = QR_STATE.with(|s| {
                         if let Some(ref mut st) = *s.borrow_mut() {
                             st.stop.store(true, Ordering::Relaxed);
+                            st.modules = None;
                             let (inbox, stop) = spawn_qr_worker(hwnd, st.english);
                             st.inbox = inbox;
                             st.stop = stop;
-                            return Some(st.english);
+                            return Some((st.canvas_hwnd, st.btn_refresh));
                         }
                         None
                     });
-                    let _ = en;
+                    if let Some((c, b)) = ui {
+                        let _ = EnableWindow(b, false);
+                        let _ = InvalidateRect(Some(c), None, false);
+                    }
                 }
                 ID_QR_BTN_COOKIES => {
                     QR_STATE.with(|s| {

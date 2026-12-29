@@ -321,6 +321,10 @@ impl PlayQueue {
     /// Selects a track clicked in the main Tracks list, building a fresh upcoming queue.
     pub fn select_from_list(&mut self, track_idx: usize, filtered: &[usize], shuffle: bool) {
         self.entries.clear();
+        let target_cap = filtered.len().saturating_add(1);
+        if self.entries.capacity() > target_cap.saturating_mul(4).max(256) {
+            self.entries.shrink_to(target_cap);
+        }
         self.entries.push(QueueEntry::new(track_idx, false));
         self.current_pos = Some(0);
         self.upcoming_manual_count = 0;

@@ -56,18 +56,25 @@ fn read_json(resp: ureq::http::Response<ureq::Body>) -> Result<Value, String> {
     serde_json::from_str(trimmed).map_err(|e| format!("JSON error: {e}"))
 }
 
+fn qr_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| build_http_agent(15, true))
+}
+
 pub fn start_qr_session() -> Result<QrChallenge, String> {
-    let agent = build_http_agent(15, true);
+    let agent = qr_agent();
     let device_id = gen_device_id();
 
-    let anon_url = format!(
-        "https://login.vk.ru/?act=get_anonym_token&client_id={VK_WEB_CLIENT_ID}&scopes=audio&device_id={device_id}&v={VK_API_VER}"
-    );
     let resp = agent
-        .get(&anon_url)
+        .post("https://login.vk.ru/?act=get_anonym_token")
         .header("User-Agent", DESKTOP_UA)
-        .call()
-        .map_err(|e| format!("VK anonym_token: {e}"))?;
+        .send_form([
+            ("client_id", VK_WEB_CLIENT_ID),
+            ("scopes", "audio"),
+            ("device_id", device_id.as_str()),
+            ("v", VK_API_VER),
+        ])
+        .map_err(|_| "Не удалось подключиться к VK (anonym_token).".to_string())?;
     let val = read_json(resp)?;
     let anonym_token = val
         .pointer("/data/access_token")
@@ -76,14 +83,17 @@ pub fn start_qr_session() -> Result<QrChallenge, String> {
         .ok_or_else(|| "Не удалось получить anonym_token от VK.".to_string())?
         .to_string();
 
-    let qr_url = format!(
-        "https://api.vk.ru/method/auth.getAuthCode?device_name=VK%20Tiny&client_id={VK_WEB_CLIENT_ID}&force_regenerate=1&v={VK_API_VER}&access_token={anonym_token}"
-    );
     let qr_resp = agent
-        .get(&qr_url)
+        .post("https://api.vk.ru/method/auth.getAuthCode")
         .header("User-Agent", DESKTOP_UA)
-        .call()
-        .map_err(|e| format!("VK getAuthCode: {e}"))?;
+        .send_form([
+            ("device_name", "VK Tiny"),
+            ("client_id", VK_WEB_CLIENT_ID),
+            ("force_regenerate", "1"),
+            ("v", VK_API_VER),
+            ("access_token", anonym_token.as_str()),
+        ])
+        .map_err(|_| "Не удалось получить QR-код от VK.".to_string())?;
     let qval = read_json(qr_resp)?;
     if let Some(err) = qval.pointer("/error/error_msg").and_then(|v| v.as_str()) {
         return Err(format!("VK auth.getAuthCode: {err}"));
@@ -112,14 +122,18 @@ pub fn start_qr_session() -> Result<QrChallenge, String> {
 }
 
 pub fn poll_qr_status(ch: &QrChallenge) -> QrPollState {
-    let agent = build_http_agent(12, true);
-    let url = format!(
-        "https://api.vk.ru/method/auth.checkAuthCode?auth_hash={}&client_id={VK_WEB_CLIENT_ID}&v={VK_API_VER}&access_token={}",
-        ch.auth_hash, ch.anonym_token
-    );
-    let resp = match agent.get(&url).header("User-Agent", DESKTOP_UA).call() {
+    let agent = qr_agent();
+    let resp = match agent
+        .post("https://api.vk.ru/method/auth.checkAuthCode")
+        .header("User-Agent", DESKTOP_UA)
+        .send_form([
+            ("auth_hash", ch.auth_hash.as_str()),
+            ("client_id", VK_WEB_CLIENT_ID),
+            ("v", VK_API_VER),
+            ("access_token", ch.anonym_token.as_str()),
+        ]) {
         Ok(r) => r,
-        Err(e) => return QrPollState::Error(format!("poll: {e}")),
+        Err(_) => return QrPollState::Error("Ошибка сети при проверке QR.".into()),
     };
     let val = match read_json(resp) {
         Ok(v) => v,
@@ -168,10 +182,13 @@ pub fn poll_qr_status(ch: &QrChallenge) -> QrPollState {
 
 /// Builds a DPAPI-ready `SessionData` backed by the QR `access_token` (no IP-bound `remixsid`!).
 pub fn finalize_token_session(access_token: String, mut user_id: i64) -> Result<SessionData, String> {
-    let agent = build_http_agent(12, true);
+    let agent = qr_agent();
     if user_id <= 0 {
-        let u_url = format!("https://api.vk.ru/method/users.get?v={VK_API_VER}&access_token={access_token}");
-        if let Ok(r) = agent.get(&u_url).header("User-Agent", DESKTOP_UA).call() {
+        if let Ok(r) = agent
+            .post("https://api.vk.ru/method/users.get")
+            .header("User-Agent", DESKTOP_UA)
+            .send_form([("v", VK_API_VER), ("access_token", access_token.as_str())])
+        {
             if let Ok(v) = read_json(r) {
                 if let Some(id) = v.pointer("/response/0/id").and_then(|x| x.as_i64()) {
                     user_id = id;
@@ -179,14 +196,15 @@ pub fn finalize_token_session(access_token: String, mut user_id: i64) -> Result<
             }
         }
     }
-    let test_url = format!(
-        "https://api.vk.ru/method/audio.get?count=1&v={VK_API_VER}&access_token={access_token}"
-    );
     let resp = agent
-        .get(&test_url)
+        .post("https://api.vk.ru/method/audio.get")
         .header("User-Agent", DESKTOP_UA)
-        .call()
-        .map_err(|e| format!("Проверка audio.get: {e}"))?;
+        .send_form([
+            ("count", "1"),
+            ("v", VK_API_VER),
+            ("access_token", access_token.as_str()),
+        ])
+        .map_err(|_| "Ошибка сети при проверке audio.get.".to_string())?;
     let val = read_json(resp)?;
     if let Some(msg) = val.pointer("/error/error_msg").and_then(|v| v.as_str()) {
         return Err(format!("Токен не имеет доступа к аудио: {msg}"));

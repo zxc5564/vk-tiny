@@ -44,6 +44,12 @@ pub struct AppConfig {
     pub show_col_time: bool,
     #[serde(default = "default_true")]
     pub marquee_title: bool,
+    #[serde(default)]
+    pub two_line_lists: bool,
+    #[serde(default)]
+    pub show_list_covers: bool,
+    #[serde(default = "default_true")]
+    pub cache_covers_disk: bool,
     #[serde(default = "default_true")]
     pub remember_window_size: bool,
     #[serde(default = "default_window_width")]
@@ -75,13 +81,13 @@ fn default_queue_width() -> i32 {
     210
 }
 fn default_col_num_w() -> i32 {
-    48
+    42
 }
 fn default_col_artist_w() -> i32 {
     180
 }
 fn default_col_time_w() -> i32 {
-    54
+    46
 }
 fn default_window_width() -> i32 {
     1060
@@ -108,6 +114,9 @@ impl Default for AppConfig {
             show_col_num: true,
             show_col_time: true,
             marquee_title: true,
+            two_line_lists: false,
+            show_list_covers: false,
+            cache_covers_disk: true,
             remember_window_size: true,
             window_width: default_window_width(),
             window_height: default_window_height(),
@@ -191,7 +200,9 @@ impl SessionData {
             return Self::default();
         }
 
-        let is_curl = trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("curl ");
+        let is_curl = trimmed
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("curl "));
         let normalized = if is_curl && trimmed.contains("^\"") {
             unescape_cmd_curl(trimmed)
         } else {
@@ -232,7 +243,9 @@ impl SessionData {
         let mut cookies = Vec::new();
         if !cleaned.contains('=') && !cleaned.contains(';') {
             let val = sanitize_header_value(cleaned.trim_matches('"').trim_matches('\'').trim());
-            if !val.is_empty() {
+            let looks_like_sid = val.len() >= 10
+                && val.bytes().all(|b| b.is_ascii_graphic());
+            if looks_like_sid {
                 cookies.push(("remixsid".to_string(), val));
             }
         } else {
@@ -422,25 +435,65 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            fs::write(&tmp_path, data)?;
+            if let Err(e2) = fs::write(&tmp_path, data) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(e2);
+            }
         } else {
+            let _ = fs::remove_file(&tmp_path);
             return Err(e);
         }
     }
-    match fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            let _ = fs::remove_file(&tmp_path);
-            fs::write(path, data)
+    // Brief retry loop on transient Windows sharing violations (AV/indexer), NEVER fall back
+    // to truncating `path` directly!
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(15 << attempt));
+                }
+            }
         }
     }
+    let _ = fs::remove_file(&tmp_path);
+    Err(last_err.unwrap_or_else(|| io::Error::other("atomic rename failed")))
 }
 
 pub fn load_config() -> AppConfig {
-    fs::read_to_string(app_data_dir().join("config.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let Ok(raw) = fs::read_to_string(app_data_dir().join("config.json")) else {
+        return AppConfig::default();
+    };
+    if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
+        return cfg;
+    }
+    // Preserve valid fields even if one field has a bad type/schema in an older/edited config!
+    if let (Ok(mut base), Ok(serde_json::Value::Object(map))) = (
+        serde_json::to_value(AppConfig::default()),
+        serde_json::from_str::<serde_json::Value>(&raw),
+    ) {
+        if let serde_json::Value::Object(ref mut base_map) = base {
+            for (k, v) in map {
+                if let Some(slot) = base_map.get_mut(&k) {
+                    let prev = slot.clone();
+                    *slot = v;
+                    if serde_json::from_value::<AppConfig>(serde_json::Value::Object(
+                        base_map.clone(),
+                    ))
+                    .is_err()
+                    {
+                        base_map.insert(k, prev);
+                    }
+                }
+            }
+        }
+        if let Ok(cfg) = serde_json::from_value::<AppConfig>(base) {
+            return cfg;
+        }
+    }
+    AppConfig::default()
 }
 
 pub fn save_config(cfg: &AppConfig) {
@@ -581,5 +634,13 @@ mod tests {
         let s = SessionData::from_raw_cookie_input(curl);
         assert!(!s.is_valid());
         assert!(s.cookies.is_empty());
+    }
+
+    #[test]
+    fn non_ascii_cookie_input_does_not_panic() {
+        let s = SessionData::from_raw_cookie_input("привет мир тест");
+        assert!(!s.is_valid());
+        let s2 = SessionData::from_raw_cookie_input("куки");
+        assert!(!s2.is_valid());
     }
 }
