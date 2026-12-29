@@ -2,6 +2,7 @@
 
 mod i18n;
 mod layout;
+mod qr_dialog;
 mod taskbar;
 mod theme;
 
@@ -141,6 +142,7 @@ pub(super) const IDM_COL_NUM: usize = 216;
 pub(super) const IDM_COL_TIME: usize = 217;
 const IDM_SET_MARQUEE: usize = 218;
 const IDM_SET_REMEMBER_SIZE: usize = 219;
+const IDM_SET_VK_BROADCAST: usize = 220;
 const IDM_SYS_TOPMOST: usize = 0x1010;
 const CDRF_SKIPDEFAULT_VAL: isize = 0x0000_0004;
 const CDDS_POSTPAINT_VAL: u32 = 0x0000_0002;
@@ -371,6 +373,9 @@ pub(super) struct AppState {
     session_restored: bool,
     pending_resume_ms: Option<u64>,
     last_discord_key: (i64, i64, bool),
+    last_broadcast_key: (i64, i64, bool),
+    stats_started_gen: u64,
+    stats_reported_gen: u64,
     ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
 }
 
@@ -801,6 +806,9 @@ pub fn run_main_player() {
         session_restored: false,
         pending_resume_ms: None,
         last_discord_key: (0, 0, false),
+        last_broadcast_key: (0, 0, false),
+        stats_started_gen: 0,
+        stats_reported_gen: 0,
         ui_queue,
     });
 
@@ -2251,6 +2259,38 @@ impl AppState {
             if pos_ms >= 3000 && self.consecutive_errors > 0 {
                 self.consecutive_errors = 0;
             }
+            // Report real VK `audio_sts` start event once per playback generation (independent of broadcast toggle)
+            if pos_ms >= 1000
+                && self.current_generation != 0
+                && self.stats_started_gen != self.current_generation
+            {
+                self.stats_started_gen = self.current_generation;
+                if let (Some(t), Some(client)) =
+                    (self.active_track().cloned(), self.vk_client.clone())
+                {
+                    let (oid, aid) = (t.owner_id, t.id);
+                    thread::spawn(move || {
+                        client.send_audio_sts_event(oid, aid, 0, false);
+                    });
+                }
+            }
+            // Report real VK `audio_sts` completion event once listened >= 60% of the track
+            let threshold_ms = ((dur_ms as f64) * 0.60).max(20_000.0) as u64;
+            if pos_ms >= threshold_ms
+                && self.current_generation != 0
+                && self.stats_reported_gen != self.current_generation
+            {
+                self.stats_reported_gen = self.current_generation;
+                if let (Some(t), Some(client)) =
+                    (self.active_track().cloned(), self.vk_client.clone())
+                {
+                    let (oid, aid) = (t.owner_id, t.id);
+                    let sec = (pos_ms / 1000) as u32;
+                    thread::spawn(move || {
+                        client.send_audio_sts_event(oid, aid, sec, true);
+                    });
+                }
+            }
             self.maybe_prefetch_next_track();
             if visible && !INTERACT.with(|s| s.get().seek_dragging) {
                 let (ps, ds) = ((pos_ms / 1000).min(dur_ms / 1000), dur_ms / 1000);
@@ -2843,6 +2883,39 @@ impl AppState {
             self.last_discord_key = (0, 0, false);
             self.discord.disconnect();
         }
+
+        if self.cfg.vk_broadcast {
+            if let (Some(ref t), Some(ref client)) = (&track_opt, &self.vk_client) {
+                let key = (t.owner_id, t.id, playing);
+                if key != self.last_broadcast_key {
+                    self.last_broadcast_key = key;
+                    let c = client.clone();
+                    let seq = c.next_broadcast_seq();
+                    let arg = playing.then_some((t.owner_id, t.id));
+                    thread::spawn(move || {
+                        let _ = c.set_broadcast_seq(arg, seq);
+                    });
+                }
+            } else if self.last_broadcast_key.2 {
+                self.last_broadcast_key = (0, 0, false);
+                if let Some(ref client) = self.vk_client {
+                    let c = client.clone();
+                    let seq = c.next_broadcast_seq();
+                    thread::spawn(move || {
+                        let _ = c.set_broadcast_seq(None, seq);
+                    });
+                }
+            }
+        } else if self.last_broadcast_key.2 {
+            self.last_broadcast_key = (0, 0, false);
+            if let Some(ref client) = self.vk_client {
+                let c = client.clone();
+                let seq = c.next_broadcast_seq();
+                thread::spawn(move || {
+                    let _ = c.set_broadcast_seq(None, seq);
+                });
+            }
+        }
     }
 
     fn apply_language(&mut self) {
@@ -2879,6 +2952,7 @@ impl AppState {
             btn_account: self.ctrl.btn_account,
             english: self.cfg.english,
             discord_rpc: self.cfg.discord_rpc,
+            vk_broadcast: self.cfg.vk_broadcast,
             use_windows_accent: self.cfg.use_windows_accent,
             marquee_title: self.cfg.marquee_title,
             remember_window_size: self.cfg.remember_window_size,
@@ -2904,6 +2978,7 @@ struct AccountMenuSnapshot {
     btn_account: HWND,
     english: bool,
     discord_rpc: bool,
+    vk_broadcast: bool,
     use_windows_accent: bool,
     marquee_title: bool,
     remember_window_size: bool,
@@ -2933,6 +3008,11 @@ fn open_account_menu(snap: AccountMenuSnapshot) {
         };
         for (flags, id, label) in [
             (chk(snap.discord_rpc), IDM_SET_DISCORD, s.menu_discord),
+            (
+                chk(snap.vk_broadcast),
+                IDM_SET_VK_BROADCAST,
+                s.menu_vk_broadcast,
+            ),
             (
                 chk(snap.use_windows_accent),
                 IDM_SET_WIN_ACCENT,
@@ -3382,6 +3462,12 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Ok(mut b) = a.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
                         app.save_session_position();
+                        if app.last_broadcast_key.2 {
+                            app.last_broadcast_key = (0, 0, false);
+                            if let Some(ref c) = app.vk_client {
+                                let _ = c.set_broadcast(None);
+                            }
+                        }
                         app.discord.disconnect();
                         if let Some(ref audio) = app.audio {
                             audio.stop();
@@ -3531,6 +3617,19 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                         });
                         app.sync_integrations(playing);
                     }
+                }
+            }
+        }),
+        IDM_SET_VK_BROADCAST => APP.with(|a| {
+            if let Ok(mut b) = a.try_borrow_mut() {
+                if let Some(app) = b.as_mut() {
+                    app.cfg.vk_broadcast = !app.cfg.vk_broadcast;
+                    config::save_config(&app.cfg);
+                    let playing = app.audio.as_ref().is_some_and(|e| {
+                        e.state.is_playing.load(Ordering::Relaxed)
+                            && !e.state.is_paused.load(Ordering::Relaxed)
+                    });
+                    app.sync_integrations(playing);
                 }
             }
         }),
@@ -3705,25 +3804,34 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                     })
                     .unwrap_or(false)
             });
-            if let Some(raw) = show_cookie_input_dialog(hwnd, en) {
-                let sess = SessionData::from_raw_cookie_input(&raw);
-                if sess.is_valid() {
-                    if let Err(e) = config::save_session(&sess) {
-                        show_error(hwnd, &e);
-                    } else {
-                        APP.with(|a| {
-                            if let Ok(mut b) = a.try_borrow_mut() {
-                                if let Some(app) = b.as_mut() {
-                                    app.vk_client = Some(Arc::new(VkClient::new(&sess)));
-                                    app.session = Some(sess);
-                                    app.start_load_all(true);
-                                }
-                            }
-                        });
-                    }
+            let apply_session = |sess: SessionData| {
+                if let Err(e) = config::save_session(&sess) {
+                    show_error(hwnd, &e);
                 } else {
-                    show_error(hwnd, i18n::tr(en).bad_cookie_err);
+                    APP.with(|a| {
+                        if let Ok(mut b) = a.try_borrow_mut() {
+                            if let Some(app) = b.as_mut() {
+                                app.vk_client = Some(Arc::new(VkClient::new(&sess)));
+                                app.session = Some(sess);
+                                app.start_load_all(true);
+                            }
+                        }
+                    });
                 }
+            };
+            match qr_dialog::show_qr_login_dialog(hwnd, en) {
+                qr_dialog::QrDialogOutcome::Session(sess) => apply_session(sess),
+                qr_dialog::QrDialogOutcome::UseCookies => {
+                    if let Some(raw) = show_cookie_input_dialog(hwnd, en) {
+                        let sess = SessionData::from_raw_cookie_input(&raw);
+                        if sess.is_valid() {
+                            apply_session(sess);
+                        } else {
+                            show_error(hwnd, i18n::tr(en).bad_cookie_err);
+                        }
+                    }
+                }
+                qr_dialog::QrDialogOutcome::Cancelled => {}
             }
         }
         ID_BTN_REFRESH => APP.with(|a| {

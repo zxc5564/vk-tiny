@@ -1,0 +1,561 @@
+//! Pure Win32 GDI QR login dialog (no WebView2, no browser, zero PNG/image deps).
+//! Uses `qrcodegen` (~15 KB) to draw crisp black-on-white modules via `FillRect`.
+
+use super::{set_text, to_wide, THEME};
+use crate::config::SessionData;
+use crate::vk_qr::{self, QrChallenge, QrPollState};
+use qrcodegen::{QrCode, QrCodeEcc};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, SetBkMode,
+    SetTextColor, SetBkColor, HDC, OPAQUE, PAINTSTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::SetWindowTheme;
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetMessageW, GetWindowRect, IsDialogMessageW, IsWindow, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, TranslateMessage,
+    BS_PUSHBUTTON, CW_USEDEFAULT, HMENU, IDC_ARROW, MSG, WINDOW_STYLE, WM_APP, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT,
+    WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+};
+
+const ID_QR_CANVAS: usize = 501;
+const ID_QR_STATUS: usize = 502;
+const ID_QR_BTN_REFRESH: usize = 503;
+const ID_QR_BTN_COOKIES: usize = 504;
+const ID_QR_BTN_CANCEL: usize = 505;
+const WM_QR_EVENT: u32 = WM_APP + 10;
+
+pub enum QrDialogOutcome {
+    Session(SessionData),
+    UseCookies,
+    Cancelled,
+}
+
+enum QrWorkerMsg {
+    Ready(QrChallenge),
+    Status(String),
+    Success(SessionData),
+    Error(String),
+}
+
+struct QrDlgState {
+    outcome: QrDialogOutcome,
+    status_hwnd: HWND,
+    canvas_hwnd: HWND,
+    modules: Option<(usize, Vec<bool>)>,
+    inbox: Arc<Mutex<Option<QrWorkerMsg>>>,
+    stop: Arc<AtomicBool>,
+    english: bool,
+}
+
+thread_local! {
+    static QR_STATE: RefCell<Option<QrDlgState>> = const { RefCell::new(None) };
+}
+
+fn encode_qr(url: &str) -> Option<(usize, Vec<bool>)> {
+    let qr = QrCode::encode_text(url, QrCodeEcc::Medium).ok()?;
+    let sz = qr.size() as usize;
+    let mut mods = Vec::with_capacity(sz * sz);
+    for y in 0..sz {
+        for x in 0..sz {
+            mods.push(qr.get_module(x as i32, y as i32));
+        }
+    }
+    Some((sz, mods))
+}
+
+fn spawn_qr_worker(hwnd: HWND, english: bool) -> (Arc<Mutex<Option<QrWorkerMsg>>>, Arc<AtomicBool>) {
+    let inbox = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+    let inbox_w = inbox.clone();
+    let stop_w = stop.clone();
+    let hwnd_raw = hwnd.0 as isize;
+
+    let send = move |msg: QrWorkerMsg| {
+        if let Ok(mut slot) = inbox_w.lock() {
+            *slot = Some(msg);
+        }
+        unsafe {
+            let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_QR_EVENT, WPARAM(0), LPARAM(0));
+        }
+    };
+
+    thread::spawn(move || {
+        while !stop_w.load(Ordering::Relaxed) {
+            send(QrWorkerMsg::Status(
+                if english {
+                    "Requesting QR code from VK...".into()
+                } else {
+                    "Запрашиваю QR-код у VK...".into()
+                },
+            ));
+            let ch = match vk_qr::start_qr_session() {
+                Ok(c) => c,
+                Err(e) => {
+                    send(QrWorkerMsg::Error(e));
+                    return;
+                }
+            };
+            if stop_w.load(Ordering::Relaxed) {
+                return;
+            }
+            send(QrWorkerMsg::Ready(ch.clone()));
+
+            let mut scanned_shown = false;
+            loop {
+                for _ in 0..15 {
+                    if stop_w.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                match vk_qr::poll_qr_status(&ch) {
+                    QrPollState::Waiting => {}
+                    QrPollState::Scanned => {
+                        if !scanned_shown {
+                            scanned_shown = true;
+                            send(QrWorkerMsg::Status(
+                                if english {
+                                    "Scanned — confirm login in the VK app".into()
+                                } else {
+                                    "Отсканировано — подтвердите вход в приложении VK".into()
+                                },
+                            ));
+                        }
+                    }
+                    QrPollState::Confirmed {
+                        access_token,
+                        user_id,
+                    } => {
+                        send(QrWorkerMsg::Status(
+                            if english {
+                                "Verifying VK Music access...".into()
+                            } else {
+                                "Проверяю доступ к музыке...".into()
+                            },
+                        ));
+                        match vk_qr::finalize_token_session(access_token, user_id) {
+                            Ok(sess) => {
+                                send(QrWorkerMsg::Success(sess));
+                                return;
+                            }
+                            Err(e) => {
+                                send(QrWorkerMsg::Error(e));
+                                return;
+                            }
+                        }
+                    }
+                    QrPollState::Expired => {
+                        // Automatically regenerate a fresh QR code right inside the window!
+                        break;
+                    }
+                    QrPollState::Declined => {
+                        send(QrWorkerMsg::Error(
+                            if english {
+                                "Login declined on phone. Click Refresh QR.".into()
+                            } else {
+                                "Вход отклонён на телефоне. Нажмите «Обновить QR».".into()
+                            },
+                        ));
+                        return;
+                    }
+                    QrPollState::Error(e) => {
+                        send(QrWorkerMsg::Error(e));
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    (inbox, stop)
+}
+
+pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
+    let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
+    let cls = w!("VkTinyQrLoginDlg");
+    let canvas_cls = w!("VkTinyQrCanvas");
+    let theme = THEME.with(|t| t.get());
+
+    unsafe {
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(qr_dlg_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: theme.brush_bg,
+            lpszClassName: cls,
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(qr_canvas_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: theme.brush_bg,
+            lpszClassName: canvas_cls,
+            ..Default::default()
+        });
+
+        let dlg_w = 390;
+        let dlg_h = 468;
+        let mut orc = RECT::default();
+        let (dx, dy) = if GetWindowRect(owner, &mut orc).is_ok() {
+            (
+                orc.left + ((orc.right - orc.left - dlg_w) / 2).max(0),
+                orc.top + ((orc.bottom - orc.top - dlg_h) / 2).max(0),
+            )
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        };
+
+        let title = to_wide(if english {
+            "Sign in with VK QR"
+        } else {
+            "Вход в VK по QR-коду"
+        });
+        let Ok(dlg) = CreateWindowExW(
+            Default::default(),
+            cls,
+            PCWSTR(title.as_ptr()),
+            WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            dx,
+            dy,
+            dlg_w,
+            dlg_h,
+            Some(owner),
+            None,
+            Some(hinst),
+            None,
+        ) else {
+            return QrDialogOutcome::UseCookies;
+        };
+
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            dlg,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as _,
+            std::mem::size_of::<i32>() as u32,
+        );
+
+        let mut cli = RECT::default();
+        let _ = GetClientRect(dlg, &mut cli);
+        let cw = (cli.right - cli.left).max(340);
+        let ch = (cli.bottom - cli.top).max(360);
+
+        let qr_box = 264;
+        let qr_x = (cw - qr_box) / 2;
+        let qr_y = 18;
+        let canvas = CreateWindowExW(
+            Default::default(),
+            canvas_cls,
+            w!(""),
+            WS_CHILD | WS_VISIBLE,
+            qr_x,
+            qr_y,
+            qr_box,
+            qr_box,
+            Some(dlg),
+            Some(HMENU(ID_QR_CANVAS as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        let status_txt = to_wide(if english {
+            "Scan this QR code with the VK app"
+        } else {
+            "Отсканируйте QR-код в приложении VK"
+        });
+        let status = CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            PCWSTR(status_txt.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(0x0001 /* SS_CENTER */),
+            16,
+            qr_y + qr_box + 12,
+            cw - 32,
+            72,
+            Some(dlg),
+            Some(HMENU(ID_QR_STATUS as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        let btn_y = ch - 44;
+        let btn_h = 30;
+        let pad = 14;
+        let w_ref = to_wide(if english { "Refresh QR" } else { "Обновить QR" });
+        let w_cook = to_wide(if english { "No phone" } else { "Нет телефона" });
+        let w_can = to_wide(if english { "Cancel" } else { "Отмена" });
+
+        let b_ref = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            PCWSTR(w_ref.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            pad,
+            btn_y,
+            116,
+            btn_h,
+            Some(dlg),
+            Some(HMENU(ID_QR_BTN_REFRESH as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        let b_cook = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            PCWSTR(w_cook.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            pad + 124,
+            btn_y,
+            110,
+            btn_h,
+            Some(dlg),
+            Some(HMENU(ID_QR_BTN_COOKIES as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        let b_can = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            PCWSTR(w_can.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            cw - pad - 86,
+            btn_y,
+            86,
+            btn_h,
+            Some(dlg),
+            Some(HMENU(ID_QR_BTN_CANCEL as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        for h in [status, b_ref, b_cook, b_can] {
+            SendMessageW(
+                h,
+                WM_SETFONT,
+                Some(WPARAM(theme.font_normal.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
+        for h in [b_ref, b_cook, b_can] {
+            let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), None);
+        }
+
+        let (inbox, stop) = spawn_qr_worker(dlg, english);
+        QR_STATE.with(|s| {
+            *s.borrow_mut() = Some(QrDlgState {
+                outcome: QrDialogOutcome::Cancelled,
+                status_hwnd: status,
+                canvas_hwnd: canvas,
+                modules: None,
+                inbox,
+                stop,
+                english,
+            });
+        });
+
+        let _ = EnableWindow(owner, false);
+        let mut msg = MSG::default();
+        while IsWindow(Some(dlg)).as_bool() {
+            let gm = GetMessageW(&mut msg, None, 0, 0);
+            if !gm.as_bool() {
+                if msg.message == WM_QUIT {
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
+            if !IsDialogMessageW(dlg, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = EnableWindow(owner, true);
+        let _ = SetForegroundWindow(owner);
+    }
+
+    QR_STATE
+        .with(|s| s.borrow_mut().take())
+        .map(|st| {
+            st.stop.store(true, Ordering::Relaxed);
+            st.outcome
+        })
+        .unwrap_or(QrDialogOutcome::Cancelled)
+}
+
+unsafe extern "system" fn qr_canvas_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc: HDC = BeginPaint(hwnd, &mut ps);
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+
+            let br_white = CreateSolidBrush(COLORREF(0x00FFFFFF));
+            let br_black = CreateSolidBrush(COLORREF(0x00000000));
+            FillRect(hdc, &rc, br_white);
+
+            QR_STATE.with(|s| {
+                if let Some(ref st) = *s.borrow() {
+                    if let Some((sz, ref mods)) = st.modules {
+                        let quiet = 3usize;
+                        let total = sz + quiet * 2;
+                        let cell = (w.min(h) / total as i32).max(2);
+                        let draw_sz = cell * total as i32;
+                        let ox = (w - draw_sz) / 2;
+                        let oy = (h - draw_sz) / 2;
+                        for y in 0..sz {
+                            for x in 0..sz {
+                                if mods[y * sz + x] {
+                                    let mr = RECT {
+                                        left: ox + (x + quiet) as i32 * cell,
+                                        top: oy + (y + quiet) as i32 * cell,
+                                        right: ox + (x + quiet + 1) as i32 * cell,
+                                        bottom: oy + (y + quiet + 1) as i32 * cell,
+                                    };
+                                    FillRect(hdc, &mr, br_black);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+
+            let _ = DeleteObject(br_white.into());
+            let _ = DeleteObject(br_black.into());
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+unsafe extern "system" fn qr_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = HDC(wparam.0 as *mut _);
+            let t = THEME.with(|th| th.get());
+            SetBkMode(hdc, OPAQUE);
+            SetBkColor(hdc, COLORREF(super::theme::CLR_BG));
+            SetTextColor(hdc, COLORREF(super::theme::CLR_TEXT));
+            LRESULT(t.brush_bg.0 as isize)
+        }
+        WM_QR_EVENT => {
+            let msg_opt = QR_STATE.with(|s| {
+                s.borrow()
+                    .as_ref()
+                    .and_then(|st| st.inbox.lock().ok()?.take())
+            });
+            if let Some(ev) = msg_opt {
+                let mut finish = false;
+                let mut canvas_to_paint = HWND::default();
+                QR_STATE.with(|s| {
+                    if let Some(ref mut st) = *s.borrow_mut() {
+                        match ev {
+                            QrWorkerMsg::Ready(ch) => {
+                                st.modules = encode_qr(&ch.auth_url);
+                                canvas_to_paint = st.canvas_hwnd;
+                                set_text(
+                                    st.status_hwnd,
+                                    if st.english {
+                                        "Scan this QR code with the VK app"
+                                    } else {
+                                        "Отсканируйте QR-код в приложении VK"
+                                    },
+                                );
+                            }
+                            QrWorkerMsg::Status(txt) => set_text(st.status_hwnd, &txt),
+                            QrWorkerMsg::Error(err) => set_text(st.status_hwnd, &err),
+                            QrWorkerMsg::Success(sess) => {
+                                st.outcome = QrDialogOutcome::Session(sess);
+                                st.stop.store(true, Ordering::Relaxed);
+                                finish = true;
+                            }
+                        }
+                    }
+                });
+                if !canvas_to_paint.is_invalid() {
+                    let _ = InvalidateRect(Some(canvas_to_paint), None, false);
+                }
+                if finish {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            match id {
+                ID_QR_BTN_REFRESH => {
+                    let en = QR_STATE.with(|s| {
+                        if let Some(ref mut st) = *s.borrow_mut() {
+                            st.stop.store(true, Ordering::Relaxed);
+                            let (inbox, stop) = spawn_qr_worker(hwnd, st.english);
+                            st.inbox = inbox;
+                            st.stop = stop;
+                            return Some(st.english);
+                        }
+                        None
+                    });
+                    let _ = en;
+                }
+                ID_QR_BTN_COOKIES => {
+                    QR_STATE.with(|s| {
+                        if let Some(ref mut st) = *s.borrow_mut() {
+                            st.stop.store(true, Ordering::Relaxed);
+                            st.outcome = QrDialogOutcome::UseCookies;
+                        }
+                    });
+                    let _ = DestroyWindow(hwnd);
+                }
+                ID_QR_BTN_CANCEL => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            QR_STATE.with(|s| {
+                if let Some(ref st) = *s.borrow() {
+                    st.stop.store(true, Ordering::Relaxed);
+                }
+            });
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}

@@ -10,6 +10,7 @@ mod queue;
 mod ui;
 mod vk_api;
 mod vk_decoder;
+mod vk_qr;
 
 fn main() {
     ui::run_main_player();

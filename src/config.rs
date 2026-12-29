@@ -34,6 +34,8 @@ pub struct AppConfig {
     pub col_time_w: i32,
     #[serde(default)]
     pub discord_rpc: bool,
+    #[serde(default)]
+    pub vk_broadcast: bool,
     #[serde(default = "default_true")]
     pub use_windows_accent: bool,
     #[serde(default = "default_true")]
@@ -101,6 +103,7 @@ impl Default for AppConfig {
             col_artist_w: default_col_artist_w(),
             col_time_w: default_col_time_w(),
             discord_rpc: false,
+            vk_broadcast: false,
             use_windows_accent: true,
             show_col_num: true,
             show_col_time: true,
@@ -120,13 +123,24 @@ impl Default for AppConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SessionData {
     pub user_id: i64,
+    #[serde(default)]
+    pub access_token: Option<String>,
     pub cookies: Vec<(String, String)>,
+    #[serde(default)]
+    pub login_cookies: Vec<(String, String)>,
     #[serde(default)]
     pub user_agent: String,
 }
 
 impl SessionData {
     pub fn is_valid(&self) -> bool {
+        if self
+            .access_token
+            .as_deref()
+            .is_some_and(|t| t.len() > 20)
+        {
+            return true;
+        }
         self.cookies.iter().any(|(k, v)| {
             (k == "remixsid" || k == "remixsid6" || k == "remixnsid")
                 && v.len() > 10
@@ -200,7 +214,9 @@ impl SessionData {
                 // Valid curl command but contains no cookies — never parse raw curl text as cookies!
                 return Self {
                     user_id: 0,
+                    access_token: None,
                     cookies: Vec::new(),
+                    login_cookies: Vec::new(),
                     user_agent,
                 };
             }
@@ -233,7 +249,9 @@ impl SessionData {
 
         Self {
             user_id: 0,
+            access_token: None,
             cookies,
+            login_cookies: Vec::new(),
             user_agent,
         }
     }

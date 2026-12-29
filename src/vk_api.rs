@@ -5,7 +5,7 @@ use crate::vk_decoder::decode_audio_url;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use ureq::tls::{TlsConfig, TlsProvider};
@@ -43,7 +43,9 @@ impl Track {
     }
 
     pub fn is_playable(&self) -> bool {
-        self.full_id.matches('_').count() >= 3 || self.initial_url.is_some()
+        self.full_id.starts_with("api:")
+            || self.full_id.matches('_').count() >= 3
+            || self.initial_url.is_some()
     }
 }
 
@@ -158,11 +160,15 @@ fn decode_cp1251(bytes: &[u8]) -> String {
 
 pub struct VkClient {
     agent: ureq::Agent,
+    access_token: Option<String>,
     cookie_header: String,
     user_agent: String,
     user_id: AtomicI64,
     preferred_reload: AtomicUsize,
+    broadcast_seq: AtomicU64,
+    broadcast_lock: Mutex<()>,
     url_cache: Mutex<HashMap<(i64, i64), (String, Instant)>>,
+    track_code_cache: Mutex<HashMap<(i64, i64), Box<str>>>,
 }
 
 pub struct SyncResult {
@@ -180,12 +186,112 @@ impl VkClient {
         };
         Self {
             agent: build_http_agent(20, true),
+            access_token: session
+                .access_token
+                .as_deref()
+                .filter(|t| t.len() > 20)
+                .map(String::from),
             cookie_header: session.cookie_header(),
             user_agent: ua,
             user_id: AtomicI64::new(session.user_id),
             preferred_reload: AtomicUsize::new(0),
+            broadcast_seq: AtomicU64::new(0),
+            broadcast_lock: Mutex::new(()),
             url_cache: Mutex::new(HashMap::new()),
+            track_code_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Calls `https://api.vk.ru/method/{method}` using the QR-obtained `access_token`.
+    fn call_api(&self, method: &str, params: &[(&str, &str)]) -> Result<Value, String> {
+        let Some(ref token) = self.access_token else {
+            return Err("No access_token".into());
+        };
+        let url = format!("https://api.vk.ru/method/{method}");
+        let mut form: Vec<(&str, &str)> = Vec::with_capacity(params.len() + 2);
+        form.extend_from_slice(params);
+        form.push(("v", "5.207"));
+        form.push(("access_token", token.as_str()));
+
+        let resp = self
+            .agent
+            .post(&url)
+            .header("User-Agent", &self.user_agent)
+            .send_form(form)
+            .map_err(|e| format!("VK API {method}: {e}"))?;
+        let text = read_vk_body_text(resp)?;
+        let val: Value =
+            serde_json::from_str(&text).map_err(|e| format!("VK API {method} JSON: {e}"))?;
+        if let Some(err_code) = val.pointer("/error/error_code").and_then(|v| v.as_i64()) {
+            if err_code == 5 || err_code == 4 || err_code == 1114 || err_code == 1116 {
+                return Err(AUTH_EXPIRED_ERR.to_string());
+            }
+            let msg = val
+                .pointer("/error/error_msg")
+                .and_then(|v| v.as_str())
+                .unwrap_or("API error");
+            return Err(format!("VK API ({err_code}): {msg}"));
+        }
+        val.get("response")
+            .cloned()
+            .ok_or_else(|| format!("VK API {method}: empty response"))
+    }
+
+    fn parse_api_track(&self, item: &Value) -> Option<Track> {
+        let id = item.get("id")?.as_i64()?;
+        let owner_id = item.get("owner_id")?.as_i64()?;
+        let duration = item.get("duration").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let title = item
+            .get("title")
+            .and_then(|v| v.as_str())
+            .map(clean_html_text)
+            .unwrap_or_default();
+        let artist = item
+            .get("artist")
+            .and_then(|v| v.as_str())
+            .map(clean_html_text)
+            .unwrap_or_default();
+        let access_key = item
+            .get("access_key")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let full_id = if !access_key.is_empty() {
+            format!("api:{owner_id}_{id}_{access_key}")
+        } else {
+            format!("api:{owner_id}_{id}")
+        };
+        let cover_url = item
+            .pointer("/album/thumb/photo_135")
+            .or_else(|| item.pointer("/album/thumb/photo_270"))
+            .or_else(|| item.pointer("/album/thumb/photo_68"))
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .map(|u| u.into());
+        let tc_opt = item
+            .get("track_code")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty());
+        if let Some(tc) = tc_opt {
+            self.put_track_code(owner_id, id, tc);
+        }
+        let url_opt = item
+            .get("url")
+            .and_then(|v| v.as_str())
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"));
+        if let Some(u) = url_opt {
+            self.put_cached_url(owner_id, id, u.to_string());
+        }
+        Some(Track {
+            id,
+            owner_id,
+            duration,
+            title: title.into(),
+            artist: artist.into(),
+            full_id: full_id.into(),
+            add_hash: None,
+            cover_url,
+            initial_url: None,
+        })
     }
 
     pub fn user_id(&self) -> i64 {
@@ -205,6 +311,16 @@ impl VkClient {
         let cur = self.user_id();
         if cur > 0 {
             return Ok(cur);
+        }
+        if self.access_token.is_some() {
+            let resp = self.call_api("users.get", &[])?;
+            if let Some(id) = resp.pointer("/0/id").and_then(|v| v.as_i64()) {
+                if id > 0 {
+                    self.user_id.store(id, Ordering::Relaxed);
+                    return Ok(id);
+                }
+            }
+            return Err(AUTH_EXPIRED_ERR.to_string());
         }
 
         let mut diag = Vec::new();
@@ -282,6 +398,48 @@ impl VkClient {
             title: "Вся музыка".into(),
             is_mix: false,
         }];
+        if self.access_token.is_some() {
+            let uid_s = uid.to_string();
+            if let Ok(resp) = self.call_api(
+                "audio.getPlaylists",
+                &[("owner_id", uid_s.as_str()), ("count", "100")],
+            ) {
+                if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
+                    for it in items {
+                        let (Some(id), Some(owner_id)) = (
+                            it.get("id").and_then(|v| v.as_i64()),
+                            it.get("owner_id").and_then(|v| v.as_i64()),
+                        ) else {
+                            continue;
+                        };
+                        let title = it
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(clean_html_text)
+                            .unwrap_or_else(|| "Плейлист".into());
+                        let access_key = it
+                            .get("access_key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        playlists.push(Playlist {
+                            id,
+                            owner_id,
+                            access_hash: access_key.into(),
+                            title: title.into(),
+                            is_mix: false,
+                        });
+                    }
+                }
+            }
+            playlists.push(Playlist {
+                id: -2,
+                owner_id: uid,
+                access_hash: "recoms".into(),
+                title: "Для вас".into(),
+                is_mix: true,
+            });
+            return Ok(playlists);
+        }
         let mut seen: HashSet<(i64, i64)> = HashSet::from([(uid, -1), (uid, -2)]);
         let uid_s = uid.to_string();
 
@@ -473,6 +631,72 @@ impl VkClient {
             uid
         };
 
+        if self.access_token.is_some() {
+            let mut out = Vec::new();
+            let mut seen: HashSet<(i64, i64)> = HashSet::new();
+            if playlist.id == -2 {
+                let uid_s = uid.to_string();
+                let resp = self.call_api(
+                    "audio.getRecommendations",
+                    &[("user_id", uid_s.as_str()), ("count", "100")],
+                )?;
+                if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
+                    for it in items {
+                        if let Some(t) = self.parse_api_track(it) {
+                            if seen.insert((t.owner_id, t.id)) {
+                                out.push(t);
+                            }
+                        }
+                    }
+                }
+                on_progress(out.len());
+                return Ok(out);
+            }
+            let oid_s = owner_id.to_string();
+            let pid_s = playlist.id.to_string();
+            let mut offset = 0usize;
+            for _ in 0..40 {
+                let off_s = offset.to_string();
+                let mut params = vec![
+                    ("owner_id", oid_s.as_str()),
+                    ("count", "500"),
+                    ("offset", off_s.as_str()),
+                ];
+                if playlist.id > 0 {
+                    params.push(("album_id", pid_s.as_str()));
+                    if !playlist.access_hash.is_empty() {
+                        params.push(("access_key", playlist.access_hash.as_ref()));
+                    }
+                }
+                let resp = self.call_api("audio.get", &params)?;
+                let Some(items) = resp.get("items").and_then(|v| v.as_array()) else {
+                    break;
+                };
+                if items.is_empty() {
+                    break;
+                }
+                let total = resp
+                    .get("count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let mut added = 0usize;
+                for it in items {
+                    if let Some(t) = self.parse_api_track(it) {
+                        if seen.insert((t.owner_id, t.id)) {
+                            out.push(t);
+                            added += 1;
+                        }
+                    }
+                }
+                offset += items.len();
+                on_progress(out.len());
+                if added == 0 || (total > 0 && offset >= total) || items.len() < 100 {
+                    break;
+                }
+            }
+            return Ok(out);
+        }
+
         // Special virtual playlist id == -2: direct VK personal recommendations mix!
         if playlist.id == -2 {
             return self.load_recoms_tracks(uid, &mut on_progress);
@@ -565,6 +789,24 @@ impl VkClient {
         if q.is_empty() {
             return Ok(Vec::new());
         }
+        if self.access_token.is_some() {
+            let resp = self.call_api(
+                "audio.search",
+                &[("q", q), ("count", "100"), ("auto_complete", "1"), ("sort", "2")],
+            )?;
+            let mut out = Vec::new();
+            let mut seen: HashSet<(i64, i64)> = HashSet::new();
+            if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
+                for it in items {
+                    if let Some(t) = self.parse_api_track(it) {
+                        if seen.insert((t.owner_id, t.id)) {
+                            out.push(t);
+                        }
+                    }
+                }
+            }
+            return Ok(out);
+        }
         let uid = self.ensure_user_id()?;
         let uid_s = uid.to_string();
         let mut tracks = Vec::new();
@@ -627,6 +869,16 @@ impl VkClient {
     /// Adds a track to the user's "Моя музыка" library.
     pub fn add_track(&self, track: &Track) -> Result<(i64, i64), String> {
         let uid = self.ensure_user_id()?;
+        if self.access_token.is_some() {
+            let oid_s = track.owner_id.to_string();
+            let aid_s = track.id.to_string();
+            let resp = self.call_api(
+                "audio.add",
+                &[("owner_id", oid_s.as_str()), ("audio_id", aid_s.as_str())],
+            )?;
+            let new_id = resp.as_i64().unwrap_or(track.id);
+            return Ok((uid, new_id));
+        }
         let hash = track
             .add_hash
             .as_deref()
@@ -681,9 +933,136 @@ impl VkClient {
         Err("Не удалось добавить трек в Мою музыку.".into())
     }
 
+    /// Sets or clears the user's VK audio status broadcast synchronously (invalidating older queued updates).
+    pub fn set_broadcast(&self, track: Option<(i64, i64)>) -> Result<(), String> {
+        let seq = self.broadcast_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.set_broadcast_seq(track, seq)
+    }
+
+    /// Reserves a monotonic sequence ID for async broadcast updates so rapid track switches
+    /// can NEVER finish out of order and wipe out the newer track's VK status!
+    pub fn next_broadcast_seq(&self) -> u64 {
+        self.broadcast_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn set_broadcast_seq(&self, track: Option<(i64, i64)>, seq: u64) -> Result<(), String> {
+        if self.access_token.is_none() {
+            return Ok(());
+        }
+        let _guard = self.broadcast_lock.lock().ok();
+        if self.broadcast_seq.load(Ordering::SeqCst) != seq {
+            return Ok(());
+        }
+        let mut last_err = String::new();
+        for attempt in 0..3 {
+            if self.broadcast_seq.load(Ordering::SeqCst) != seq {
+                return Ok(());
+            }
+            let res = match track {
+                Some((oid, aid)) => {
+                    let id_s = format!("{oid}_{aid}");
+                    self.call_api("audio.setBroadcast", &[("audio", id_s.as_str())])
+                }
+                None => self.call_api("audio.setBroadcast", &[]),
+            };
+            match res {
+                Ok(_) => return Ok(()),
+                Err(e) if e == AUTH_EXPIRED_ERR => return Err(e),
+                Err(e) => last_err = e,
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        }
+        Err(last_err)
+    }
+
+    /// Sends VK Web's real `statEvents.addWebLegacy` (`audio_sts`) telemetry event
+    /// using the track's `track_code` (from `audio.get` / `audio.getById`).
+    pub fn send_audio_sts_event(
+        &self,
+        owner_id: i64,
+        audio_id: i64,
+        listened_sec: u32,
+        finished: bool,
+    ) {
+        if self.access_token.is_none() {
+            return;
+        }
+        let tc = self
+            .track_code_cache
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(owner_id, audio_id)).cloned())
+            .unwrap_or_default();
+        if tc.is_empty() {
+            return;
+        }
+        let host = self
+            .get_cached_url(owner_id, audio_id)
+            .and_then(|u| {
+                let no_scheme = u
+                    .strip_prefix("https://")
+                    .or_else(|| u.strip_prefix("http://"))?;
+                no_scheme.split('/').next().map(String::from)
+            })
+            .unwrap_or_default();
+        let src_kind = if self
+            .get_cached_url(owner_id, audio_id)
+            .is_some_and(|u| u.contains(".m3u8"))
+        {
+            "DASH"
+        } else {
+            "MUSIC_SOURCE_MP3"
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let rand_id = ((now as u32).wrapping_mul(1_664_525).wrapping_add(audio_id as u32))
+            & 0x7FFF_FFFF;
+        let (ev_a, ev_b, fin_flag) = if finished {
+            (2, 8, 1)
+        } else {
+            (1, 7, 0)
+        };
+        let full = format!("{owner_id}_{audio_id}");
+        let events = format!(
+            r#"[[{now},"audio_sts",{ev_a},{ev_b},1,"{full}","{tc}",3,"","playlist",56,{listened_sec},{fin_flag},0,{listened_sec},"",0,"",null,null,null,null,"{host}","{src_kind}"]]"#
+        );
+        let rand_s = rand_id.to_string();
+        let _ = self.call_api(
+            "statEvents.addWebLegacy",
+            &[
+                ("client_id", "6287487"),
+                ("vk_platform", "web2"),
+                ("random_id", rand_s.as_str()),
+                ("events", events.as_str()),
+            ],
+        );
+    }
+
+    fn put_track_code(&self, owner_id: i64, id: i64, tc: &str) {
+        if let Ok(mut m) = self.track_code_cache.lock() {
+            if m.len() >= 128 {
+                m.clear();
+            }
+            m.insert((owner_id, id), tc.into());
+        }
+    }
+
     /// Removes a track from the user's "Моя музыка" library.
     pub fn delete_track(&self, track: &Track) -> Result<(), String> {
         let uid = self.ensure_user_id()?;
+        if self.access_token.is_some() {
+            let oid_s = track.owner_id.to_string();
+            let aid_s = track.id.to_string();
+            let _ = self.call_api(
+                "audio.delete",
+                &[("owner_id", oid_s.as_str()), ("audio_id", aid_s.as_str())],
+            )?;
+            return Ok(());
+        }
         let hash = track
             .action_hash()
             .ok_or_else(|| "Нет hash для удаления трека.".to_string())?;
@@ -853,6 +1232,61 @@ impl VkClient {
         } else {
             uid
         };
+
+        if self.access_token.is_some() && playlist.id != -2 {
+            let mut existing_pos: HashMap<(i64, i64), usize> =
+                HashMap::with_capacity(existing.len());
+            for (i, t) in existing.iter().enumerate() {
+                existing_pos.insert((t.owner_id, t.id), i);
+            }
+            let oid_s = owner_id.to_string();
+            let pid_s = playlist.id.to_string();
+            let mut params = vec![
+                ("owner_id", oid_s.as_str()),
+                ("count", "100"),
+                ("offset", "0"),
+            ];
+            if playlist.id > 0 {
+                params.push(("album_id", pid_s.as_str()));
+                if !playlist.access_hash.is_empty() {
+                    params.push(("access_key", playlist.access_hash.as_ref()));
+                }
+            }
+            let resp = self.call_api("audio.get", &params)?;
+            let Some(items) = resp.get("items").and_then(|v| v.as_array()) else {
+                return Ok(SyncResult {
+                    tracks: existing.to_vec(),
+                    added_count: 0,
+                    changed: false,
+                });
+            };
+            let mut new_tracks = Vec::new();
+            let mut new_seen = HashSet::new();
+            for it in items {
+                if let Some(t) = self.parse_api_track(it) {
+                    if !existing_pos.contains_key(&(t.owner_id, t.id))
+                        && new_seen.insert((t.owner_id, t.id))
+                    {
+                        new_tracks.push(t);
+                    }
+                }
+            }
+            if new_tracks.is_empty() {
+                return Ok(SyncResult {
+                    tracks: existing.to_vec(),
+                    added_count: 0,
+                    changed: false,
+                });
+            }
+            let added_count = new_tracks.len();
+            let mut merged = new_tracks;
+            merged.extend_from_slice(existing);
+            return Ok(SyncResult {
+                tracks: merged,
+                added_count,
+                changed: true,
+            });
+        }
 
         let mut existing_pos: HashMap<(i64, i64), usize> = HashMap::with_capacity(existing.len());
         for (i, t) in existing.iter().enumerate() {
@@ -1127,6 +1561,30 @@ impl VkClient {
         }
         if let Some(cached) = self.get_cached_url(track.owner_id, track.id) {
             return Ok(cached);
+        }
+        if self.access_token.is_some() {
+            let aid = track
+                .full_id
+                .strip_prefix("api:")
+                .map(String::from)
+                .unwrap_or_else(|| format!("{}_{}", track.owner_id, track.id));
+            let resp = self.call_api("audio.getById", &[("audios", aid.as_str())])?;
+            if let Some(tc) = resp
+                .pointer("/0/track_code")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                self.put_track_code(track.owner_id, track.id, tc);
+            }
+            if let Some(url) = resp
+                .pointer("/0/url")
+                .and_then(|v| v.as_str())
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            {
+                self.put_cached_url(track.owner_id, track.id, url.to_string());
+                return Ok(url.to_string());
+            }
+            return Err("Трек недоступен в VK".into());
         }
         let uid = self.ensure_user_id().unwrap_or_else(|_| self.user_id());
 

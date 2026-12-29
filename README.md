@@ -27,16 +27,14 @@
 - **Поиск:** одновременно ищет по вашей библиотеке и по всему ВК; для очереди свой фильтр (в узком режиме переносится в верхнюю строку).
 - **Очередь:** история прослушанного, добавление и удаление по ПКМ (повторы сохраняются), drag-and-drop перестановка, перемешивание (Fisher–Yates) и повтор.
 - **Интеграция с Windows:** кнопки управления в превью панели задач (`ITaskbarList3`), глобальные медиа-клавиши, акцент цвета темы Windows (переключаемый), бегущая строка для длинных названий, сворачивание в трей, режим «Поверх всех окон».
-- **Настройки (⚙):** Discord Rich Presence (через named pipe, без лишних библиотек), русский и английский интерфейс, запоминание размера окна, восстановление последнего трека и позиции, проверка обновлений на GitHub по запросу.
+- **Вход и настройки (⚙):** встроенный вход по QR-коду (без браузера и WebView2, сессия не слетает при смене IP), трансляция в статус VK, Discord Rich Presence (через named pipe, без лишних библиотек), русский и английский интерфейс, запоминание размера окна, восстановление последнего трека и позиции, проверка обновлений на GitHub по запросу.
 
 ## Вход в аккаунт
 
-1. Откройте [vk.ru](https://vk.ru) в браузере → `F12` → **Network**.
-2. Фильтр **Doc** → `F5` (останется 1 строка).
-3. **ПКМ → Copy → Copy as cURL** (`bash` или `cmd`).
-4. Вставьте в окно входа и нажмите **«Войти»**.
+1. Нажмите **⚙ → Войти / QR-код**.
+2. Отсканируйте QR-код приложением VK на телефоне и подтвердите вход.
 
-Сессия шифруется средствами **Windows DPAPI** и хранится локально в `%LOCALAPPDATA%\VkMusicLite\session.dat`. Никаких серверов автора и телеметрии — все запросы идут напрямую в VK.
+Полученный `access_token` шифруется средствами **Windows DPAPI** и хранится локально в `%LOCALAPPDATA%\VkMusicLite\session.dat`. В отличие от браузерных кук, токен не привязан к IP — не слетает при перезагрузке роутера, смене провайдера или VPN. Если телефона под рукой нет, в окне входа есть запасная кнопка **«Нет телефона»** (вход по кукам `Copy as cURL` из `F12 → Network → Doc → F5`). Никаких серверов автора и телеметрии — все запросы идут напрямую в VK.
 
 ## Скачать
 
@@ -58,7 +56,7 @@ cargo build --release
 **VK Tiny** is a lightweight, open-source native **VK Music desktop player for Windows** (minimal VK audio client) written in pure Rust (Win32 GDI + WASAPI + Windows WIC, no Electron or WebView2). Built as a fast, low-RAM alternative to running VK Music in a browser tab.
 
 - **~2 MB RAM idle**, **~7–12 MB streaming**, **~0% idle CPU**, **~1.9 MB standalone `.exe`**, zero audio disk cache.
-- Direct MP3 & HLS `.m3u8` (AES-128-CBC), next-track prefetch, `48×48` album covers, incremental playlist cache, VK algorithmic mixes, split local + global VK search, queue with history & drag-and-drop, add/delete library tracks, MP3 export, taskbar thumbnail controls, Windows accent color, scrolling title, Discord Rich Presence, session & window-size restore, RU/EN interface, on-demand update check, system tray, and global media keys.
+- Direct MP3 & HLS `.m3u8` (AES-128-CBC), next-track prefetch, `48×48` album covers, native in-window QR login (no WebView2, IP-independent token stored with Windows DPAPI, optional F12 cookie fallback), VK status broadcast & play events, incremental playlist cache, VK algorithmic mixes, split local + global VK search, queue with history & drag-and-drop, add/delete library tracks, MP3 export, taskbar thumbnail controls, Windows accent color, scrolling title, Discord Rich Presence, session & window-size restore, RU/EN interface, on-demand update check, system tray, and global media keys.
 
 ## Лицензия
 
