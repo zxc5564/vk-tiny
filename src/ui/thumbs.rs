@@ -16,11 +16,13 @@ use windows::Win32::Graphics::Gdi::{
     HPEN, TRANSPARENT,
 };
 
-/// On-screen size drawn inside 40px list/queue rows (supersampled from 48x48 source bitmap!).
+/// On-screen size drawn inside 40px list/queue rows.
 pub const THUMB_SIZE: i32 = 32;
 pub const SRC_THUMB_SIZE: i32 = cover::THUMB_PX as i32;
-const MAX_RAM_THUMBS: usize = 192; // 192 * 9 KB = ~1.7 MB max in RAM!
+const MAX_RAM_THUMBS: usize = 192; // default LRU cap (~1.7 MB max in RAM)
+const MAX_ALL_RAM_BITMAPS: usize = 4_000; // hard safety cap well under Windows 10,000 GDI limit
 const MAX_MISSING: usize = 512;
+const MAX_DISK_MISS: usize = 1_024;
 const WORKER_COUNT: usize = 3;
 
 #[repr(C)]
@@ -48,12 +50,21 @@ extern "system" {
     ) -> i32;
 }
 
+/// Content-hash deduplicated thumbnail RAM cache:
+/// tracks sharing the same album cover share ONE `HBITMAP` (halves RAM & GDI handles!).
 struct ThumbRamCache {
-    entries: HashMap<(i64, i64), (HBITMAP, u64)>,
+    /// `(owner_id, track_id) -> (content_hash, last_used_tick)`
+    entries: HashMap<(i64, i64), (u64, u64)>,
+    /// `content_hash -> (HBITMAP, src_px, ref_count)`
+    bitmaps: HashMap<u64, (HBITMAP, i32, usize)>,
     missing: HashSet<(i64, i64)>,
     missing_order: VecDeque<(i64, i64)>,
+    /// Tracks known to NOT have a `.raw` file on disk yet (prevents NTFS stats on every paint).
+    disk_miss: HashSet<(i64, i64)>,
     in_flight: HashSet<(i64, i64)>,
+    ram_mode_all: bool,
     clock: u64,
+    total_bytes: usize,
     mem_dc: HDC,
 }
 
@@ -61,11 +72,124 @@ impl Default for ThumbRamCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            bitmaps: HashMap::new(),
             missing: HashSet::new(),
             missing_order: VecDeque::new(),
+            disk_miss: HashSet::new(),
             in_flight: HashSet::new(),
+            ram_mode_all: false,
             clock: 0,
+            total_bytes: 0,
             mem_dc: HDC::default(),
+        }
+    }
+}
+
+impl ThumbRamCache {
+    fn insert_hash_entry(&mut self, key: (i64, i64), hash: u64) {
+        self.clock = self.clock.wrapping_add(1);
+        let now = self.clock;
+        if let Some((old_h, _)) = self.entries.insert(key, (hash, now)) {
+            if old_h != hash {
+                self.dec_ref(old_h);
+            } else {
+                return;
+            }
+        }
+        if let Some(slot) = self.bitmaps.get_mut(&hash) {
+            slot.2 += 1;
+        }
+    }
+
+    fn dec_ref(&mut self, hash: u64) {
+        let remove = if let Some(slot) = self.bitmaps.get_mut(&hash) {
+            slot.2 = slot.2.saturating_sub(1);
+            slot.2 == 0
+        } else {
+            false
+        };
+        if remove {
+            if let Some((bmp, px, _)) = self.bitmaps.remove(&hash) {
+                self.total_bytes = self.total_bytes.saturating_sub((px * px * 4) as usize);
+                unsafe {
+                    let _ = DeleteObject(bmp.into());
+                }
+            }
+        }
+    }
+
+    fn insert_raw_bgra(&mut self, key: (i64, i64), bytes: &[u8]) -> bool {
+        let hash = cover::fnv1a64(bytes);
+        if self.bitmaps.contains_key(&hash) {
+            self.insert_hash_entry(key, hash);
+            self.evict_if_needed();
+            return true;
+        }
+        if self.ram_mode_all && self.bitmaps.len() >= MAX_ALL_RAM_BITMAPS {
+            return false;
+        }
+        // Store 32x32 in "all covers in RAM" mode (2.25× smaller!), 48x48 in LRU mode (supersampled).
+        let (hbmp, src_px) = if self.ram_mode_all {
+            let Some(small) = cover::downscale_48_to_32(bytes) else {
+                return false;
+            };
+            let Some(raw) = cover::create_dib_hbitmap(&small, cover::LIST_RAM_PX) else {
+                return false;
+            };
+            (HBITMAP(raw as *mut _), cover::LIST_RAM_PX as i32)
+        } else {
+            let Some(raw) = cover::create_thumb_hbitmap(bytes) else {
+                return false;
+            };
+            (HBITMAP(raw as *mut _), SRC_THUMB_SIZE)
+        };
+        self.bitmaps.insert(hash, (hbmp, src_px, 0));
+        self.total_bytes += (src_px * src_px * 4) as usize;
+        self.insert_hash_entry(key, hash);
+        self.evict_if_needed();
+        true
+    }
+
+    fn insert_preloaded_32(&mut self, key: (i64, i64), hash: u64, small_32: Option<&[u8]>) -> bool {
+        self.disk_miss.remove(&key);
+        self.missing.remove(&key);
+        if self.bitmaps.contains_key(&hash) {
+            self.insert_hash_entry(key, hash);
+            return true;
+        }
+        let Some(bytes) = small_32 else {
+            return false;
+        };
+        if self.bitmaps.len() >= MAX_ALL_RAM_BITMAPS {
+            return false;
+        }
+        let Some(raw) = cover::create_dib_hbitmap(bytes, cover::LIST_RAM_PX) else {
+            return false;
+        };
+        let px = cover::LIST_RAM_PX as i32;
+        self.bitmaps.insert(hash, (HBITMAP(raw as *mut _), px, 0));
+        self.total_bytes += (px * px * 4) as usize;
+        self.insert_hash_entry(key, hash);
+        true
+    }
+
+    fn evict_if_needed(&mut self) {
+        if self.ram_mode_all {
+            return;
+        }
+        while self.entries.len() > MAX_RAM_THUMBS {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(&k, _)| k);
+            if let Some(ok) = oldest_key {
+                if let Some((old_h, _)) = self.entries.remove(&ok) {
+                    self.dec_ref(old_h);
+                }
+            } else {
+                break;
+            }
         }
     }
 }
@@ -74,7 +198,33 @@ thread_local! {
     static RAM_CACHE: RefCell<ThumbRamCache> = RefCell::new(ThumbRamCache::default());
 }
 
-/// Inserts a decoded `32x32` premultiplied BGRA thumbnail into the UI-thread LRU cache.
+/// Switches between default low-RAM LRU (`192` covers) and full deduplicated `32x32` RAM preload.
+pub fn set_all_in_ram(enabled: bool) {
+    RAM_CACHE.with(|c| {
+        let mut st = c.borrow_mut();
+        if st.ram_mode_all == enabled {
+            return;
+        }
+        st.ram_mode_all = enabled;
+        if !enabled {
+            st.evict_if_needed();
+        }
+    });
+}
+
+/// Exact pixel memory currently occupied by cached list cover bitmaps (in bytes).
+pub fn ram_cache_bytes() -> usize {
+    RAM_CACHE.with(|c| c.borrow().total_bytes)
+}
+
+/// Clears `disk_miss` hints so covers newly saved by background precache become instantly drawable.
+pub fn clear_disk_miss() {
+    RAM_CACHE.with(|c| {
+        c.borrow_mut().disk_miss.clear();
+    });
+}
+
+/// Inserts a decoded `48x48` premultiplied BGRA thumbnail into the UI-thread cache.
 /// Returns `true` if the entry is now drawable (so caller can invalidate visible rows).
 pub fn insert_loaded(key: (i64, i64), bgra: Option<Box<[u8]>>) -> bool {
     RAM_CACHE.with(|c| {
@@ -94,34 +244,28 @@ pub fn insert_loaded(key: (i64, i64), bgra: Option<Box<[u8]>>) -> bool {
             return false;
         };
         st.missing.remove(&key);
-        let Some(raw) = cover::create_thumb_hbitmap(&bytes) else {
+        st.disk_miss.remove(&key);
+        st.insert_raw_bgra(key, &bytes)
+    })
+}
+
+/// Inserts a batch of pre-deduplicated `32x32` covers from the background RAM preloader.
+pub fn insert_preloaded_batch(items: Vec<((i64, i64), u64, Option<Box<[u8]>>)>) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    RAM_CACHE.with(|c| {
+        let mut st = c.borrow_mut();
+        if !st.ram_mode_all {
             return false;
-        };
-        let hbmp = HBITMAP(raw as *mut _);
-        st.clock = st.clock.wrapping_add(1);
-        let now = st.clock;
-        if let Some((old, _)) = st.entries.insert(key, (hbmp, now)) {
-            unsafe {
-                let _ = DeleteObject(old.into());
+        }
+        let mut any = false;
+        for (key, hash, small) in items {
+            if st.insert_preloaded_32(key, hash, small.as_deref()) {
+                any = true;
             }
         }
-        while st.entries.len() > MAX_RAM_THUMBS {
-            let oldest_key = st
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(&k, _)| k);
-            if let Some(ok) = oldest_key {
-                if let Some((old_bmp, _)) = st.entries.remove(&ok) {
-                    unsafe {
-                        let _ = DeleteObject(old_bmp.into());
-                    }
-                }
-            } else {
-                break;
-            }
-        }
-        true
+        any
     })
 }
 
@@ -146,6 +290,7 @@ pub fn clear_missing() {
         let mut st = c.borrow_mut();
         st.missing.clear();
         st.missing_order.clear();
+        st.disk_miss.clear();
     });
 }
 
@@ -154,11 +299,10 @@ pub fn remove_from_ram_cache(key: (i64, i64)) {
         let mut st = c.borrow_mut();
         st.missing.remove(&key);
         st.missing_order.retain(|k| *k != key);
+        st.disk_miss.remove(&key);
         st.in_flight.remove(&key);
-        if let Some((old, _)) = st.entries.remove(&key) {
-            unsafe {
-                let _ = DeleteObject(old.into());
-            }
+        if let Some((old_h, _)) = st.entries.remove(&key) {
+            st.dec_ref(old_h);
         }
     });
 }
@@ -190,13 +334,16 @@ pub unsafe fn alpha_blend_48(hdc_dest: HDC, hdc_src: HDC, x: i32, y: i32) {
 pub fn clear_ram_cache() {
     RAM_CACHE.with(|c| {
         let mut st = c.borrow_mut();
-        for (_, (bmp, _)) in st.entries.drain() {
+        st.entries.clear();
+        for (_, (bmp, _, _)) in st.bitmaps.drain() {
             unsafe {
                 let _ = DeleteObject(bmp.into());
             }
         }
+        st.total_bytes = 0;
         st.missing.clear();
         st.missing_order.clear();
+        st.disk_miss.clear();
         st.in_flight.clear();
         if !st.mem_dc.is_invalid() {
             unsafe {
@@ -208,6 +355,8 @@ pub fn clear_ram_cache() {
 }
 
 /// Draws a smooth anti-aliased rounded `32x32` cover at `(x, y)` or a subtle placeholder tile.
+/// On a RAM miss, synchronously reads already-cached `.raw` files from disk (OS page cache)
+/// so scrolling through cached playlists never flashes `♪` placeholders!
 pub unsafe fn draw_thumb(
     hdc: HDC,
     key: (i64, i64),
@@ -225,17 +374,36 @@ pub unsafe fn draw_thumb(
         }
         let clock = st.clock.wrapping_add(1);
         let mem_dc = st.mem_dc;
-        if let Some((bmp, ts)) = st.entries.get_mut(&key) {
+        if let Some((hash, ts)) = st.entries.get_mut(&key) {
+            let h = *hash;
             *ts = clock;
-            let bmp_val = *bmp;
             st.clock = clock;
-            Some((mem_dc, bmp_val))
-        } else {
-            None
+            if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&h) {
+                return Some((mem_dc, bmp, src_px));
+            }
         }
+        // Instant zero-flash hit from local disk cache (no network, no WIC decode!).
+        if !st.disk_miss.contains(&key) && !st.missing.contains(&key) {
+            if let Some(cached) = cache::load_cover_thumb(key.0, key.1) {
+                st.in_flight.remove(&key);
+                if st.insert_raw_bgra(key, &cached) {
+                    if let Some(&(h, _)) = st.entries.get(&key) {
+                        if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&h) {
+                            return Some((mem_dc, bmp, src_px));
+                        }
+                    }
+                }
+            } else {
+                if st.disk_miss.len() >= MAX_DISK_MISS {
+                    st.disk_miss.clear();
+                }
+                st.disk_miss.insert(key);
+            }
+        }
+        None
     });
 
-    if let Some((mem_dc, bmp)) = hit {
+    if let Some((mem_dc, bmp, src_px)) = hit {
         if !mem_dc.is_invalid() {
             let old_bmp = SelectObject(mem_dc, bmp.into());
             let bf = BlendFunction {
@@ -253,8 +421,8 @@ pub unsafe fn draw_thumb(
                 mem_dc,
                 0,
                 0,
-                SRC_THUMB_SIZE,
-                SRC_THUMB_SIZE,
+                src_px,
+                src_px,
                 bf,
             );
             SelectObject(mem_dc, old_bmp);
@@ -449,6 +617,60 @@ impl ThumbScheduler {
             st.queued.clear();
             cv.notify_all();
         }
+    }
+
+    /// Preloads all already-cached covers for `tracks` into RAM in compact deduplicated `32x32`
+    /// form (`4,096 B` per unique album cover) in smooth batches of 64 so the UI stays responsive.
+    pub fn start_preload_all_ram(
+        &self,
+        tracks: Arc<[crate::vk_api::Track]>,
+        hwnd_raw: isize,
+        ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
+    ) {
+        let epoch = self.cache_epoch.load(Ordering::SeqCst);
+        let ep_atom = self.cache_epoch.clone();
+        let _ = thread::Builder::new()
+            .name("vk-thumb-ram".into())
+            .spawn(move || {
+                let on_disk = cache::list_cached_cover_keys();
+                let mut sent_hashes: HashSet<u64> = HashSet::new();
+                let mut batch: Vec<((i64, i64), u64, Option<Box<[u8]>>)> = Vec::with_capacity(64);
+                for t in tracks.iter() {
+                    if ep_atom.load(Ordering::SeqCst) != epoch {
+                        return;
+                    }
+                    let key = (t.owner_id, t.id);
+                    if !on_disk.contains(&key) {
+                        continue;
+                    }
+                    let Some(bgra48) = cache::load_cover_thumb(key.0, key.1) else {
+                        continue;
+                    };
+                    let hash = cover::fnv1a64(&bgra48);
+                    let payload = if sent_hashes.insert(hash) {
+                        cover::downscale_48_to_32(&bgra48)
+                    } else {
+                        None
+                    };
+                    batch.push((key, hash, payload));
+                    if batch.len() >= 64 {
+                        post_ui_msg(
+                            hwnd_raw,
+                            &ui_queue,
+                            UiMsg::ThumbsBatchLoaded {
+                                items: std::mem::take(&mut batch),
+                            },
+                        );
+                    }
+                }
+                if !batch.is_empty() && ep_atom.load(Ordering::SeqCst) == epoch {
+                    post_ui_msg(
+                        hwnd_raw,
+                        &ui_queue,
+                        UiMsg::ThumbsBatchLoaded { items: batch },
+                    );
+                }
+            });
     }
 
     /// Starts a gentle single-threaded background pass that writes missing `48x48` thumbnails

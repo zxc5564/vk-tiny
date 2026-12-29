@@ -22,6 +22,60 @@ pub const COVER_PX: u32 = 48;
 /// One download & cache file serves Track List, Queue, VK Search, AND the bottom player!
 pub const THUMB_PX: u32 = COVER_PX;
 pub const THUMB_BYTES: usize = (THUMB_PX * THUMB_PX * 4) as usize;
+pub const LIST_RAM_PX: u32 = 32;
+pub const LIST_RAM_BYTES: usize = (LIST_RAM_PX * LIST_RAM_PX * 4) as usize;
+
+/// Fast 64-bit FNV-1a content hash for deduplicating identical album covers in RAM.
+#[inline]
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Smooth area-average downscale `48x48 -> 32x32` premultiplied BGRA (cuts RAM 2.25×, zero WIC!).
+pub fn downscale_48_to_32(src: &[u8]) -> Option<Box<[u8]>> {
+    if src.len() != THUMB_BYTES {
+        return None;
+    }
+    let mut dst = vec![0u8; LIST_RAM_BYTES].into_boxed_slice();
+    // Exact 3:2 ratio: each 2x2 output block maps to a 3x3 input block.
+    for dy in 0..32usize {
+        let sy0 = (dy * 3) / 2;
+        let even_y = dy % 2 == 0;
+        for dx in 0..32usize {
+            let sx0 = (dx * 3) / 2;
+            let even_x = dx % 2 == 0;
+            // Weights for 2-pixel span covering 1.5 input pixels:
+            // even: [1.0, 0.5] (weights [2, 1]), odd: [0.5, 1.0] (weights [1, 2])
+            let wx = if even_x { [2u32, 1u32] } else { [1u32, 2u32] };
+            let wy = if even_y { [2u32, 1u32] } else { [1u32, 2u32] };
+            let mut acc = [0u32; 4];
+            for oy in 0..2usize {
+                let sy = (sy0 + oy).min(47);
+                let ry = wy[oy];
+                for ox in 0..2usize {
+                    let sx = (sx0 + ox).min(47);
+                    let w = ry * wx[ox];
+                    let si = (sy * 48 + sx) * 4;
+                    acc[0] += src[si] as u32 * w;
+                    acc[1] += src[si + 1] as u32 * w;
+                    acc[2] += src[si + 2] as u32 * w;
+                    acc[3] += src[si + 3] as u32 * w;
+                }
+            }
+            let di = (dy * 32 + dx) * 4;
+            dst[di] = ((acc[0] + 4) / 9) as u8;
+            dst[di + 1] = ((acc[1] + 4) / 9) as u8;
+            dst[di + 2] = ((acc[2] + 4) / 9) as u8;
+            dst[di + 3] = ((acc[3] + 4) / 9) as u8;
+        }
+    }
+    Some(dst)
+}
 
 fn cover_agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
@@ -70,15 +124,21 @@ pub fn fetch_and_decode_thumb(url: &str, user_agent: &str) -> Option<Box<[u8]>> 
 
 /// Creates a top-down 32-bit BGRA `HBITMAP` directly from a `THUMB_BYTES` buffer (no WIC needed!).
 pub fn create_thumb_hbitmap(bgra: &[u8]) -> Option<isize> {
-    if bgra.len() != THUMB_BYTES {
+    create_dib_hbitmap(bgra, THUMB_PX)
+}
+
+/// Creates a top-down 32-bit BGRA `HBITMAP` of arbitrary square size `px` (used for `48x48` and `32x32`).
+pub fn create_dib_hbitmap(bgra: &[u8], px: u32) -> Option<isize> {
+    let expected = (px as usize).checked_mul(px as usize)?.checked_mul(4)?;
+    if bgra.len() != expected || px == 0 {
         return None;
     }
     unsafe {
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: THUMB_PX as i32,
-                biHeight: -(THUMB_PX as i32), // top-down DIB
+                biWidth: px as i32,
+                biHeight: -(px as i32), // top-down DIB
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -100,7 +160,7 @@ pub fn create_thumb_hbitmap(bgra: &[u8]) -> Option<isize> {
             let _ = DeleteObject(hbmp.into());
             return None;
         }
-        ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, THUMB_BYTES);
+        ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, expected);
         Some(hbmp.0 as isize)
     }
 }
@@ -257,5 +317,17 @@ mod tests {
         let mid = ((THUMB_PX / 2) * THUMB_PX + (THUMB_PX / 2)) as usize * 4;
         assert_eq!(buf[mid + 3], 255);
         assert_eq!(buf[mid], 200);
+    }
+
+    #[test]
+    fn downscale_48_to_32_preserves_solid_color_and_size() {
+        let mut src = vec![0u8; THUMB_BYTES];
+        for px in src.chunks_exact_mut(4) {
+            px.copy_from_slice(&[30, 120, 210, 255]);
+        }
+        let dst = downscale_48_to_32(&src).unwrap();
+        assert_eq!(dst.len(), LIST_RAM_BYTES);
+        assert_eq!(&dst[..4], &[30, 120, 210, 255]);
+        assert_eq!(&dst[dst.len() - 4..], &[30, 120, 210, 255]);
     }
 }
