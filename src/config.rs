@@ -48,6 +48,8 @@ pub struct AppConfig {
     pub two_line_lists: bool,
     #[serde(default)]
     pub show_list_covers: bool,
+    #[serde(default)]
+    pub all_covers_in_ram: bool,
     #[serde(default = "default_true")]
     pub cache_covers_disk: bool,
     #[serde(default = "default_true")]
@@ -116,6 +118,7 @@ impl Default for AppConfig {
             marquee_title: true,
             two_line_lists: false,
             show_list_covers: false,
+            all_covers_in_ram: false,
             cache_covers_disk: true,
             remember_window_size: true,
             window_width: default_window_width(),

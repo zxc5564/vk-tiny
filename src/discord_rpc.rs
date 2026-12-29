@@ -208,7 +208,7 @@ impl PipeClient {
             "buttons": [
                 {
                     "label": "VK Tiny on GitHub",
-                    "url": "https://github.com/zxc5564/vkmusicSUPERLITE"
+                    "url": "https://github.com/zxc5564/vk-tiny"
                 }
             ],
         });

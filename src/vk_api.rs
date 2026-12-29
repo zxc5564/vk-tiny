@@ -2500,7 +2500,7 @@ fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
 pub fn check_github_update(current_ver: &str) -> Result<Option<(String, String)>, String> {
     let agent = build_http_agent(10, true);
     let resp = agent
-        .get("https://api.github.com/repos/zxc5564/vkmusicSUPERLITE/releases/latest")
+        .get("https://api.github.com/repos/zxc5564/vk-tiny/releases/latest")
         .header("User-Agent", "VKTiny")
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -2523,7 +2523,7 @@ pub fn check_github_update(current_ver: &str) -> Result<Option<(String, String)>
     let html_url = val
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/zxc5564/vkmusicSUPERLITE/releases/latest")
+        .unwrap_or("https://github.com/zxc5564/vk-tiny/releases/latest")
         .to_string();
     let cur = parse_semver(current_ver).unwrap_or((0, 0, 0));
     let remote = parse_semver(tag).unwrap_or((0, 0, 0));

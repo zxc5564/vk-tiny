@@ -158,6 +158,7 @@ const IDM_SET_REMEMBER_SIZE: usize = 219;
 const IDM_SET_VK_BROADCAST: usize = 220;
 const IDM_SET_TWO_LINE_LISTS: usize = 221;
 const IDM_SET_LIST_COVERS: usize = 222;
+const IDM_SET_ALL_COVERS_RAM: usize = 223;
 const IDM_ACT_SHUFFLE_ALL: usize = 224;
 const IDM_ACT_HIDE_TO_TRAY: usize = 225;
 const LVM_SETIMAGELIST_VAL: u32 = 0x1003;
@@ -342,6 +343,9 @@ enum UiMsg {
     ThumbLoaded {
         key: (i64, i64),
         bgra: Option<Box<[u8]>>,
+    },
+    ThumbsBatchLoaded {
+        items: Vec<((i64, i64), u64, Option<Box<[u8]>>)>,
     },
     CoverCacheProgress {
         done: usize,
@@ -1649,6 +1653,9 @@ impl AppState {
                     self.queue
                         .rebuild_auto(&self.filtered_indices, self.cfg.shuffle, None);
                     self.sync_queue_list_count();
+                    self.last_thumb_sig = 0;
+                    self.schedule_visible_thumbs(true);
+                    self.maybe_start_ram_preload();
                     unsafe {
                         let _ = EnableWindow(self.ctrl.btn_refresh, true);
                     }
@@ -1685,6 +1692,10 @@ impl AppState {
                             .rebuild_auto(&self.filtered_indices, self.cfg.shuffle, None);
                         self.sync_queue_list_count();
                         self.try_restore_session();
+                        self.last_thumb_sig = 0;
+                        self.schedule_visible_thumbs(true);
+                        self.maybe_start_cover_precache();
+                        self.maybe_start_ram_preload();
                         trim_working_set();
 
                         if let Some(client) = self.vk_client.clone() {
@@ -2539,6 +2550,15 @@ impl AppState {
                             self.last_thumb_sig = 0;
                             self.schedule_visible_thumbs(true);
                             self.maybe_start_cover_precache();
+                            if self.cfg.two_line_lists
+                                && self.cfg.show_list_covers
+                                && self.cfg.all_covers_in_ram
+                            {
+                                let hwnd_raw = self.ctrl.hwnd.0 as isize;
+                                let q = self.ui_queue.clone();
+                                self.thumb_sched
+                                    .start_preload_all_ram(self.all_tracks.clone(), hwnd_raw, q);
+                            }
                             trim_working_set();
                         }
                         Err(err) => {
@@ -2636,11 +2656,21 @@ impl AppState {
                         self.invalidate_visible_list_views();
                     }
                 }
+                UiMsg::ThumbsBatchLoaded { items } => {
+                    if self.cfg.two_line_lists
+                        && self.cfg.show_list_covers
+                        && self.cfg.all_covers_in_ram
+                        && thumbs::insert_preloaded_batch(items)
+                    {
+                        self.invalidate_visible_list_views();
+                    }
+                }
                 UiMsg::CoverCacheProgress {
                     done,
                     total,
                     finished,
                 } => {
+                    thumbs::clear_disk_miss();
                     if !self.is_loading_tracks {
                         if finished {
                             self.status_override = Some(if self.cfg.english {
@@ -3270,6 +3300,19 @@ impl AppState {
         }
     }
 
+    fn maybe_start_ram_preload(&self) {
+        if self.cfg.two_line_lists
+            && self.cfg.show_list_covers
+            && self.cfg.all_covers_in_ram
+            && !self.all_tracks.is_empty()
+        {
+            let hwnd_raw = self.ctrl.hwnd.0 as isize;
+            let q = self.ui_queue.clone();
+            self.thumb_sched
+                .start_preload_all_ram(self.all_tracks.clone(), hwnd_raw, q);
+        }
+    }
+
     fn maybe_start_cover_precache(&self) {
         if !self.cfg.two_line_lists
             || !self.cfg.show_list_covers
@@ -3287,8 +3330,10 @@ impl AppState {
     fn apply_list_view_mode(&mut self) {
         let on = self.cfg.two_line_lists;
         let covers_on = on && self.cfg.show_list_covers;
+        let all_ram = covers_on && self.cfg.all_covers_in_ram;
         theme::set_two_line_lists(on);
         theme::set_list_covers(covers_on);
+        thumbs::set_all_in_ram(all_ram);
         if !covers_on {
             self.thumb_sched.cancel_all();
             thumbs::clear_ram_cache();
@@ -3324,10 +3369,43 @@ impl AppState {
         if covers_on {
             self.schedule_visible_thumbs(true);
             self.maybe_start_cover_precache();
+            if all_ram {
+                let hwnd_raw = self.ctrl.hwnd.0 as isize;
+                let q = self.ui_queue.clone();
+                self.thumb_sched
+                    .start_preload_all_ram(self.all_tracks.clone(), hwnd_raw, q);
+            }
         }
     }
 
+    fn estimate_all_covers_ram_mb(&self) -> f64 {
+        let mut uniq: HashSet<&str> = HashSet::new();
+        for t in self.all_tracks.iter() {
+            if let Some(ref u) = t.cover_url {
+                if !u.is_empty() {
+                    uniq.insert(u.as_ref());
+                }
+            }
+        }
+        (uniq.len() as f64 * cover::LIST_RAM_BYTES as f64) / (1024.0 * 1024.0)
+    }
+
     fn account_menu_snapshot(&self) -> AccountMenuSnapshot {
+        let all_covers_label = if self.cfg.all_covers_in_ram && self.cfg.two_line_lists && self.cfg.show_list_covers {
+            let mb = thumbs::ram_cache_bytes() as f64 / (1024.0 * 1024.0);
+            if self.cfg.english {
+                format!("All covers in RAM ({mb:.1} MB)")
+            } else {
+                format!("Все обложки в ОЗУ ({mb:.1} МБ)")
+            }
+        } else {
+            let mb = self.estimate_all_covers_ram_mb().max(0.1);
+            if self.cfg.english {
+                format!("All covers in RAM (+~{mb:.1} MB)")
+            } else {
+                format!("Все обложки в ОЗУ (+~{mb:.1} МБ)")
+            }
+        };
         AccountMenuSnapshot {
             hwnd: self.ctrl.hwnd,
             btn_account: self.ctrl.btn_account,
@@ -3338,6 +3416,8 @@ impl AppState {
             marquee_title: self.cfg.marquee_title,
             two_line_lists: self.cfg.two_line_lists,
             show_list_covers: self.cfg.show_list_covers,
+            all_covers_in_ram: self.cfg.all_covers_in_ram,
+            all_covers_label,
             remember_window_size: self.cfg.remember_window_size,
         }
     }
@@ -3366,6 +3446,8 @@ struct AccountMenuSnapshot {
     marquee_title: bool,
     two_line_lists: bool,
     show_list_covers: bool,
+    all_covers_in_ram: bool,
+    all_covers_label: String,
     remember_window_size: bool,
 }
 
@@ -3413,6 +3495,11 @@ fn open_account_menu(snap: AccountMenuSnapshot) {
                 chk(snap.two_line_lists && snap.show_list_covers),
                 IDM_SET_LIST_COVERS,
                 s.menu_list_covers,
+            ),
+            (
+                chk(snap.two_line_lists && snap.show_list_covers && snap.all_covers_in_ram),
+                IDM_SET_ALL_COVERS_RAM,
+                snap.all_covers_label.as_str(),
             ),
             (
                 chk(snap.remember_window_size),
@@ -4038,6 +4125,26 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                         }
                         config::save_config(&app.cfg);
                         app.apply_list_view_mode();
+                    }
+                }
+            });
+            relayout_now();
+        }
+        IDM_SET_ALL_COVERS_RAM => {
+            APP.with(|a| {
+                if let Ok(mut b) = a.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.cfg.all_covers_in_ram = !app.cfg.all_covers_in_ram;
+                        if app.cfg.all_covers_in_ram {
+                            app.cfg.two_line_lists = true;
+                            app.cfg.show_list_covers = true;
+                            thumbs::clear_missing();
+                        }
+                        config::save_config(&app.cfg);
+                        app.apply_list_view_mode();
+                        if !app.cfg.all_covers_in_ram {
+                            trim_working_set();
+                        }
                     }
                 }
             });
