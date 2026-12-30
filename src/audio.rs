@@ -691,6 +691,18 @@ impl AudioEngine {
         })
     }
 
+    /// Returns the name of the currently active output device (empty if none).
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    /// Probes the OS default output device name (call off the UI thread to avoid COM stalls).
+    pub fn probe_default_output_device() -> Option<String> {
+        cpal::default_host()
+            .default_output_device()
+            .and_then(|d| d.name().ok())
+    }
+
     /// Checks whether the Windows default audio output device changed (or was lost/unplugged)
     /// and hot-swaps the WASAPI output stream seamlessly without losing playback position.
     pub fn poll_output_device(&mut self) {
@@ -818,10 +830,7 @@ impl AudioEngine {
                 PrefetchedAudio::Hls { url: u, .. }
                 | PrefetchedAudio::DirectPrefix { url: u, .. } => u == &url,
             });
-            let already_in_flight = guard
-                .in_flight
-                .as_ref()
-                .is_some_and(|(u, g)| u == &url && *g == gen);
+            let already_in_flight = guard.in_flight.is_some();
             if already_ready || already_in_flight {
                 return;
             }
@@ -912,6 +921,7 @@ impl AudioEngine {
         self.state.is_playing.store(false, Ordering::SeqCst);
         self.state.is_paused.store(false, Ordering::SeqCst);
         self.state.position_ms.store(0, Ordering::SeqCst);
+        self.state.duration_ms.store(0, Ordering::SeqCst);
         if let Ok(mut q) = self.pcm.lock() {
             q.reset_for_generation(gen, epoch, true);
         }
@@ -1015,6 +1025,12 @@ fn run_single_track(
         Ok(false) => {}
         Err(err) => {
             if state.generation.load(Ordering::SeqCst) == generation {
+                if let Ok(mut q) = pcm.lock() {
+                    if q.generation == generation {
+                        q.samples.clear();
+                        q.samples.shrink_to(0);
+                    }
+                }
                 state.is_playing.store(false, Ordering::SeqCst);
                 on_event(PlayerEvent::TrackError(generation, err));
             }
@@ -1427,7 +1443,9 @@ fn play_hls_track(
     } else {
         duration_hint_sec as u64 * 1000
     };
-    state.duration_ms.store(dur_ms, Ordering::SeqCst);
+    if state.generation.load(Ordering::SeqCst) == generation {
+        state.duration_ms.store(dur_ms, Ordering::SeqCst);
+    }
 
     let mut resampler = StereoResampler::new(device_sr);
     let mut sample_buf = SafeSampleBuf::new();
@@ -1684,11 +1702,11 @@ fn play_direct_audio_streaming(
     {
         if sr > 0 {
             let ms = n_frames.saturating_mul(1000) / (sr as u64);
-            if ms > 0 {
+            if ms > 0 && state.generation.load(Ordering::SeqCst) == generation {
                 state.duration_ms.store(ms, Ordering::SeqCst);
             }
         }
-    } else if duration_hint_sec > 0 {
+    } else if duration_hint_sec > 0 && state.generation.load(Ordering::SeqCst) == generation {
         state
             .duration_ms
             .store(duration_hint_sec as u64 * 1000, Ordering::SeqCst);

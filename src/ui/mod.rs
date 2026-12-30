@@ -342,6 +342,10 @@ enum UiMsg {
         key: (i64, i64),
         bmp: OwnedBitmap,
         bgra: Box<[u8]>,
+        also_thumb: bool,
+    },
+    OutputDeviceCheckDone {
+        default_name: Option<String>,
     },
     ThumbLoaded {
         key: (i64, i64),
@@ -400,8 +404,10 @@ pub(super) struct AppState {
     queue: PlayQueue,
     queue_filter_rows: Option<Vec<usize>>,
     current_generation: u64,
+    audio_track_key: Option<(i64, i64)>,
     play_request_id: u64,
     active_req_atomic: Arc<AtomicU64>,
+    audio_dev_checking: Arc<std::sync::atomic::AtomicBool>,
     prefetched_for_gen: u64,
     retried_current_track: bool,
     consecutive_errors: u32,
@@ -412,6 +418,8 @@ pub(super) struct AppState {
     last_status_text: String,
     ram_tick_counter: u8,
     audio_dev_tick: u8,
+    ram_est_cache: Cell<(u64, usize, f64)>,
+    tracks_ver: u64,
     taskbar: taskbar::TaskbarControls,
     smtc: smtc::SmtcController,
     taskbar_msg: u32,
@@ -845,8 +853,10 @@ pub fn run_main_player() {
         queue: PlayQueue::new(),
         queue_filter_rows: None,
         current_generation: 0,
+        audio_track_key: None,
         play_request_id: 0,
         active_req_atomic: Arc::new(AtomicU64::new(0)),
+        audio_dev_checking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         prefetched_for_gen: 0,
         retried_current_track: false,
         consecutive_errors: 0,
@@ -857,6 +867,8 @@ pub fn run_main_player() {
         last_status_text: String::new(),
         ram_tick_counter: 0,
         audio_dev_tick: 0,
+        ram_est_cache: Cell::new((0, 0, 0.0)),
+        tracks_ver: 0,
         taskbar: taskbar::TaskbarControls::new(),
         smtc: smtc::SmtcController::new(),
         taskbar_msg: unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) },
@@ -1651,6 +1663,7 @@ impl AppState {
             if let Some((ck, ref cached)) = self.cached_all_music {
                 if ck == key {
                     self.all_tracks = cached.clone();
+                    self.tracks_ver = self.tracks_ver.wrapping_add(1);
                     self.queue.clear_all();
                     self.is_loading_tracks = false;
                     self.status_override = None;
@@ -1660,6 +1673,7 @@ impl AppState {
                         .rebuild_auto(&self.filtered_indices, self.cfg.shuffle, None);
                     self.sync_queue_list_count();
                     self.last_thumb_sig = 0;
+                    self.prune_ram_thumbs_for_current_playlist();
                     self.schedule_visible_thumbs(true);
                     self.maybe_start_ram_preload();
                     unsafe {
@@ -1678,6 +1692,7 @@ impl AppState {
                             self.cached_all_music = Some((key, arc.clone()));
                         }
                         self.all_tracks = arc.clone();
+                        self.tracks_ver = self.tracks_ver.wrapping_add(1);
                         self.queue.clear_all();
                         self.is_loading_tracks = false;
                         self.status_override =
@@ -1699,10 +1714,10 @@ impl AppState {
                         self.sync_queue_list_count();
                         self.try_restore_session();
                         self.last_thumb_sig = 0;
+                        self.prune_ram_thumbs_for_current_playlist();
                         self.schedule_visible_thumbs(true);
                         self.maybe_start_cover_precache();
                         self.maybe_start_ram_preload();
-                        trim_working_set();
 
                         if let Some(client) = self.vk_client.clone() {
                             let hwnd_raw = self.ctrl.hwnd.0 as isize;
@@ -1719,6 +1734,7 @@ impl AppState {
                                             actual_key.1,
                                             &sync.tracks,
                                         );
+                                        cache::prune_unused_covers();
                                     }
                                 }
                                 post_ui_msg(
@@ -1853,6 +1869,7 @@ impl AppState {
                     client.user_agent().to_string(),
                     track.duration,
                 );
+                self.audio_track_key = Some((track.owner_id, track.id));
                 self.taskbar
                     .update_playing(self.ctrl.hwnd, true, self.cfg.english);
                 self.sync_integrations(true);
@@ -2037,6 +2054,7 @@ impl AppState {
                     client.user_agent().to_string(),
                     track.duration,
                 );
+                self.audio_track_key = Some((track.owner_id, track.id));
                 if let Some(resume_ms) = self.pending_resume_ms.take() {
                     if resume_ms > 1500 && resume_ms + 3000 < track.duration as u64 * 1000 {
                         audio.seek(resume_ms as f64 / 1000.0);
@@ -2201,7 +2219,7 @@ impl AppState {
         }
     }
 
-    pub(super) fn seek_to_ratio(&self, ratio: f64, commit: bool) {
+    pub(super) fn seek_to_ratio(&mut self, ratio: f64, commit: bool) {
         let Some(ref audio) = self.audio else {
             return;
         };
@@ -2218,6 +2236,12 @@ impl AppState {
         if commit {
             audio.seek(target_ms as f64 / 1000.0);
             self.smtc.update_timeline(target_ms, dur_ms);
+            let playing = audio.state.is_playing.load(Ordering::Relaxed)
+                && !audio.state.is_paused.load(Ordering::Relaxed);
+            if self.cfg.discord_rpc && playing {
+                self.last_discord_key = (0, 0, false);
+                self.sync_integrations(true);
+            }
         }
     }
 
@@ -2310,8 +2334,22 @@ impl AppState {
         };
         if self.audio_dev_tick >= dev_period {
             self.audio_dev_tick = 0;
-            if let Some(audio) = self.audio.as_mut() {
-                audio.poll_output_device();
+            if self.audio.is_some()
+                && !self
+                    .audio_dev_checking
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_err()
+            {
+                let flag = self.audio_dev_checking.clone();
+                let hwnd_raw = self.ctrl.hwnd.0 as isize;
+                let q = self.ui_queue.clone();
+                let _ = thread::Builder::new()
+                    .name("vk-dev-probe".into())
+                    .spawn(move || {
+                        let default_name = AudioEngine::probe_default_output_device();
+                        flag.store(false, Ordering::SeqCst);
+                        post_ui_msg(hwnd_raw, &q, UiMsg::OutputDeviceCheckDone { default_name });
+                    });
             }
         }
         let visible = unsafe {
@@ -2337,6 +2375,15 @@ impl AppState {
         if let Some((pos_ms, dur_ms)) = play_pos {
             if pos_ms >= 3000 && self.consecutive_errors > 0 {
                 self.consecutive_errors = 0;
+            }
+            if self.smtc.is_active() {
+                let live_dur = self
+                    .audio
+                    .as_ref()
+                    .map_or(0, |a| a.state.duration_ms.load(Ordering::Relaxed));
+                if live_dur > 0 && live_dur != self.smtc.last_dur_ms() {
+                    self.smtc.update_timeline(pos_ms, live_dur);
+                }
             }
             // Report real VK `audio_sts` start event once per playback generation (independent of broadcast toggle)
             if pos_ms >= 1000
@@ -2468,6 +2515,7 @@ impl AppState {
                                     self.sync_user_library_ids_if_all(playlist_key.1, &arc);
                                     let added = sync.added_count;
                                     self.all_tracks = arc;
+                                    self.tracks_ver = self.tracks_ver.wrapping_add(1);
                                     if added > 0 {
                                         self.queue.shift_indices(added);
                                         self.rebuild_filtered_only();
@@ -2477,6 +2525,7 @@ impl AppState {
                                         self.sync_queue_list_count();
                                         self.maybe_start_cover_precache();
                                         self.last_thumb_sig = 0;
+                                        self.schedule_visible_thumbs(true);
                                         self.status_override = Some(if self.cfg.english {
                                             format!("+{added} new tracks")
                                         } else {
@@ -2497,7 +2546,6 @@ impl AppState {
                                     self.status_clear_ticks = 0;
                                     self.refresh_status_label();
                                 }
-                                trim_working_set();
                             } else {
                                 self.status_override = None;
                                 self.status_clear_ticks = 0;
@@ -2536,6 +2584,7 @@ impl AppState {
                                 self.cached_all_music = Some((playlist_key, arc.clone()));
                             }
                             self.all_tracks = arc;
+                            self.tracks_ver = self.tracks_ver.wrapping_add(1);
                             self.queue.clear_all();
                             self.status_override = None;
                             self.status_clear_ticks = 0;
@@ -2555,18 +2604,10 @@ impl AppState {
                             self.sync_queue_list_count();
                             self.try_restore_session();
                             self.last_thumb_sig = 0;
+                            self.prune_ram_thumbs_for_current_playlist();
                             self.schedule_visible_thumbs(true);
                             self.maybe_start_cover_precache();
-                            if self.cfg.two_line_lists
-                                && self.cfg.show_list_covers
-                                && self.cfg.all_covers_in_ram
-                            {
-                                let hwnd_raw = self.ctrl.hwnd.0 as isize;
-                                let q = self.ui_queue.clone();
-                                self.thumb_sched
-                                    .start_preload_all_ram(self.all_tracks.clone(), hwnd_raw, q);
-                            }
-                            trim_working_set();
+                            self.maybe_start_ram_preload();
                         }
                         Err(err) => {
                             self.status_override =
@@ -2614,6 +2655,13 @@ impl AppState {
                                     user_agent,
                                     duration_sec,
                                 );
+                                self.audio_track_key = if track_idx == usize::MAX {
+                                    self.current_external_track
+                                        .as_ref()
+                                        .map(|t| (t.owner_id, t.id))
+                                } else {
+                                    self.all_tracks.get(track_idx).map(|t| (t.owner_id, t.id))
+                                };
                                 if track_idx != usize::MAX {
                                     if let Some(resume_ms) = self.pending_resume_ms.take() {
                                         if resume_ms > 1500
@@ -2654,12 +2702,32 @@ impl AppState {
                     key,
                     bmp,
                     bgra,
+                    also_thumb,
                 } => {
                     if request_id == self.play_request_id {
                         self.set_cover_bitmap(bmp.into_raw());
                         self.smtc.set_cover_bgra(key, &bgra);
                     }
+                    if also_thumb
+                        && self.cfg.two_line_lists
+                        && self.cfg.show_list_covers
+                        && thumbs::insert_loaded(key, Some(bgra))
+                    {
+                        self.invalidate_visible_list_views();
+                    }
                     // Otherwise `OwnedBitmap::drop` frees the HBITMAP automatically!
+                }
+                UiMsg::OutputDeviceCheckDone { default_name } => {
+                    if let Some(audio) = self.audio.as_mut() {
+                        let lost = audio.state.device_lost.load(Ordering::Relaxed);
+                        let changed = match default_name.as_deref() {
+                            Some(n) => n != audio.device_name(),
+                            None => false,
+                        };
+                        if lost || changed {
+                            audio.poll_output_device();
+                        }
+                    }
                 }
                 UiMsg::ThumbLoaded { key, bgra } => {
                     if self.cfg.two_line_lists
@@ -2720,6 +2788,7 @@ impl AppState {
                         } else {
                             self.user_library_ids.remove(&orig_key);
                             cache::delete_cover_thumb(orig_key.0, orig_key.1);
+                            cache::flush_cover_index();
                             thumbs::remove_from_ram_cache(orig_key);
                             self.status_override = Some(s.lib_deleted.into());
                         }
@@ -2769,6 +2838,7 @@ impl AppState {
                 UiMsg::Player(ev) => match ev {
                     PlayerEvent::TrackEnded(gen) if gen == self.current_generation => {
                         self.consecutive_errors = 0;
+                        self.audio_track_key = None;
                         if self.current_external_track.is_some() {
                             self.taskbar
                                 .update_playing(self.ctrl.hwnd, false, self.cfg.english);
@@ -2783,6 +2853,7 @@ impl AppState {
                         }
                     }
                     PlayerEvent::TrackError(gen, err) if gen == self.current_generation => {
+                        self.audio_track_key = None;
                         if let Some(ext) = self.current_external_track.clone() {
                             if let Some(ref client) = self.vk_client {
                                 client.invalidate_cached_url(ext.owner_id, ext.id);
@@ -2832,6 +2903,7 @@ impl AppState {
             if let Some(ref audio) = self.audio {
                 audio.stop();
             }
+            self.audio_track_key = None;
             set_text(self.ctrl.lbl_now_playing, s.session_expired);
             self.taskbar
                 .update_playing(self.ctrl.hwnd, false, self.cfg.english);
@@ -2897,6 +2969,7 @@ impl AppState {
     }
 
     fn save_session_position(&mut self) {
+        cache::flush_cover_index();
         let mut dirty = false;
         if self.cfg.remember_window_size {
             dirty |= self.capture_window_size();
@@ -3015,16 +3088,22 @@ impl AppState {
 
     fn sync_integrations(&mut self, playing: bool) {
         let track_opt = self.active_track().cloned();
-        let (active_audio, pos_ms, dur_ms) = self
-            .audio
+        let track_matches_audio = track_opt
             .as_ref()
-            .map(|a| {
-                let is_act = a.state.is_playing.load(Ordering::Relaxed);
-                let pos = a.state.position_ms.load(Ordering::Relaxed);
-                let dur = a.state.duration_ms.load(Ordering::Relaxed);
-                (is_act, pos, dur)
-            })
-            .unwrap_or((false, 0, 0));
+            .is_some_and(|t| self.audio_track_key == Some((t.owner_id, t.id)));
+        let (active_audio, pos_ms, dur_ms) = if track_matches_audio {
+            self.audio
+                .as_ref()
+                .map(|a| {
+                    let is_act = a.state.is_playing.load(Ordering::Relaxed);
+                    let pos = a.state.position_ms.load(Ordering::Relaxed);
+                    let dur = a.state.duration_ms.load(Ordering::Relaxed);
+                    (is_act, pos, dur)
+                })
+                .unwrap_or((false, 0, 0))
+        } else {
+            (false, 0, 0)
+        };
         let eff_dur = if dur_ms > 0 {
             dur_ms
         } else {
@@ -3143,12 +3222,15 @@ impl AppState {
                 return;
             }
             let bgra = if let Some(cached) = cache::load_cover_thumb(key.0, key.1) {
+                thumbs::register_cached_url(&cover_url, key);
                 Some(cached)
             } else {
                 let fetched = cover::fetch_and_decode_thumb(&cover_url, &ua);
                 if let (Some(ref bytes), true) = (&fetched, save_to_disk) {
                     if cache_epoch.load(Ordering::SeqCst) == start_epoch {
                         cache::save_cover_thumb(key.0, key.1, bytes);
+                        cache::flush_cover_index();
+                        thumbs::register_cached_url(&cover_url, key);
                     }
                 }
                 fetched
@@ -3159,7 +3241,6 @@ impl AppState {
                 }
                 if active_req.load(Ordering::Relaxed) == req_id {
                     if let Some(hbmp) = cover::create_thumb_hbitmap(&bytes) {
-                        let thumb_copy = need_list_thumb.then(|| bytes.clone());
                         post_ui_msg(
                             hwnd_raw,
                             &q,
@@ -3168,18 +3249,9 @@ impl AppState {
                                 key,
                                 bmp: OwnedBitmap(hbmp),
                                 bgra: bytes,
+                                also_thumb: need_list_thumb,
                             },
                         );
-                        if let Some(copy) = thumb_copy {
-                            post_ui_msg(
-                                hwnd_raw,
-                                &q,
-                                UiMsg::ThumbLoaded {
-                                    key,
-                                    bgra: Some(copy),
-                                },
-                            );
-                        }
                         return;
                     }
                 }
@@ -3339,6 +3411,27 @@ impl AppState {
         }
     }
 
+    fn prune_ram_thumbs_for_current_playlist(&self) {
+        if !(self.cfg.two_line_lists
+            && self.cfg.show_list_covers
+            && self.cfg.all_covers_in_ram
+            && !self.all_tracks.is_empty())
+        {
+            return;
+        }
+        let mut keep: HashSet<(i64, i64)> =
+            HashSet::with_capacity(self.all_tracks.len().min(thumbs::MAX_ALL_RAM_BITMAPS));
+        for t in self.all_tracks.iter() {
+            keep.insert((t.owner_id, t.id));
+        }
+        if let Some((_, ref lib)) = self.cached_all_music {
+            for t in lib.iter() {
+                keep.insert((t.owner_id, t.id));
+            }
+        }
+        thumbs::retain_keys(&keep);
+    }
+
     fn maybe_start_ram_preload(&self) {
         if self.cfg.two_line_lists
             && self.cfg.show_list_covers
@@ -3362,8 +3455,10 @@ impl AppState {
         }
         let hwnd_raw = self.ctrl.hwnd.0 as isize;
         let q = self.ui_queue.clone();
+        let seed = self.cached_all_music.as_ref().map(|(_, arc)| arc.clone());
+        let lib_uid = self.session.as_ref().map_or(0, |s| s.user_id);
         self.thumb_sched
-            .start_precache(self.all_tracks.clone(), hwnd_raw, q);
+            .start_precache(self.all_tracks.clone(), seed, lib_uid, hwnd_raw, q);
     }
 
     fn apply_list_view_mode(&mut self) {
@@ -3372,6 +3467,9 @@ impl AppState {
         let all_ram = covers_on && self.cfg.all_covers_in_ram;
         theme::set_two_line_lists(on);
         theme::set_list_covers(covers_on);
+        if !all_ram {
+            self.thumb_sched.cancel_ram_preload();
+        }
         thumbs::set_all_in_ram(all_ram);
         if !covers_on {
             self.thumb_sched.cancel_all();
@@ -3418,15 +3516,25 @@ impl AppState {
     }
 
     fn estimate_all_covers_ram_mb(&self) -> f64 {
+        let (cv, clen, cmb) = self.ram_est_cache.get();
+        if cv == self.tracks_ver && clen == self.all_tracks.len() {
+            return cmb;
+        }
         let mut uniq: HashSet<&str> = HashSet::new();
         for t in self.all_tracks.iter() {
             if let Some(ref u) = t.cover_url {
-                if !u.is_empty() {
-                    uniq.insert(u.as_ref());
+                let canon = thumbs::canonical_cover_url(u);
+                if !canon.is_empty() {
+                    uniq.insert(canon);
+                    if uniq.len() >= thumbs::MAX_ALL_RAM_BITMAPS {
+                        break;
+                    }
                 }
             }
         }
-        (uniq.len() as f64 * cover::LIST_RAM_BYTES as f64) / (1024.0 * 1024.0)
+        let mb = (uniq.len() as f64 * cover::LIST_RAM_BYTES as f64) / (1024.0 * 1024.0);
+        self.ram_est_cache.set((self.tracks_ver, self.all_tracks.len(), mb));
+        mb
     }
 
     fn account_menu_snapshot(&self) -> AccountMenuSnapshot {
@@ -3965,6 +4073,20 @@ unsafe extern "system" fn main_wnd_proc(
                             HK_NEXT => app.next_track(false),
                             HK_PREV => app.prev_track(),
                             HK_STOP => {
+                                app.play_request_id = app.play_request_id.wrapping_add(1);
+                                app.active_req_atomic
+                                    .store(app.play_request_id, Ordering::Relaxed);
+                                app.pending_resume_ms = None;
+                                app.audio_track_key = None;
+                                app.last_time_text.clear();
+                                set_text(app.ctrl.lbl_time, "0:00 / 0:00");
+                                INTERACT.with(|s| {
+                                    let mut st = s.get();
+                                    st.seek_ratio = 0.0;
+                                    st.last_seek_ratio = -1.0;
+                                    s.set(st);
+                                });
+                                let _ = InvalidateRect(Some(app.ctrl.slider_seek), None, false);
                                 if let Some(ref audio) = app.audio {
                                     audio.stop();
                                 }
@@ -4005,13 +4127,13 @@ unsafe extern "system" fn main_wnd_proc(
                 let mut b = a.try_borrow_mut().ok()?;
                 let app = b.as_mut()?;
                 app.save_session_position();
+                app.smtc.shutdown();
                 if let Some(ref audio) = app.audio {
                     audio.stop();
                 }
                 app.thumb_sched.shutdown();
                 thumbs::clear_ram_cache();
                 app.remove_tray_icon();
-                app.smtc.shutdown();
                 app.discord.disconnect();
                 let mut rx_out = None;
                 if app.last_broadcast_key.2 {
@@ -4362,6 +4484,11 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                 app.active_req_atomic
                     .store(app.play_request_id, Ordering::Relaxed);
                 app.current_generation = 0;
+                app.audio_track_key = None;
+                app.cfg.last_track_owner_id = 0;
+                app.cfg.last_track_id = 0;
+                app.cfg.last_position_ms = 0;
+                config::save_config(&app.cfg);
                 app.last_time_text.clear();
                 INTERACT.with(|s| {
                     let mut st = s.get();
@@ -4596,6 +4723,20 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
         x if x == smtc::IDM_SMTC_STOP => APP.with(|a| {
             if let Ok(mut b) = a.try_borrow_mut() {
                 if let Some(app) = b.as_mut() {
+                    app.play_request_id = app.play_request_id.wrapping_add(1);
+                    app.active_req_atomic
+                        .store(app.play_request_id, Ordering::Relaxed);
+                    app.pending_resume_ms = None;
+                    app.audio_track_key = None;
+                    app.last_time_text.clear();
+                    set_text(app.ctrl.lbl_time, "0:00 / 0:00");
+                    INTERACT.with(|s| {
+                        let mut st = s.get();
+                        st.seek_ratio = 0.0;
+                        st.last_seek_ratio = -1.0;
+                        s.set(st);
+                    });
+                    let _ = InvalidateRect(Some(app.ctrl.slider_seek), None, false);
                     if let Some(ref audio) = app.audio {
                         audio.stop();
                     }
@@ -4685,11 +4826,9 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                             );
                         });
                     }
-                    let _ = InvalidateRect(
-                        Some(GetDlgItem(Some(owner_hwnd), ID_BTN_LIB_ACTION as i32).unwrap_or_default()),
-                        None,
-                        false,
-                    );
+                    if let Ok(btn) = GetDlgItem(Some(owner_hwnd), ID_BTN_LIB_ACTION as i32) {
+                        let _ = InvalidateRect(Some(btn), None, false);
+                    }
                 } else {
                     let hwnd_raw = owner_hwnd.0 as isize;
                     let orig_key = (track.owner_id, track.id);

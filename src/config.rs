@@ -51,8 +51,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub all_covers_in_ram: bool,
     #[serde(default = "default_true")]
-    pub cache_covers_disk: bool,
-    #[serde(default = "default_true")]
     pub remember_window_size: bool,
     #[serde(default = "default_window_width")]
     pub window_width: i32,
@@ -119,7 +117,6 @@ impl Default for AppConfig {
             two_line_lists: false,
             show_list_covers: false,
             all_covers_in_ram: false,
-            cache_covers_disk: true,
             remember_window_size: true,
             window_width: default_window_width(),
             window_height: default_window_height(),
@@ -557,7 +554,9 @@ fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
         if output.pbData.is_null() {
             return Ok(Vec::new());
         }
-        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let mut raw = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let slice = raw.to_vec();
+        zeroize_bytes(&mut raw);
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
         Ok(slice)
     }
@@ -587,7 +586,9 @@ fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
         if output.pbData.is_null() {
             return Ok(Vec::new());
         }
-        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let mut raw = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
+        let slice = raw.to_vec();
+        zeroize_bytes(&mut raw);
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
         Ok(slice)
     }

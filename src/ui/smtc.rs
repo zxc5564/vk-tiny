@@ -30,6 +30,8 @@ pub struct SmtcController {
     token: i64,
     last_meta_key: (i64, i64),
     last_status: Option<bool>, // None = stopped, Some(true) = playing, Some(false) = paused
+    last_dur_ms: u64,
+    pending_cover: Option<((i64, i64), Box<[u8]>)>,
 }
 
 impl SmtcController {
@@ -39,7 +41,17 @@ impl SmtcController {
             token: 0,
             last_meta_key: (0, 0),
             last_status: None,
+            last_dur_ms: 0,
+            pending_cover: None,
         }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.controls.is_some()
+    }
+
+    pub fn last_dur_ms(&self) -> u64 {
+        self.last_dur_ms
     }
 
     /// Binds SMTC to the main Win32 `HWND` and routes shell/headset buttons via `WM_COMMAND`.
@@ -104,13 +116,15 @@ impl SmtcController {
         pos_ms: u64,
         dur_ms: u64,
     ) {
-        let Some(ref smtc) = self.controls else {
+        let Some(smtc) = self.controls.clone() else {
             return;
         };
         let Some(t) = track else {
             if self.last_status.is_some() || self.last_meta_key != (0, 0) {
                 self.last_status = None;
                 self.last_meta_key = (0, 0);
+                self.last_dur_ms = 0;
+                self.pending_cover = None;
                 let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Stopped);
                 if let Ok(updater) = smtc.DisplayUpdater() {
                     let _ = updater.ClearAll();
@@ -124,7 +138,12 @@ impl SmtcController {
         let meta_changed = key != self.last_meta_key;
         if meta_changed {
             self.last_meta_key = key;
+            // Push timeline BEFORE `updater.Update()` so listeners (e.g. Pano Scrobbler) never read
+            // the previous track's duration when `MediaPropertiesChanged` fires!
+            self.update_timeline(pos_ms, dur_ms);
             if let Ok(updater) = smtc.DisplayUpdater() {
+                // Clear old thumbnail & properties so previous track art never lingers.
+                let _ = updater.ClearAll();
                 let _ = updater.SetType(MediaPlaybackType::Music);
                 if let Ok(music) = updater.MusicProperties() {
                     let _ = music.SetTitle(&HSTRING::from(t.title.as_ref()));
@@ -132,6 +151,14 @@ impl SmtcController {
                 }
                 let _ = updater.Update();
             }
+            // Apply stashed cover immediately if `CoverLoaded` arrived before `UrlResolved`.
+            if let Some((pk, bytes)) = self.pending_cover.take() {
+                if pk == key {
+                    self.apply_cover_bytes(&smtc, &bytes);
+                }
+            }
+        } else if dur_ms > 0 && dur_ms != self.last_dur_ms {
+            self.update_timeline(pos_ms, dur_ms);
         }
 
         let new_status = if !active {
@@ -148,41 +175,50 @@ impl SmtcController {
             };
             let _ = smtc.SetPlaybackStatus(status);
         }
-
-        if meta_changed || dur_ms > 0 {
-            self.update_timeline(pos_ms, dur_ms);
-        }
     }
 
     /// Updates the timeline position/duration shown in Windows 11 media controls and scrobblers.
-    pub fn update_timeline(&self, pos_ms: u64, dur_ms: u64) {
-        let Some(ref smtc) = self.controls else {
+    pub fn update_timeline(&mut self, pos_ms: u64, dur_ms: u64) {
+        let Some(smtc) = self.controls.clone() else {
             return;
         };
         let Ok(tl) = SystemMediaTransportControlsTimelineProperties::new() else {
             return;
         };
+        self.last_dur_ms = dur_ms;
         // WinRT TimeSpan uses 100-nanosecond ticks (1 ms = 10,000 ticks).
         let to_ticks = |ms: u64| TimeSpan {
             Duration: ms.min((i64::MAX / 10_000) as u64) as i64 * 10_000,
         };
+        let clamped_pos = if dur_ms > 0 { pos_ms.min(dur_ms) } else { pos_ms };
         let _ = tl.SetStartTime(to_ticks(0));
         let _ = tl.SetMinSeekTime(to_ticks(0));
         let _ = tl.SetEndTime(to_ticks(dur_ms));
         let _ = tl.SetMaxSeekTime(to_ticks(dur_ms));
-        let _ = tl.SetPosition(to_ticks(pos_ms.min(dur_ms.max(pos_ms))));
+        let _ = tl.SetPosition(to_ticks(clamped_pos));
         let _ = smtc.UpdateTimelineProperties(&tl);
     }
 
     /// Attaches the current track's `48x48` cover (as a tiny 9.2 KB uncompressed BMP stream).
-    pub fn set_cover_bgra(&self, key: (i64, i64), bgra: &[u8]) {
-        let Some(ref smtc) = self.controls else {
-            return;
-        };
-        if key != self.last_meta_key || bgra.len() != cover::THUMB_BYTES {
+    /// If metadata hasn't switched to `key` yet (e.g. disk-cache cover beat `UrlResolved`),
+    /// stashes it until `update()` switches to `key` so the cover is never dropped.
+    pub fn set_cover_bgra(&mut self, key: (i64, i64), bgra: &[u8]) {
+        if self.controls.is_none() || bgra.len() != cover::THUMB_BYTES {
             return;
         }
-        let bmp = encode_bgra_bmp(bgra, cover::THUMB_PX);
+        if key != self.last_meta_key {
+            self.pending_cover = Some((key, bgra.to_vec().into_boxed_slice()));
+            return;
+        }
+        self.pending_cover = None;
+        if let Some(ref smtc) = self.controls {
+            self.apply_cover_bytes(smtc, bgra);
+        }
+    }
+
+    fn apply_cover_bytes(&self, smtc: &SystemMediaTransportControls, bgra: &[u8]) {
+        let mut bmp = [0u8; 54 + cover::THUMB_BYTES];
+        encode_bgra_bmp_into(bgra, cover::THUMB_PX, &mut bmp);
         let Ok(stream) = InMemoryRandomAccessStream::new() else {
             return;
         };
@@ -218,6 +254,8 @@ impl SmtcController {
         }
         self.last_meta_key = (0, 0);
         self.last_status = None;
+        self.last_dur_ms = 0;
+        self.pending_cover = None;
     }
 }
 
@@ -228,37 +266,31 @@ impl Drop for SmtcController {
 }
 
 /// Encodes premultiplied BGRA pixels into a tiny standard 32-bit top-down BMP
-/// (54-byte header + pixel data) with zero external codecs.
-fn encode_bgra_bmp(bgra: &[u8], px: u32) -> Vec<u8> {
+/// (54-byte header + pixel data) into a caller-supplied stack buffer (zero heap alloc).
+fn encode_bgra_bmp_into(bgra: &[u8], px: u32, out: &mut [u8; 54 + cover::THUMB_BYTES]) {
     let data_len = bgra.len() as u32;
     let file_size = 54u32 + data_len;
-    let mut out = Vec::with_capacity(file_size as usize);
     // BITMAPFILEHEADER (14 bytes)
-    out.extend_from_slice(b"BM");
-    out.extend_from_slice(&file_size.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&54u32.to_le_bytes());
+    out[0..2].copy_from_slice(b"BM");
+    out[2..6].copy_from_slice(&file_size.to_le_bytes());
+    out[6..10].copy_from_slice(&0u32.to_le_bytes());
+    out[10..14].copy_from_slice(&54u32.to_le_bytes());
     // BITMAPINFOHEADER (40 bytes)
-    out.extend_from_slice(&40u32.to_le_bytes());
-    out.extend_from_slice(&(px as i32).to_le_bytes());
-    out.extend_from_slice(&(-(px as i32)).to_le_bytes()); // top-down
-    out.extend_from_slice(&1u16.to_le_bytes()); // planes
-    out.extend_from_slice(&32u16.to_le_bytes()); // bpp
-    out.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
-    out.extend_from_slice(&data_len.to_le_bytes());
-    out.extend_from_slice(&0i32.to_le_bytes());
-    out.extend_from_slice(&0i32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
+    out[14..18].copy_from_slice(&40u32.to_le_bytes());
+    out[18..22].copy_from_slice(&(px as i32).to_le_bytes());
+    out[22..26].copy_from_slice(&(-(px as i32)).to_le_bytes()); // top-down
+    out[26..28].copy_from_slice(&1u16.to_le_bytes()); // planes
+    out[28..30].copy_from_slice(&32u16.to_le_bytes()); // bpp
+    out[30..34].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    out[34..38].copy_from_slice(&data_len.to_le_bytes());
+    out[38..54].fill(0);
     // Flatten transparent rounded corners onto dark theme bg (#111116) so overlays without alpha look crisp.
-    for p in bgra.chunks_exact(4) {
+    for (p, dst) in bgra.chunks_exact(4).zip(out[54..].chunks_exact_mut(4)) {
         let a = p[3] as u32;
         let inv = 255 - a;
-        let b = (p[0] as u32 + (0x16 * inv + 127) / 255).min(255) as u8;
-        let g = (p[1] as u32 + (0x11 * inv + 127) / 255).min(255) as u8;
-        let r = (p[2] as u32 + (0x11 * inv + 127) / 255).min(255) as u8;
-        out.extend_from_slice(&[b, g, r, 255]);
+        dst[0] = (p[0] as u32 + (0x16 * inv + 127) / 255).min(255) as u8;
+        dst[1] = (p[1] as u32 + (0x11 * inv + 127) / 255).min(255) as u8;
+        dst[2] = (p[2] as u32 + (0x11 * inv + 127) / 255).min(255) as u8;
+        dst[3] = 255;
     }
-    out
 }

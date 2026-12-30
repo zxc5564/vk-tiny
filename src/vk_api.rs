@@ -1339,6 +1339,24 @@ impl VkClient {
                         .is_some_and(|e| e.eq_ignore_ascii_case("mp3"))
                 {
                     final_dest.set_extension("aac");
+                    if final_dest.exists() {
+                        let stem = final_dest
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("track")
+                            .to_string();
+                        let dir = final_dest
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_default();
+                        for i in 1..1000u32 {
+                            let cand = dir.join(format!("{stem} ({i}).aac"));
+                            if !cand.exists() {
+                                final_dest = cand;
+                                break;
+                            }
+                        }
+                    }
                 }
             } else {
                 let mut req = self

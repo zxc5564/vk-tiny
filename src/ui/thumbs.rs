@@ -7,7 +7,7 @@ use crate::{cache, cover};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -20,10 +20,92 @@ use windows::Win32::Graphics::Gdi::{
 pub const THUMB_SIZE: i32 = 32;
 pub const SRC_THUMB_SIZE: i32 = cover::THUMB_PX as i32;
 const MAX_RAM_THUMBS: usize = 192; // default LRU cap (~1.7 MB max in RAM)
-const MAX_ALL_RAM_BITMAPS: usize = 4_000; // hard safety cap well under Windows 10,000 GDI limit
+pub const MAX_ALL_RAM_BITMAPS: usize = 4_000; // hard safety cap well under Windows 10,000 GDI limit
 const MAX_MISSING: usize = 512;
 const MAX_DISK_MISS: usize = 1_024;
+const MAX_URL_INDEX: usize = 4_096;
 const WORKER_COUNT: usize = 3;
+
+/// Normalizes a VK/CDN cover URL for deduplicating identical covers across albums & playlists.
+/// Strips query/fragment (unless `crop=` is present) and normalizes `*.userapi.com` shard hosts
+/// on `/impg/` and `/s/v1/` paths so the same image is never downloaded twice over HTTP.
+pub fn canonical_cover_url(url: &str) -> &str {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let (base, query) = match no_frag.split_once('?') {
+        Some((b, q)) => (b, q),
+        None => (no_frag, ""),
+    };
+    if query.contains("crop=") {
+        return no_frag;
+    }
+    if let Some(after_scheme) = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+    {
+        if let Some((host, _)) = after_scheme.split_once('/') {
+            let host_lower = host.to_ascii_lowercase();
+            if host_lower.ends_with(".userapi.com") || host_lower == "userapi.com" {
+                let path_start = base.len() - after_scheme.len() + host.len();
+                let path = &base[path_start..];
+                if path.starts_with("/impg/") || path.starts_with("/s/v1/") {
+                    return path;
+                }
+            }
+        }
+    }
+    base
+}
+
+fn url_index() -> &'static Mutex<HashMap<Box<str>, (i64, i64)>> {
+    static IDX: OnceLock<Mutex<HashMap<Box<str>, (i64, i64)>>> = OnceLock::new();
+    IDX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn register_cached_url(url: &str, key: (i64, i64)) {
+    let canon = canonical_cover_url(url);
+    if canon.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = url_index().lock() {
+        if map.contains_key(canon) {
+            return;
+        }
+        if map.len() >= MAX_URL_INDEX {
+            map.clear();
+        }
+        map.insert(canon.into(), key);
+    }
+}
+
+fn lookup_url_key(url: &str) -> Option<(i64, i64)> {
+    let canon = canonical_cover_url(url);
+    if canon.is_empty() {
+        return None;
+    }
+    url_index().lock().ok()?.get(canon).copied()
+}
+
+fn remove_url_key_if_eq(url: &str, key: (i64, i64)) {
+    let canon = canonical_cover_url(url);
+    if canon.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = url_index().lock() {
+        if map.get(canon).copied() == Some(key) {
+            map.remove(canon);
+        }
+    }
+}
+
+fn clear_url_index() {
+    if let Ok(mut map) = url_index().lock() {
+        map.clear();
+    }
+}
 
 #[repr(C)]
 struct BlendFunction {
@@ -61,6 +143,7 @@ struct ThumbRamCache {
     missing_order: VecDeque<(i64, i64)>,
     /// Tracks known to NOT have a `.raw` file on disk yet (prevents NTFS stats on every paint).
     disk_miss: HashSet<(i64, i64)>,
+    disk_miss_order: VecDeque<(i64, i64)>,
     in_flight: HashSet<(i64, i64)>,
     ram_mode_all: bool,
     clock: u64,
@@ -76,6 +159,7 @@ impl Default for ThumbRamCache {
             missing: HashSet::new(),
             missing_order: VecDeque::new(),
             disk_miss: HashSet::new(),
+            disk_miss_order: VecDeque::new(),
             in_flight: HashSet::new(),
             ram_mode_all: false,
             clock: 0,
@@ -173,22 +257,30 @@ impl ThumbRamCache {
         true
     }
 
+    fn mark_disk_miss(&mut self, key: (i64, i64)) {
+        if self.disk_miss.insert(key) {
+            self.disk_miss_order.push_back(key);
+            while self.disk_miss_order.len() > MAX_DISK_MISS {
+                if let Some(old) = self.disk_miss_order.pop_front() {
+                    self.disk_miss.remove(&old);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
     fn evict_if_needed(&mut self) {
-        if self.ram_mode_all {
+        if self.ram_mode_all || self.entries.len() <= MAX_RAM_THUMBS {
             return;
         }
-        while self.entries.len() > MAX_RAM_THUMBS {
-            let oldest_key = self
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(&k, _)| k);
-            if let Some(ok) = oldest_key {
-                if let Some((old_h, _)) = self.entries.remove(&ok) {
-                    self.dec_ref(old_h);
-                }
-            } else {
-                break;
+        let excess = self.entries.len() - MAX_RAM_THUMBS;
+        let mut by_age: Vec<((i64, i64), u64)> =
+            self.entries.iter().map(|(&k, &(_, ts))| (k, ts)).collect();
+        by_age.sort_unstable_by_key(|&(_, ts)| ts);
+        for (ok, _) in by_age.into_iter().take(excess) {
+            if let Some((old_h, _)) = self.entries.remove(&ok) {
+                self.dec_ref(old_h);
             }
         }
     }
@@ -220,7 +312,42 @@ pub fn ram_cache_bytes() -> usize {
 /// Clears `disk_miss` hints so covers newly saved by background precache become instantly drawable.
 pub fn clear_disk_miss() {
     RAM_CACHE.with(|c| {
-        c.borrow_mut().disk_miss.clear();
+        let mut st = c.borrow_mut();
+        st.disk_miss.clear();
+        st.disk_miss_order.clear();
+    });
+}
+
+/// Clears `in_flight` markers so cancelled workers never leave entries stuck unfetchable.
+pub fn clear_in_flight() {
+    RAM_CACHE.with(|c| {
+        c.borrow_mut().in_flight.clear();
+    });
+}
+
+/// Snapshot of keys already loaded in the UI-thread RAM cache (avoids redundant disk reads).
+pub fn cached_keys_snapshot() -> HashSet<(i64, i64)> {
+    RAM_CACHE.with(|c| c.borrow().entries.keys().copied().collect())
+}
+
+/// Drops cached RAM entries not present in `keep` (used when switching playlists in all-RAM mode).
+pub fn retain_keys(keep: &HashSet<(i64, i64)>) {
+    RAM_CACHE.with(|c| {
+        let mut st = c.borrow_mut();
+        if !st.ram_mode_all {
+            return;
+        }
+        let drop_keys: Vec<(i64, i64)> = st
+            .entries
+            .keys()
+            .copied()
+            .filter(|k| !keep.contains(k))
+            .collect();
+        for k in drop_keys {
+            if let Some((old_h, _)) = st.entries.remove(&k) {
+                st.dec_ref(old_h);
+            }
+        }
     });
 }
 
@@ -291,6 +418,7 @@ pub fn clear_missing() {
         st.missing.clear();
         st.missing_order.clear();
         st.disk_miss.clear();
+        st.disk_miss_order.clear();
     });
 }
 
@@ -300,6 +428,7 @@ pub fn remove_from_ram_cache(key: (i64, i64)) {
         st.missing.remove(&key);
         st.missing_order.retain(|k| *k != key);
         st.disk_miss.remove(&key);
+        st.disk_miss_order.retain(|k| *k != key);
         st.in_flight.remove(&key);
         if let Some((old_h, _)) = st.entries.remove(&key) {
             st.dec_ref(old_h);
@@ -344,6 +473,7 @@ pub fn clear_ram_cache() {
         st.missing.clear();
         st.missing_order.clear();
         st.disk_miss.clear();
+        st.disk_miss_order.clear();
         st.in_flight.clear();
         if !st.mem_dc.is_invalid() {
             unsafe {
@@ -383,7 +513,10 @@ pub unsafe fn draw_thumb(
             }
         }
         // Instant zero-flash hit from local disk cache (no network, no WIC decode!).
-        if !st.disk_miss.contains(&key) && !st.missing.contains(&key) {
+        if !(st.ram_mode_all && st.bitmaps.len() >= MAX_ALL_RAM_BITMAPS)
+            && !st.disk_miss.contains(&key)
+            && !st.missing.contains(&key)
+        {
             if let Some(cached) = cache::load_cover_thumb(key.0, key.1) {
                 st.in_flight.remove(&key);
                 if st.insert_raw_bgra(key, &cached) {
@@ -392,12 +525,11 @@ pub unsafe fn draw_thumb(
                             return Some((mem_dc, bmp, src_px));
                         }
                     }
+                } else {
+                    st.mark_disk_miss(key);
                 }
             } else {
-                if st.disk_miss.len() >= MAX_DISK_MISS {
-                    st.disk_miss.clear();
-                }
-                st.disk_miss.insert(key);
+                st.mark_disk_miss(key);
             }
         }
         None
@@ -476,8 +608,10 @@ pub struct ThumbScheduler {
     inner: Arc<(Mutex<SchedState>, Condvar)>,
     started: bool,
     precache_gen: Arc<AtomicU64>,
+    ram_preload_gen: Arc<AtomicU64>,
     cache_epoch: Arc<AtomicU64>,
     precache_lock: Arc<Mutex<()>>,
+    ram_preload_lock: Arc<Mutex<()>>,
 }
 
 impl ThumbScheduler {
@@ -494,8 +628,10 @@ impl ThumbScheduler {
             )),
             started: false,
             precache_gen: Arc::new(AtomicU64::new(0)),
+            ram_preload_gen: Arc::new(AtomicU64::new(0)),
             cache_epoch: Arc::new(AtomicU64::new(0)),
             precache_lock: Arc::new(Mutex::new(())),
+            ram_preload_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -508,7 +644,13 @@ impl ThumbScheduler {
     /// Bumps the cache epoch and clears pending queues before `cache::clear_all()`.
     pub fn invalidate_and_cancel(&self) {
         self.cache_epoch.fetch_add(1, Ordering::SeqCst);
+        clear_url_index();
         self.cancel_all();
+        clear_in_flight();
+    }
+
+    pub fn cancel_ram_preload(&self) {
+        self.ram_preload_gen.fetch_add(1, Ordering::Relaxed);
     }
 
     fn ensure_started(&mut self, hwnd_raw: isize, ui_queue: Arc<Mutex<VecDeque<UiMsg>>>) {
@@ -585,9 +727,10 @@ impl ThumbScheduler {
         cv.notify_all();
     }
 
-    /// Clears pending jobs and cancels any running background pre-cache pass.
+    /// Clears pending jobs and cancels any running background pre-cache / RAM-preload passes.
     pub fn cancel_all(&self) {
         self.precache_gen.fetch_add(1, Ordering::Relaxed);
+        self.ram_preload_gen.fetch_add(1, Ordering::Relaxed);
         let (lock, _) = &*self.inner;
         let mut dropped = Vec::new();
         if let Ok(mut st) = lock.lock() {
@@ -609,6 +752,7 @@ impl ThumbScheduler {
 
     pub fn shutdown(&self) {
         self.precache_gen.fetch_add(1, Ordering::Relaxed);
+        self.ram_preload_gen.fetch_add(1, Ordering::Relaxed);
         let (lock, cv) = &*self.inner;
         if let Ok(mut st) = lock.lock() {
             st.stopped = true;
@@ -627,30 +771,59 @@ impl ThumbScheduler {
         hwnd_raw: isize,
         ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
     ) {
+        let gen = self.ram_preload_gen.fetch_add(1, Ordering::Relaxed) + 1;
+        if tracks.is_empty() {
+            return;
+        }
+        let already_in_ram = cached_keys_snapshot();
+        let gen_atom = self.ram_preload_gen.clone();
         let epoch = self.cache_epoch.load(Ordering::SeqCst);
         let ep_atom = self.cache_epoch.clone();
+        let lock = self.ram_preload_lock.clone();
         let _ = thread::Builder::new()
             .name("vk-thumb-ram".into())
             .spawn(move || {
+                let Ok(_guard) = lock.lock() else {
+                    return;
+                };
+                if gen_atom.load(Ordering::Relaxed) != gen
+                    || ep_atom.load(Ordering::SeqCst) != epoch
+                {
+                    return;
+                }
+                cache::wait_cover_maintenance();
                 let on_disk = cache::list_cached_cover_keys();
+                let mut seen_keys: HashSet<(i64, i64)> = HashSet::new();
                 let mut sent_hashes: HashSet<u64> = HashSet::new();
                 let mut batch: Vec<((i64, i64), u64, Option<Box<[u8]>>)> = Vec::with_capacity(64);
                 for t in tracks.iter() {
-                    if ep_atom.load(Ordering::SeqCst) != epoch {
+                    if gen_atom.load(Ordering::Relaxed) != gen
+                        || ep_atom.load(Ordering::SeqCst) != epoch
+                    {
                         return;
                     }
                     let key = (t.owner_id, t.id);
-                    if !on_disk.contains(&key) {
+                    if !seen_keys.insert(key)
+                        || already_in_ram.contains(&key)
+                        || !on_disk.contains(&key)
+                    {
                         continue;
                     }
                     let Some(bgra48) = cache::load_cover_thumb(key.0, key.1) else {
                         continue;
                     };
+                    if let Some(ref url) = t.cover_url {
+                        register_cached_url(url, key);
+                    }
                     let hash = cover::fnv1a64(&bgra48);
-                    let payload = if sent_hashes.insert(hash) {
-                        cover::downscale_48_to_32(&bgra48)
-                    } else {
+                    let payload = if sent_hashes.contains(&hash) {
                         None
+                    } else if sent_hashes.len() >= MAX_ALL_RAM_BITMAPS {
+                        // Stop downscaling new unique bitmaps once the GDI safety cap is hit.
+                        continue;
+                    } else {
+                        sent_hashes.insert(hash);
+                        cover::downscale_48_to_32(&bgra48)
                     };
                     batch.push((key, hash, payload));
                     if batch.len() >= 64 {
@@ -663,7 +836,10 @@ impl ThumbScheduler {
                         );
                     }
                 }
-                if !batch.is_empty() && ep_atom.load(Ordering::SeqCst) == epoch {
+                if !batch.is_empty()
+                    && gen_atom.load(Ordering::Relaxed) == gen
+                    && ep_atom.load(Ordering::SeqCst) == epoch
+                {
                     post_ui_msg(
                         hwnd_raw,
                         &ui_queue,
@@ -675,10 +851,14 @@ impl ThumbScheduler {
 
     /// Starts a gentle single-threaded background pass that writes missing `48x48` thumbnails
     /// for a non-mix playlist/library directly to disk (without bloating the 192-item RAM cache!).
-    /// Takes `Arc<[Track]>` directly (zero URL string cloning) and scans `covers/` once via `read_dir`.
+    /// Deduplicates by canonical `cover_url` across `tracks`, `seed_tracks` (e.g. main library),
+    /// and the global URL index so identical album/playlist covers are copied locally instead of
+    /// re-downloaded over HTTP.
     pub fn start_precache(
         &self,
         tracks: Arc<[crate::vk_api::Track]>,
+        seed_tracks: Option<Arc<[crate::vk_api::Track]>>,
+        library_owner_id: i64,
         hwnd_raw: isize,
         ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
     ) {
@@ -700,13 +880,39 @@ impl ThumbScheduler {
                 if gen_atom.load(Ordering::Relaxed) != gen {
                     return;
                 }
+                cache::wait_cover_maintenance();
                 let on_disk = cache::list_cached_cover_keys();
+                // Seed canonical-URL -> cached (owner_id, track_id) from library + current playlist.
+                if let Some(ref lib) = seed_tracks {
+                    for t in lib.iter() {
+                        let k = (t.owner_id, t.id);
+                        if on_disk.contains(&k) {
+                            if let Some(ref url) = t.cover_url {
+                                register_cached_url(url, k);
+                            }
+                        }
+                    }
+                } else if library_owner_id > 0 {
+                    if let Some(lib) = cache::load_tracks(library_owner_id, -1) {
+                        for t in lib.iter() {
+                            let k = (t.owner_id, t.id);
+                            if on_disk.contains(&k) {
+                                if let Some(ref url) = t.cover_url {
+                                    register_cached_url(url, k);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut seen_todo: HashSet<(i64, i64)> = HashSet::new();
                 let mut todo: Vec<((i64, i64), &str)> = Vec::new();
                 for t in tracks.iter() {
                     if let Some(ref url) = t.cover_url {
                         if !url.is_empty() {
                             let k = (t.owner_id, t.id);
-                            if !missing_snapshot.contains(&k) && !on_disk.contains(&k) {
+                            if on_disk.contains(&k) {
+                                register_cached_url(url, k);
+                            } else if !missing_snapshot.contains(&k) && seen_todo.insert(k) {
                                 todo.push((k, url.as_ref()));
                             }
                         }
@@ -717,23 +923,46 @@ impl ThumbScheduler {
                     return;
                 }
                 let mut done = 0usize;
-                let mut fetched = 0usize;
+                let mut saved = 0usize;
                 let mut posted_finished = false;
                 for (key, url) in todo {
-                    if gen_atom.load(Ordering::Relaxed) != gen {
+                    if gen_atom.load(Ordering::Relaxed) != gen
+                        || cache_epoch.load(Ordering::SeqCst) != start_epoch
+                    {
                         return;
                     }
-                    if let Some(bgra) = cover::fetch_and_decode_thumb(url, "") {
-                        if gen_atom.load(Ordering::Relaxed) != gen
-                            || cache_epoch.load(Ordering::SeqCst) != start_epoch
-                        {
-                            return;
+                    // Zero-copy alias in disk index when another track/album/library entry already has this cover!
+                    let mut copied = false;
+                    if let Some(src_key) = lookup_url_key(url) {
+                        if src_key != key {
+                            if gen_atom.load(Ordering::Relaxed) != gen
+                                || cache_epoch.load(Ordering::SeqCst) != start_epoch
+                            {
+                                return;
+                            }
+                            if cache::alias_cover_thumb(src_key.0, src_key.1, key.0, key.1) {
+                                saved += 1;
+                                copied = true;
+                            } else {
+                                remove_url_key_if_eq(url, src_key);
+                            }
                         }
-                        cache::save_cover_thumb(key.0, key.1, &bgra);
-                        fetched += 1;
+                    }
+                    if !copied {
+                        if let Some(bgra) = cover::fetch_and_decode_thumb(url, "") {
+                            if gen_atom.load(Ordering::Relaxed) != gen
+                                || cache_epoch.load(Ordering::SeqCst) != start_epoch
+                            {
+                                return;
+                            }
+                            cache::save_cover_thumb(key.0, key.1, &bgra);
+                            register_cached_url(url, key);
+                            saved += 1;
+                        }
                     }
                     done += 1;
-                    if fetched > 0 && (done % 25 == 0 || done == total) {
+                    if saved > 0 && (done % 25 == 0 || done == total) {
+                        cache::flush_cover_index();
                         let fin = done == total;
                         if fin {
                             posted_finished = true;
@@ -748,9 +977,14 @@ impl ThumbScheduler {
                             },
                         );
                     }
-                    thread::sleep(std::time::Duration::from_millis(25));
+                    if !copied {
+                        thread::sleep(std::time::Duration::from_millis(25));
+                    }
                 }
-                if fetched > 0 && !posted_finished {
+                if saved > 0 {
+                    cache::flush_cover_index();
+                }
+                if saved > 0 && !posted_finished {
                     post_ui_msg(
                         hwnd_raw,
                         &ui_queue,
@@ -771,19 +1005,39 @@ fn worker_loop(
     ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
     cache_epoch: Arc<AtomicU64>,
 ) {
+    let mut dirty_idx = false;
     loop {
         let job = {
             let (lock, cv) = &*inner;
             let Ok(mut st) = lock.lock() else {
+                if dirty_idx {
+                    cache::flush_cover_index();
+                }
                 return;
             };
             while st.urgent.is_empty() && st.lookahead.is_empty() && !st.stopped {
+                if dirty_idx {
+                    dirty_idx = false;
+                    drop(st);
+                    cache::flush_cover_index();
+                    st = match lock.lock() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    if !st.urgent.is_empty() || !st.lookahead.is_empty() || st.stopped {
+                        break;
+                    }
+                }
                 let Ok(next) = cv.wait(st) else {
                     return;
                 };
                 st = next;
             }
             if st.stopped {
+                drop(st);
+                if dirty_idx {
+                    cache::flush_cover_index();
+                }
                 return;
             }
             let j = st
@@ -801,15 +1055,38 @@ fn worker_loop(
 
         let ep = cache_epoch.load(Ordering::SeqCst);
         let bgra = if let Some(cached) = cache::load_cover_thumb(job.key.0, job.key.1) {
+            register_cached_url(&job.url, job.key);
             Some(cached)
         } else {
-            let fetched = cover::fetch_and_decode_thumb(&job.url, "");
-            if let (Some(ref bytes), true) = (&fetched, job.save_to_disk) {
-                if cache_epoch.load(Ordering::SeqCst) == ep {
-                    cache::save_cover_thumb(job.key.0, job.key.1, bytes);
+            let mut from_url = None;
+            if let Some(src_key) = lookup_url_key(&job.url) {
+                if src_key != job.key {
+                    if let Some(cached) = cache::load_cover_thumb(src_key.0, src_key.1) {
+                        if job.save_to_disk && cache_epoch.load(Ordering::SeqCst) == ep {
+                            if cache::alias_cover_thumb(src_key.0, src_key.1, job.key.0, job.key.1)
+                            {
+                                dirty_idx = true;
+                            }
+                        }
+                        from_url = Some(cached);
+                    } else {
+                        remove_url_key_if_eq(&job.url, src_key);
+                    }
                 }
             }
-            fetched
+            if from_url.is_some() {
+                from_url
+            } else {
+                let fetched = cover::fetch_and_decode_thumb(&job.url, "");
+                if let Some(ref bytes) = fetched {
+                    if job.save_to_disk && cache_epoch.load(Ordering::SeqCst) == ep {
+                        cache::save_cover_thumb(job.key.0, job.key.1, bytes);
+                        dirty_idx = true;
+                        register_cached_url(&job.url, job.key);
+                    }
+                }
+                fetched
+            }
         };
 
         if cache_epoch.load(Ordering::SeqCst) != ep {
@@ -823,5 +1100,24 @@ fn worker_loop(
                 bgra,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical_cover_url;
+
+    #[test]
+    fn canonical_url_strips_query_and_userapi_shard() {
+        let a = "https://sun9-12.userapi.com/impg/abc123/xyz.jpg?size=135x135&quality=95&sign=111";
+        let b = "https://sun9-77.userapi.com/impg/abc123/xyz.jpg?size=68x68&sign=222";
+        assert_eq!(canonical_cover_url(a), "/impg/abc123/xyz.jpg");
+        assert_eq!(canonical_cover_url(a), canonical_cover_url(b));
+
+        let c = "https://cdn.example.com/art/1.jpg?token=foo#frag";
+        assert_eq!(canonical_cover_url(c), "https://cdn.example.com/art/1.jpg");
+
+        let d = "https://sun9-1.userapi.com/impg/abc.jpg?crop=0,0,100,100&sign=1";
+        assert_eq!(canonical_cover_url(d), d);
     }
 }

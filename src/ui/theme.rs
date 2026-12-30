@@ -95,6 +95,7 @@ struct GdiCache {
     pen_btn_active: HPEN,
     br_accent_row: HBRUSH,
     pen_accent_row: HPEN,
+    cover_mem_dc: HDC,
 }
 
 struct MarqueeState {
@@ -296,6 +297,9 @@ pub unsafe fn destroy_gdi_cache() {
     let c = GDI.with(|g| g.replace(GdiCache::default()));
     if !c.initialized {
         return;
+    }
+    if !c.cover_mem_dc.is_invalid() {
+        let _ = DeleteDC(c.cover_mem_dc);
     }
     for obj in [
         c.br_bg.into(),
@@ -1351,8 +1355,8 @@ pub unsafe extern "system" fn slider_wnd_proc(
         let _ = InvalidateRect(Some(hwnd), None, false);
         if is_seek {
             APP.with(|a| {
-                if let Ok(b) = a.try_borrow() {
-                    if let Some(app) = b.as_ref() {
+                if let Ok(mut b) = a.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
                         app.seek_to_ratio(r, commit);
                     }
                 }
@@ -1813,19 +1817,17 @@ pub unsafe extern "system" fn cover_wnd_proc(
                 if g.initialized {
                     FillRect(hdc, &rc, g.br_bg);
                 }
-                thread_local! {
-                    static COVER_MEM_DC: Cell<HDC> = Cell::new(HDC::default());
-                }
-                let mem = COVER_MEM_DC.with(|c| {
-                    let dc = c.get();
-                    if !dc.is_invalid() {
-                        dc
-                    } else {
-                        let ndc = CreateCompatibleDC(Some(hdc));
-                        c.set(ndc);
-                        ndc
+                let mem = if !g.cover_mem_dc.is_invalid() {
+                    g.cover_mem_dc
+                } else {
+                    let ndc = CreateCompatibleDC(Some(hdc));
+                    if !ndc.is_invalid() {
+                        let mut g2 = g;
+                        g2.cover_mem_dc = ndc;
+                        GDI.with(|c| c.set(g2));
                     }
-                });
+                    ndc
+                };
                 if !mem.is_invalid() {
                     let hbmp = HBITMAP(theme.cover_bmp as *mut _);
                     let old = SelectObject(mem, hbmp.into());
