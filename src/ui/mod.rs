@@ -5072,21 +5072,52 @@ unsafe extern "system" fn search_edit_proc(
 }
 
 /// Intercepts dragging the vertical scrollbar thumb on ListViews so moving the cursor
-/// far left/right outside the narrow scrollbar never triggers Windows' rubber-band snap-back.
+unsafe fn scroll_lv_to(hwnd: HWND, target_pos: i32) {
+    const LVM_GETTOPINDEX: u32 = 0x1027;
+    const LVM_SCROLL: u32 = 0x1014;
+    const LVM_GETITEMRECT: u32 = 0x100E;
+    let cur_top = SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0 as i32;
+    if target_pos == cur_top {
+        return;
+    }
+    let mut irc = RECT::default();
+    let row_h = if SendMessageW(
+        hwnd,
+        LVM_GETITEMRECT,
+        Some(WPARAM(cur_top.max(0) as usize)),
+        Some(LPARAM(&mut irc as *mut _ as isize)),
+    )
+    .0 != 0
+        && irc.bottom > irc.top
+    {
+        irc.bottom - irc.top
+    } else if theme::is_two_line_lists() {
+        TWO_LINE_ROW_H
+    } else {
+        ONE_LINE_ROW_H
+    };
+    let dy = (target_pos - cur_top).saturating_mul(row_h);
+    SendMessageW(hwnd, LVM_SCROLL, Some(WPARAM(0)), Some(LPARAM(dy as isize)));
+    if theme::is_two_line_lists() && theme::is_list_covers() {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Intercepts clicking/dragging anywhere on the ListView vertical scrollbar track (between arrows)
+/// so even a tiny 8px thumb on 3,000+ tracks is effortless to grab and dragging outside the narrow
+/// scrollbar NEVER triggers Windows' rubber-band snap-back.
 unsafe fn try_handle_vscroll_thumb_drag(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetCursorPos, GetScrollBarInfo, GetScrollInfo, OBJID_VSCROLL, SB_VERT, SCROLLBARINFO,
         SCROLLINFO, SIF_ALL,
     };
     const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const WM_NCLBUTTONDBLCLK: u32 = 0x00A3;
     const HTVSCROLL: usize = 7;
-    const LVM_GETTOPINDEX: u32 = 0x1027;
-    const LVM_SCROLL: u32 = 0x1014;
-    const LVM_GETITEMRECT: u32 = 0x100E;
 
     let hwnd_raw = hwnd.0 as isize;
     match msg {
-        WM_NCLBUTTONDOWN if wparam.0 == HTVSCROLL => {
+        WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if wparam.0 == HTVSCROLL => {
             let mut sbi = SCROLLBARINFO {
                 cbSize: std::mem::size_of::<SCROLLBARINFO>() as u32,
                 ..Default::default()
@@ -5103,25 +5134,35 @@ unsafe fn try_handle_vscroll_thumb_drag(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 return None;
             }
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let thumb_top = sbi.rcScrollBar.top + sbi.xyThumbTop;
-            let thumb_bottom = sbi.rcScrollBar.top + sbi.xyThumbBottom;
-            if y < thumb_top || y > thumb_bottom {
-                return None; // Arrows / track click -> let default scrollbar handle it.
-            }
             let track_top = sbi.rcScrollBar.top + sbi.dxyLineButton;
             let track_bottom = sbi.rcScrollBar.bottom - sbi.dxyLineButton;
-            let thumb_h = sbi.xyThumbBottom - sbi.xyThumbTop;
+            if y < track_top || y > track_bottom {
+                return None; // Top/bottom arrow buttons -> let default scrollbar handle it.
+            }
+            let thumb_top = sbi.rcScrollBar.top + sbi.xyThumbTop;
+            let thumb_bottom = sbi.rcScrollBar.top + sbi.xyThumbBottom;
+            let thumb_h = (sbi.xyThumbBottom - sbi.xyThumbTop).max(1);
             let travel = (track_bottom - track_top - thumb_h).max(1);
             let max_pos = (si.nMax - si.nPage as i32 + 1).max(0);
             if max_pos <= 0 {
                 return None;
             }
+            let on_thumb = y >= thumb_top - 4 && y <= thumb_bottom + 4;
+            let grab_offset_y = if on_thumb {
+                (y - thumb_top).clamp(0, thumb_h)
+            } else {
+                // Click anywhere on the track: jump thumb center immediately and keep dragging!
+                let ratio = ((y - thumb_h / 2 - track_top) as f64 / travel as f64).clamp(0.0, 1.0);
+                let target_pos = (ratio * max_pos as f64).round() as i32;
+                scroll_lv_to(hwnd, target_pos);
+                thumb_h / 2
+            };
             let _ = SetFocus(Some(hwnd));
             SetCapture(hwnd);
             VSCROLL_DRAG.with(|c| {
                 c.set(Some(VScrollDrag {
                     hwnd: hwnd_raw,
-                    grab_offset_y: y - thumb_top,
+                    grab_offset_y,
                     track_top,
                     travel,
                     max_pos,
@@ -5139,30 +5180,7 @@ unsafe fn try_handle_vscroll_thumb_drag(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let ratio = ((pt.y - d.grab_offset_y - d.track_top) as f64 / d.travel as f64)
                     .clamp(0.0, 1.0);
                 let target_pos = (ratio * d.max_pos as f64).round() as i32;
-                let cur_top = SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0 as i32;
-                if target_pos != cur_top {
-                    let mut irc = RECT::default();
-                    let row_h = if SendMessageW(
-                        hwnd,
-                        LVM_GETITEMRECT,
-                        Some(WPARAM(cur_top.max(0) as usize)),
-                        Some(LPARAM(&mut irc as *mut _ as isize)),
-                    )
-                    .0 != 0
-                        && irc.bottom > irc.top
-                    {
-                        irc.bottom - irc.top
-                    } else if theme::is_two_line_lists() {
-                        TWO_LINE_ROW_H
-                    } else {
-                        ONE_LINE_ROW_H
-                    };
-                    let dy = (target_pos - cur_top).saturating_mul(row_h);
-                    SendMessageW(hwnd, LVM_SCROLL, Some(WPARAM(0)), Some(LPARAM(dy as isize)));
-                    if theme::is_two_line_lists() && theme::is_list_covers() {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    }
-                }
+                scroll_lv_to(hwnd, target_pos);
             }
             Some(LRESULT(0))
         }
