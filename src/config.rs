@@ -444,17 +444,19 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
             return Err(e);
         }
     }
-    // Brief retry loop on transient Windows sharing violations (AV/indexer), NEVER fall back
-    // to truncating `path` directly!
+    // Brief retry loop ONLY on transient Windows sharing/access violations (AV/indexer),
+    // NEVER fall back to truncating `path` directly!
     let mut last_err = None;
     for attempt in 0..4 {
         match fs::rename(&tmp_path, path) {
             Ok(()) => return Ok(()),
             Err(e) => {
+                let transient = matches!(e.raw_os_error(), Some(5 | 32 | 33));
                 last_err = Some(e);
-                if attempt < 3 {
-                    std::thread::sleep(std::time::Duration::from_millis(15 << attempt));
+                if !transient || attempt == 3 {
+                    break;
                 }
+                std::thread::sleep(std::time::Duration::from_millis(15 << attempt));
             }
         }
     }

@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const PLAYLISTS_MAGIC: &[u8; 4] = b"VKP2";
@@ -85,8 +85,76 @@ const MAX_DISK_COVERS: usize = 5_000; // 5,000 UNIQUE covers (~45 MB max on disk
 struct CoverIndex {
     /// `(owner_id, track_id) -> content_hash (FNV-1a 64-bit)`
     map: HashMap<(i64, i64), u64>,
+    /// `content_hash -> number of track keys referencing it` (O(1) orphan tracking!)
+    refs: HashMap<u64, u32>,
     dirty: bool,
+    dirty_gen: u64,
     epoch: u64,
+}
+
+impl CoverIndex {
+    fn from_map(map: HashMap<(i64, i64), u64>, epoch: u64) -> Self {
+        let mut refs: HashMap<u64, u32> = HashMap::new();
+        for &h in map.values() {
+            *refs.entry(h).or_insert(0) += 1;
+        }
+        Self {
+            map,
+            refs,
+            dirty: false,
+            dirty_gen: 0,
+            epoch,
+        }
+    }
+
+    fn reset(&mut self, epoch: u64) {
+        self.map.clear();
+        self.refs.clear();
+        self.dirty = false;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
+        self.epoch = epoch;
+    }
+
+    fn set_mapping(&mut self, key: (i64, i64), hash: u64) -> Option<u64> {
+        let prev = self.map.insert(key, hash);
+        if prev == Some(hash) {
+            return None;
+        }
+        *self.refs.entry(hash).or_insert(0) += 1;
+        self.dirty = true;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
+        if let Some(old) = prev {
+            if let Some(cnt) = self.refs.get_mut(&old) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    self.refs.remove(&old);
+                    return Some(old);
+                }
+            }
+        }
+        None
+    }
+
+    fn remove_mapping(&mut self, key: (i64, i64)) -> Option<u64> {
+        let old = self.map.remove(&key)?;
+        self.dirty = true;
+        self.dirty_gen = self.dirty_gen.wrapping_add(1);
+        if let Some(cnt) = self.refs.get_mut(&old) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.refs.remove(&old);
+                return Some(old);
+            }
+        }
+        None
+    }
+
+    fn rebuild_refs(&mut self) {
+        self.refs.clear();
+        for &h in self.map.values() {
+            *self.refs.entry(h).or_insert(0) += 1;
+        }
+    }
 }
 
 static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -95,6 +163,13 @@ static MIGRATING: AtomicBool = AtomicBool::new(false);
 fn maint_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Lock ordering: ALWAYS `maint_lock` -> `cover_disk_lock` -> `cover_index`.
+/// Shared readers write individual cover files; exclusive writers delete orphans, prune, or clear cache.
+fn cover_disk_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
 }
 
 /// Waits on background threads until startup cover migration/GC finishes.
@@ -143,11 +218,7 @@ fn cover_index() -> &'static Mutex<CoverIndex> {
     IDX.get_or_init(|| {
         let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
         let map = load_cover_index_from_disk();
-        Mutex::new(CoverIndex {
-            map,
-            dirty: false,
-            epoch,
-        })
+        Mutex::new(CoverIndex::from_map(map, epoch))
     })
 }
 
@@ -181,35 +252,51 @@ fn write_hash_file_if_missing(hash: u64, bgra: &[u8]) {
 }
 
 /// Persists `covers.idx` atomically if modified since the last flush.
+/// Never holds `cover_index()` lock across blocking disk I/O so `WM_PAINT` is never stalled!
 pub fn flush_cover_index() {
-    let Ok(mut idx) = cover_index().lock() else {
+    let Ok(_disk_rd) = cover_disk_lock().read() else {
         return;
     };
-    let cur_epoch = CACHE_EPOCH.load(Ordering::SeqCst);
-    if idx.epoch != cur_epoch {
-        idx.map.clear();
-        idx.dirty = false;
-        idx.epoch = cur_epoch;
-        return;
+    let (buf, snap_gen, epoch) = {
+        let Ok(mut idx) = cover_index().lock() else {
+            return;
+        };
+        let cur_epoch = CACHE_EPOCH.load(Ordering::SeqCst);
+        if idx.epoch != cur_epoch {
+            idx.reset(cur_epoch);
+            return;
+        }
+        if !idx.dirty {
+            return;
+        }
+        let mut buf = Vec::with_capacity(8 + idx.map.len() * 24);
+        buf.extend_from_slice(COVERS_IDX_MAGIC);
+        buf.extend_from_slice(&(idx.map.len() as u32).to_le_bytes());
+        for (&(oid, tid), &hash) in &idx.map {
+            buf.extend_from_slice(&oid.to_le_bytes());
+            buf.extend_from_slice(&tid.to_le_bytes());
+            buf.extend_from_slice(&hash.to_le_bytes());
+        }
+        (buf, idx.dirty_gen, cur_epoch)
+    };
+    if atomic_write(&covers_index_path(), &buf).is_ok() {
+        if let Ok(mut idx) = cover_index().lock() {
+            if idx.epoch == epoch && idx.dirty_gen == snap_gen {
+                idx.dirty = false;
+            }
+        }
     }
-    if !idx.dirty {
-        return;
-    }
-    let mut buf = Vec::with_capacity(8 + idx.map.len() * 24);
-    buf.extend_from_slice(COVERS_IDX_MAGIC);
-    buf.extend_from_slice(&(idx.map.len() as u32).to_le_bytes());
-    for (&(oid, tid), &hash) in &idx.map {
-        buf.extend_from_slice(&oid.to_le_bytes());
-        buf.extend_from_slice(&tid.to_le_bytes());
-        buf.extend_from_slice(&hash.to_le_bytes());
-    }
-    let _ = atomic_write(&covers_index_path(), &buf);
-    idx.dirty = false;
 }
 
-/// Fast non-allocating check whether a track's cover hash is already indexed.
-pub fn has_cover_thumb(owner_id: i64, track_id: i64) -> bool {
-    cover_thumb_hash(owner_id, track_id).is_some()
+/// Takes a single-lock snapshot of all indexed `(owner_id, track_id) -> content_hash` entries.
+pub fn snapshot_cover_hashes() -> HashMap<(i64, i64), u64> {
+    let Ok(idx) = cover_index().lock() else {
+        return HashMap::new();
+    };
+    if idx.epoch != CACHE_EPOCH.load(Ordering::SeqCst) {
+        return HashMap::new();
+    }
+    idx.map.clone()
 }
 
 /// Fast in-memory lookup returning the FNV-1a content hash for a cached track cover (0 disk I/O).
@@ -246,8 +333,7 @@ pub fn load_cover_thumb_by_hash(hash: u64) -> Option<Box<[u8]>> {
 pub fn prune_stale_cover_key(owner_id: i64, track_id: i64, hash: u64) {
     if let Ok(mut idx) = cover_index().lock() {
         if idx.map.get(&(owner_id, track_id)).copied() == Some(hash) {
-            idx.map.remove(&(owner_id, track_id));
-            idx.dirty = true;
+            let _ = idx.remove_mapping((owner_id, track_id));
         }
     }
 }
@@ -278,8 +364,14 @@ pub fn save_cover_thumb(owner_id: i64, track_id: i64, bgra: &[u8]) {
     }
     let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
     let hash = crate::cover::fnv1a64(bgra);
-    write_hash_file_if_missing(hash, bgra);
     let orphan_hash = {
+        let Ok(_disk_rd) = cover_disk_lock().read() else {
+            return;
+        };
+        if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+            return;
+        }
+        write_hash_file_if_missing(hash, bgra);
         let Ok(mut idx) = cover_index().lock() else {
             return;
         };
@@ -287,17 +379,19 @@ pub fn save_cover_thumb(owner_id: i64, track_id: i64, bgra: &[u8]) {
             return;
         }
         if idx.epoch != epoch {
-            idx.map.clear();
-            idx.epoch = epoch;
+            idx.reset(epoch);
         }
-        let prev = idx.map.insert((owner_id, track_id), hash);
-        if prev != Some(hash) {
-            idx.dirty = true;
-        }
-        prev.filter(|&old| old != hash && !idx.map.values().any(|&v| v == old))
+        idx.set_mapping((owner_id, track_id), hash)
     };
     if let Some(old) = orphan_hash {
-        let _ = fs::remove_file(cover_hash_path(old));
+        if let Ok(_disk_wr) = cover_disk_lock().write() {
+            let still_unreferenced = cover_index()
+                .lock()
+                .is_ok_and(|idx| !idx.refs.contains_key(&old));
+            if still_unreferenced {
+                let _ = fs::remove_file(cover_hash_path(old));
+            }
+        }
     }
 }
 
@@ -306,6 +400,12 @@ pub fn save_cover_thumb(owner_id: i64, track_id: i64, bgra: &[u8]) {
 pub fn alias_cover_thumb(src_oid: i64, src_tid: i64, dst_oid: i64, dst_tid: i64) -> bool {
     let want = crate::cover::THUMB_BYTES as u64;
     let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
+    let Ok(_disk_rd) = cover_disk_lock().read() else {
+        return false;
+    };
+    if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+        return false;
+    }
     let hash = {
         let Ok(idx) = cover_index().lock() else {
             return false;
@@ -319,41 +419,44 @@ pub fn alias_cover_thumb(src_oid: i64, src_tid: i64, dst_oid: i64, dst_tid: i64)
         h
     };
     if !fs::metadata(cover_hash_path(hash)).is_ok_and(|m| m.len() == want) {
-        if let Ok(mut idx) = cover_index().lock() {
-            if idx.map.get(&(src_oid, src_tid)).copied() == Some(hash) {
-                idx.map.remove(&(src_oid, src_tid));
-                idx.dirty = true;
+        prune_stale_cover_key(src_oid, src_tid, hash);
+        return false;
+    }
+    let orphan_hash = {
+        let Ok(mut idx) = cover_index().lock() else {
+            return false;
+        };
+        if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+            return false;
+        }
+        if idx.epoch != epoch {
+            idx.reset(epoch);
+        }
+        idx.set_mapping((dst_oid, dst_tid), hash)
+    };
+    drop(_disk_rd);
+    if let Some(old) = orphan_hash {
+        if let Ok(_disk_wr) = cover_disk_lock().write() {
+            let still_unreferenced = cover_index()
+                .lock()
+                .is_ok_and(|idx| !idx.refs.contains_key(&old));
+            if still_unreferenced {
+                let _ = fs::remove_file(cover_hash_path(old));
             }
         }
-        return false;
-    }
-    let Ok(mut idx) = cover_index().lock() else {
-        return false;
-    };
-    if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
-        return false;
-    }
-    if idx.epoch != epoch {
-        idx.map.clear();
-        idx.epoch = epoch;
-    }
-    if idx.map.insert((dst_oid, dst_tid), hash) != Some(hash) {
-        idx.dirty = true;
     }
     true
 }
 
 pub fn delete_cover_thumb(owner_id: i64, track_id: i64) {
+    let Ok(_disk_wr) = cover_disk_lock().write() else {
+        return;
+    };
     let orphan_hash = {
         let Ok(mut idx) = cover_index().lock() else {
             return;
         };
-        let Some(old) = idx.map.remove(&(owner_id, track_id)) else {
-            let _ = fs::remove_file(legacy_cover_thumb_path(owner_id, track_id));
-            return;
-        };
-        idx.dirty = true;
-        (!idx.map.values().any(|&v| v == old)).then_some(old)
+        idx.remove_mapping((owner_id, track_id))
     };
     if let Some(old) = orphan_hash {
         let _ = fs::remove_file(cover_hash_path(old));
@@ -427,7 +530,20 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
     let want = crate::cover::THUMB_BYTES as u64;
     let live_keys = collect_live_track_keys();
 
-    // Pass 1: clean corrupt/stale files and (on startup) migrate legacy `{oid}_{tid}.raw` -> `h_{hash}.raw`.
+    // Exclusive disk guard prevents concurrent `save_cover_thumb`/`alias_cover_thumb`/`clear_all`
+    // from racing with directory enumeration, reconciliation, and orphan removal.
+    let Ok(_disk_wr) = cover_disk_lock().write() else {
+        return;
+    };
+    if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+        return;
+    }
+
+    // Single `read_dir` pass: clean stale `.tmp`/corrupt `.raw`, collect valid `h_*.raw`,
+    // and collect any legacy `{oid}_{tid}.raw` files for one-time migration.
+    let mut disk_hashes: Vec<(u64, SystemTime, PathBuf)> = Vec::new();
+    let mut disk_hash_set: HashSet<u64> = HashSet::new();
+    let mut legacy_files: Vec<((i64, i64), PathBuf)> = Vec::new();
     if let Ok(rd) = fs::read_dir(covers_dir_path()) {
         for entry in rd.flatten() {
             if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
@@ -458,29 +574,13 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
                         let _ = fs::remove_file(p);
                         continue;
                     }
-                    if migrate_legacy {
+                    if let Some(hash) = parse_hash_filename(fname) {
+                        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+                        disk_hash_set.insert(hash);
+                        disk_hashes.push((hash, mtime, p));
+                    } else if migrate_legacy {
                         if let Some(key) = parse_legacy_filename(fname) {
-                            if !live_keys.is_empty() && !live_keys.contains(&key) {
-                                let _ = fs::remove_file(p);
-                                continue;
-                            }
-                            if let Some(bgra) = read_exact_thumb(&p) {
-                                let hash = crate::cover::fnv1a64(&bgra);
-                                write_hash_file_if_missing(hash, &bgra);
-                                if let Ok(mut idx) = cover_index().lock() {
-                                    if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
-                                        return;
-                                    }
-                                    if idx.epoch != epoch {
-                                        idx.map.clear();
-                                        idx.epoch = epoch;
-                                    }
-                                    if idx.map.insert(key, hash) != Some(hash) {
-                                        idx.dirty = true;
-                                    }
-                                }
-                                let _ = fs::remove_file(p);
-                            }
+                            legacy_files.push((key, p));
                         }
                     }
                 }
@@ -489,36 +589,45 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
         }
     }
 
+    // Only set `MIGRATING` when legacy files actually exist (avoids UI-thread legacy probes on normal boots!).
+    if !legacy_files.is_empty() {
+        MIGRATING.store(true, Ordering::Release);
+        for (key, p) in legacy_files {
+            if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+                MIGRATING.store(false, Ordering::Release);
+                return;
+            }
+            if !live_keys.is_empty() && !live_keys.contains(&key) {
+                let _ = fs::remove_file(p);
+                continue;
+            }
+            if let Some(bgra) = read_exact_thumb(&p) {
+                let hash = crate::cover::fnv1a64(&bgra);
+                write_hash_file_if_missing(hash, &bgra);
+                if disk_hash_set.insert(hash) {
+                    disk_hashes.push((hash, SystemTime::now(), cover_hash_path(hash)));
+                }
+                if let Ok(mut idx) = cover_index().lock() {
+                    if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+                        MIGRATING.store(false, Ordering::Release);
+                        return;
+                    }
+                    if idx.epoch != epoch {
+                        idx.reset(epoch);
+                    }
+                    let _ = idx.set_mapping(key, hash);
+                }
+                let _ = fs::remove_file(p);
+            }
+        }
+        MIGRATING.store(false, Ordering::Release);
+    }
+
     if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
         return;
     }
 
-    // Pass 2: collect valid `h_*.raw` files currently on disk.
-    let mut disk_hashes: Vec<(u64, SystemTime, PathBuf)> = Vec::new();
-    let mut disk_hash_set: HashSet<u64> = HashSet::new();
-    if let Ok(rd) = fs::read_dir(covers_dir_path()) {
-        for entry in rd.flatten() {
-            let fname_os = entry.file_name();
-            let Some(fname) = fname_os.to_str() else {
-                continue;
-            };
-            let Some(hash) = parse_hash_filename(fname) else {
-                continue;
-            };
-            let Ok(meta) = entry.metadata() else {
-                continue;
-            };
-            if meta.len() != want {
-                let _ = fs::remove_file(entry.path());
-                continue;
-            }
-            let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-            disk_hash_set.insert(hash);
-            disk_hashes.push((hash, mtime, entry.path()));
-        }
-    }
-
-    // Pass 3: reconcile index (drop missing files & orphaned tracks deleted from all playlists).
+    // Reconcile index (drop missing files & orphaned tracks deleted from all playlists).
     let live_hashes: HashSet<u64> = {
         let Ok(mut idx) = cover_index().lock() else {
             return;
@@ -527,8 +636,7 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
             return;
         }
         if idx.epoch != epoch {
-            idx.map.clear();
-            idx.epoch = epoch;
+            idx.reset(epoch);
         }
         let before = idx.map.len();
         idx.map.retain(|k, h| {
@@ -536,11 +644,13 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
         });
         if idx.map.len() != before {
             idx.dirty = true;
+            idx.dirty_gen = idx.dirty_gen.wrapping_add(1);
+            idx.rebuild_refs();
         }
-        idx.map.values().copied().collect()
+        idx.refs.keys().copied().collect()
     };
 
-    // Pass 4: remove unreferenced `h_*.raw` files (skip files modified < 5 min ago to avoid racing active downloads).
+    // Remove unreferenced `h_*.raw` files (skip files modified < 5 min ago to avoid racing active downloads).
     let mut kept: Vec<(u64, SystemTime, PathBuf)> = Vec::with_capacity(disk_hashes.len());
     for (hash, mtime, path) in disk_hashes {
         if live_hashes.contains(&hash) {
@@ -555,7 +665,7 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
         }
     }
 
-    // Pass 5: enforce hard cap on unique covers on disk.
+    // Enforce hard cap on unique covers on disk.
     if kept.len() > MAX_DISK_COVERS {
         kept.sort_unstable_by_key(|(_, ts, _)| *ts);
         let drop_n = kept.len() - MAX_DISK_COVERS;
@@ -565,15 +675,42 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
             dropped.insert(h);
         }
         if let Ok(mut idx) = cover_index().lock() {
-            let before = idx.map.len();
-            idx.map.retain(|_, h| !dropped.contains(h));
-            if idx.map.len() != before {
-                idx.dirty = true;
+            if idx.epoch == epoch {
+                let before = idx.map.len();
+                idx.map.retain(|_, h| !dropped.contains(h));
+                if idx.map.len() != before {
+                    idx.dirty = true;
+                    idx.dirty_gen = idx.dirty_gen.wrapping_add(1);
+                    idx.rebuild_refs();
+                }
             }
         }
     }
 
-    flush_cover_index();
+    // Flush index while still holding exclusive disk lock (no `cover_index()` lock held during write!).
+    let flush_snap = cover_index().lock().ok().and_then(|idx| {
+        if idx.epoch != epoch || !idx.dirty {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(8 + idx.map.len() * 24);
+        buf.extend_from_slice(COVERS_IDX_MAGIC);
+        buf.extend_from_slice(&(idx.map.len() as u32).to_le_bytes());
+        for (&(oid, tid), &hash) in &idx.map {
+            buf.extend_from_slice(&oid.to_le_bytes());
+            buf.extend_from_slice(&tid.to_le_bytes());
+            buf.extend_from_slice(&hash.to_le_bytes());
+        }
+        Some((buf, idx.dirty_gen))
+    });
+    if let Some((buf, snap_gen)) = flush_snap {
+        if atomic_write(&covers_index_path(), &buf).is_ok() {
+            if let Ok(mut idx) = cover_index().lock() {
+                if idx.epoch == epoch && idx.dirty_gen == snap_gen {
+                    idx.dirty = false;
+                }
+            }
+        }
+    }
 }
 
 /// Migrates legacy per-track `.raw` files into deduplicated hash files, removes corrupt/stale `.tmp`
@@ -583,9 +720,7 @@ pub fn clear_legacy_covers() {
         return;
     };
     let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
-    MIGRATING.store(true, Ordering::Release);
     prune_covers_inner(epoch, true);
-    MIGRATING.store(false, Ordering::Release);
 }
 
 /// Removes unreferenced cover files after playlists sync/change.
@@ -647,10 +782,9 @@ pub fn load_queue() -> Option<SavedQueue> {
 
 pub fn clear_all() {
     let new_epoch = CACHE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    let _disk_wr = cover_disk_lock().write();
     if let Ok(mut idx) = cover_index().lock() {
-        idx.map.clear();
-        idx.dirty = false;
-        idx.epoch = new_epoch;
+        idx.reset(new_epoch);
     }
     let _ = fs::remove_dir_all(cache_dir_path());
 }

@@ -111,7 +111,9 @@ pub fn build_streaming_http_agent() -> ureq::Agent {
         .tls_config(tls)
         .timeout_global(None)
         .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_send_request(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(12)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
         .max_idle_connections(2)
         .max_idle_connections_per_host(2)
         .http_status_as_error(false)
@@ -1305,18 +1307,24 @@ impl VkClient {
                     let t2 = String::from_utf8(raw2).map_err(|e| format!("UTF-8 variant: {e}"))?;
                     pl = crate::hls::parse_m3u8(&pl_url, &t2)?;
                 }
-                let mut key_cache: HashMap<Arc<str>, Box<[u8]>> = HashMap::new();
+                let mut key_cache: HashMap<Arc<str>, [u8; 16]> = HashMap::new();
                 let mut wrote_any = false;
                 let mut is_aac = false;
                 for seg in &pl.segments {
                     let raw = get_checked(&self.agent, &seg.url, 16 * 1024 * 1024)?;
                     let dec = if let Some(ref ku) = seg.key_uri {
-                        if !key_cache.contains_key(ku) {
+                        let key16 = if let Some(&k) = key_cache.get(ku) {
+                            k
+                        } else {
                             let kb = get_checked(&self.agent, ku, 64 * 1024)?;
-                            key_cache.insert(ku.clone(), kb.into_boxed_slice());
-                        }
-                        let key = key_cache.get(ku).map(|b| &**b).unwrap_or(&[]);
-                        crate::hls::decrypt_aes128_cbc_smart(key, seg.iv, seg.seq, raw)?
+                            let k16 = crate::hls::normalize_aes_key(&kb)?;
+                            if key_cache.len() >= 32 {
+                                key_cache.clear();
+                            }
+                            key_cache.insert(ku.clone(), k16);
+                            k16
+                        };
+                        crate::hls::decrypt_aes128_cbc_smart(&key16, seg.iv, seg.seq, raw)?
                     } else {
                         raw
                     };

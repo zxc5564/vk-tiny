@@ -58,6 +58,8 @@ struct QrDlgState {
     modules: Option<(usize, Vec<bool>)>,
     inbox: Arc<Mutex<VecDeque<QrWorkerMsg>>>,
     stop: Arc<AtomicBool>,
+    refresh_req: Arc<AtomicBool>,
+    worker_alive: Arc<AtomicBool>,
     english: bool,
 }
 
@@ -80,12 +82,21 @@ fn encode_qr(url: &str) -> Option<(usize, Vec<bool>)> {
 fn spawn_qr_worker(
     hwnd: HWND,
     english: bool,
-) -> (Arc<Mutex<VecDeque<QrWorkerMsg>>>, Arc<AtomicBool>) {
+) -> (
+    Arc<Mutex<VecDeque<QrWorkerMsg>>>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+) {
     let inbox = Arc::new(Mutex::new(VecDeque::new()));
     let stop = Arc::new(AtomicBool::new(false));
+    let refresh_req = Arc::new(AtomicBool::new(false));
+    let worker_alive = Arc::new(AtomicBool::new(true));
     let inbox_w = inbox.clone();
     let stop_w = stop.clone();
     let stop_send = stop.clone();
+    let refresh_w = refresh_req.clone();
+    let alive_w = worker_alive.clone();
     let hwnd_raw = hwnd.0 as isize;
 
     let send = move |msg: QrWorkerMsg| {
@@ -101,7 +112,16 @@ fn spawn_qr_worker(
     };
 
     thread::spawn(move || {
-        while !stop_w.load(Ordering::Relaxed) {
+        struct AliveGuard(Arc<AtomicBool>);
+        impl Drop for AliveGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _alive_guard = AliveGuard(alive_w);
+
+        'outer: while !stop_w.load(Ordering::Relaxed) {
+            refresh_w.store(false, Ordering::Relaxed);
             send(QrWorkerMsg::Status(
                 if english {
                     "Requesting QR code from VK...".into()
@@ -121,6 +141,9 @@ fn spawn_qr_worker(
             if stop_w.load(Ordering::Relaxed) {
                 return;
             }
+            if refresh_w.swap(false, Ordering::Relaxed) {
+                continue 'outer;
+            }
             send(QrWorkerMsg::Ready(ch.clone()));
 
             let mut scanned_shown = false;
@@ -129,11 +152,17 @@ fn spawn_qr_worker(
                     if stop_w.load(Ordering::Relaxed) {
                         return;
                     }
+                    if refresh_w.load(Ordering::Relaxed) {
+                        continue 'outer;
+                    }
                     thread::sleep(Duration::from_millis(100));
                 }
                 let poll = vk_qr::poll_qr_status(&ch);
                 if stop_w.load(Ordering::Relaxed) {
                     return;
+                }
+                if refresh_w.load(Ordering::Relaxed) {
+                    continue 'outer;
                 }
                 match poll {
                     QrPollState::Waiting => {}
@@ -198,7 +227,7 @@ fn spawn_qr_worker(
         }
     });
 
-    (inbox, stop)
+    (inbox, stop, refresh_req, worker_alive)
 }
 
 pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
@@ -377,7 +406,7 @@ pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
             let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), None);
         }
 
-        let (inbox, stop) = spawn_qr_worker(dlg, english);
+        let (inbox, stop, refresh_req, worker_alive) = spawn_qr_worker(dlg, english);
         QR_STATE.with(|s| {
             *s.borrow_mut() = Some(QrDlgState {
                 outcome: QrDialogOutcome::Cancelled,
@@ -387,6 +416,8 @@ pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
                 modules: None,
                 inbox,
                 stop,
+                refresh_req,
+                worker_alive,
                 english,
             });
         });
@@ -549,11 +580,19 @@ unsafe extern "system" fn qr_dlg_proc(
                 ID_QR_BTN_REFRESH => {
                     let ui = QR_STATE.with(|s| {
                         if let Some(ref mut st) = *s.borrow_mut() {
-                            st.stop.store(true, Ordering::Relaxed);
                             st.modules = None;
-                            let (inbox, stop) = spawn_qr_worker(hwnd, st.english);
-                            st.inbox = inbox;
-                            st.stop = stop;
+                            if st.worker_alive.load(Ordering::Acquire)
+                                && !st.stop.load(Ordering::Relaxed)
+                            {
+                                st.refresh_req.store(true, Ordering::Relaxed);
+                            } else {
+                                let (inbox, stop, refresh_req, worker_alive) =
+                                    spawn_qr_worker(hwnd, st.english);
+                                st.inbox = inbox;
+                                st.stop = stop;
+                                st.refresh_req = refresh_req;
+                                st.worker_alive = worker_alive;
+                            }
                             return Some((st.canvas_hwnd, st.btn_refresh));
                         }
                         None

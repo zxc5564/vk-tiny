@@ -38,15 +38,15 @@ pub fn resolve_relative_url(base: &str, rel: &str) -> String {
     {
         return rel.to_string();
     }
-    let Some(scheme_end) = base.find("://") else {
+    let base_no_q = base.split(['?', '#']).next().unwrap_or(base);
+    let Some(scheme_end) = base_no_q.find("://") else {
         return rel.to_string();
     };
-    let scheme = &base[..scheme_end];
+    let scheme = &base_no_q[..scheme_end];
     if rel.starts_with("//") {
         return format!("{scheme}:{rel}");
     }
 
-    let base_no_q = base.split(['?', '#']).next().unwrap_or(base);
     let after_scheme = &base_no_q[scheme_end + 3..];
     let (authority, base_path) = match after_scheme.find('/') {
         Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
@@ -335,7 +335,7 @@ pub fn decrypt_aes128_cbc_smart(
     }
 }
 
-fn normalize_aes_key(raw: &[u8]) -> Result<[u8; 16], String> {
+pub fn normalize_aes_key(raw: &[u8]) -> Result<[u8; 16], String> {
     if raw.len() == 16 {
         let mut k = [0u8; 16];
         k.copy_from_slice(raw);
@@ -603,6 +603,12 @@ seg-2.ts\n\
     fn parse_hex_iv_rejects_non_ascii_without_panic() {
         assert_eq!(parse_hex_iv("0xкириллица"), None);
         assert_eq!(parse_hex_iv("0x00ff"), Some([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff]));
+    }
+
+    #[test]
+    fn resolve_relative_url_handles_query_before_scheme_without_panic() {
+        assert_eq!(resolve_relative_url("x?y://z", "seg.ts"), "seg.ts");
+        assert_eq!(resolve_relative_url("x#y://z", "seg.ts"), "seg.ts");
     }
 
     #[test]

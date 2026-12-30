@@ -23,7 +23,7 @@ const MAX_RAM_THUMBS: usize = 192; // default LRU cap (~1.7 MB max in RAM)
 pub const MAX_ALL_RAM_BITMAPS: usize = 4_000; // hard safety cap well under Windows 10,000 GDI limit
 const MAX_MISSING: usize = 512;
 const MAX_DISK_MISS: usize = 1_024;
-const MAX_URL_INDEX: usize = 4_096;
+const MAX_URL_INDEX: usize = 8_192;
 const WORKER_COUNT: usize = 3;
 
 /// Normalizes a VK/CDN cover URL for deduplicating identical covers across albums & playlists.
@@ -80,7 +80,11 @@ pub fn register_cached_url(url: &str, key: (i64, i64)) {
             return;
         }
         if map.len() >= MAX_URL_INDEX {
-            map.clear();
+            // Drop half the entries instead of wiping the whole dedup index.
+            let drop_keys: Vec<u64> = map.keys().copied().take(MAX_URL_INDEX / 2).collect();
+            for dk in drop_keys {
+                map.remove(&dk);
+            }
         }
         map.insert(h, key);
     }
@@ -324,11 +328,6 @@ pub fn clear_in_flight() {
     RAM_CACHE.with(|c| {
         c.borrow_mut().in_flight.clear();
     });
-}
-
-/// Snapshot of keys already loaded in the UI-thread RAM cache (avoids redundant disk reads).
-pub fn cached_keys_snapshot() -> HashSet<(i64, i64)> {
-    RAM_CACHE.with(|c| c.borrow().entries.keys().copied().collect())
 }
 
 /// Drops cached RAM entries not present in `keep` (used when switching playlists in all-RAM mode).
@@ -804,7 +803,14 @@ impl ThumbScheduler {
         if tracks.is_empty() {
             return;
         }
-        let already_in_ram = cached_keys_snapshot();
+        let (already_in_ram, already_in_ram_hashes): (HashSet<(i64, i64)>, HashSet<u64>) =
+            RAM_CACHE.with(|c| {
+                let st = c.borrow();
+                (
+                    st.entries.keys().copied().collect(),
+                    st.bitmaps.keys().copied().collect(),
+                )
+            });
         let gen_atom = self.ram_preload_gen.clone();
         let epoch = self.cache_epoch.load(Ordering::SeqCst);
         let ep_atom = self.cache_epoch.clone();
@@ -821,8 +827,9 @@ impl ThumbScheduler {
                     return;
                 }
                 cache::wait_cover_maintenance();
+                let hash_map = cache::snapshot_cover_hashes();
                 let mut seen_keys: HashSet<(i64, i64)> = HashSet::new();
-                let mut sent_hashes: HashSet<u64> = HashSet::new();
+                let mut sent_hashes: HashSet<u64> = already_in_ram_hashes;
                 let mut batch: Vec<((i64, i64), u64, Option<Box<[u8]>>)> = Vec::with_capacity(64);
                 for t in tracks.iter() {
                     if gen_atom.load(Ordering::Relaxed) != gen
@@ -831,27 +838,30 @@ impl ThumbScheduler {
                         return;
                     }
                     let key = (t.owner_id, t.id);
-                    if !seen_keys.insert(key)
-                        || already_in_ram.contains(&key)
-                        || !cache::has_cover_thumb(key.0, key.1)
-                    {
+                    if !seen_keys.insert(key) || already_in_ram.contains(&key) {
                         continue;
                     }
-                    let Some(bgra48) = cache::load_cover_thumb(key.0, key.1) else {
+                    let Some(&hash) = hash_map.get(&key) else {
                         continue;
                     };
                     if let Some(ref url) = t.cover_url {
                         register_cached_url(url, key);
                     }
-                    let hash = cover::fnv1a64(&bgra48);
                     let payload = if sent_hashes.contains(&hash) {
+                        // Already loaded/sent for another track sharing this album cover — 0 disk reads, 0 hashing!
                         None
                     } else if sent_hashes.len() >= MAX_ALL_RAM_BITMAPS {
-                        // Stop downscaling new unique bitmaps once the GDI safety cap is hit.
                         continue;
                     } else {
+                        let Some(bgra48) = cache::load_cover_thumb_by_hash(hash) else {
+                            cache::prune_stale_cover_key(key.0, key.1, hash);
+                            continue;
+                        };
+                        let Some(small) = cover::downscale_48_to_32(&bgra48) else {
+                            continue;
+                        };
                         sent_hashes.insert(hash);
-                        cover::downscale_48_to_32(&bgra48)
+                        Some(small)
                     };
                     batch.push((key, hash, payload));
                     if batch.len() >= 64 {
@@ -909,35 +919,14 @@ impl ThumbScheduler {
                     return;
                 }
                 cache::wait_cover_maintenance();
-                // Seed canonical-URL -> cached (owner_id, track_id) from library + current playlist.
-                if let Some(ref lib) = seed_tracks {
-                    for t in lib.iter() {
-                        let k = (t.owner_id, t.id);
-                        if cache::has_cover_thumb(k.0, k.1) {
-                            if let Some(ref url) = t.cover_url {
-                                register_cached_url(url, k);
-                            }
-                        }
-                    }
-                } else if library_owner_id > 0 {
-                    if let Some(lib) = cache::load_tracks(library_owner_id, -1) {
-                        for t in lib.iter() {
-                            let k = (t.owner_id, t.id);
-                            if cache::has_cover_thumb(k.0, k.1) {
-                                if let Some(ref url) = t.cover_url {
-                                    register_cached_url(url, k);
-                                }
-                            }
-                        }
-                    }
-                }
+                let hash_map = cache::snapshot_cover_hashes();
                 let mut seen_todo: HashSet<(i64, i64)> = HashSet::new();
                 let mut todo: Vec<((i64, i64), &str)> = Vec::new();
                 for t in tracks.iter() {
                     if let Some(ref url) = t.cover_url {
                         if !url.is_empty() {
                             let k = (t.owner_id, t.id);
-                            if cache::has_cover_thumb(k.0, k.1) {
+                            if hash_map.contains_key(&k) {
                                 register_cached_url(url, k);
                             } else if !missing_snapshot.contains(&k) && seen_todo.insert(k) {
                                 todo.push((k, url.as_ref()));
@@ -948,6 +937,28 @@ impl ThumbScheduler {
                 let total = todo.len();
                 if total == 0 {
                     return;
+                }
+                // Only read & parse library playlist `pl_-1.bin` when there are actually missing covers!
+                if let Some(ref lib) = seed_tracks {
+                    for t in lib.iter() {
+                        let k = (t.owner_id, t.id);
+                        if hash_map.contains_key(&k) {
+                            if let Some(ref url) = t.cover_url {
+                                register_cached_url(url, k);
+                            }
+                        }
+                    }
+                } else if library_owner_id > 0 {
+                    if let Some(lib) = cache::load_tracks(library_owner_id, -1) {
+                        for t in lib.iter() {
+                            let k = (t.owner_id, t.id);
+                            if hash_map.contains_key(&k) {
+                                if let Some(ref url) = t.cover_url {
+                                    register_cached_url(url, k);
+                                }
+                            }
+                        }
+                    }
                 }
                 let mut done = 0usize;
                 let mut saved = 0usize;

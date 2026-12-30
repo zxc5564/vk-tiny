@@ -46,7 +46,7 @@ enum PrefetchedAudio {
         url: String,
         playlist: HlsPlaylist,
         first_seg_bytes: Vec<u8>,
-        keys: HashMap<Arc<str>, Box<[u8]>>,
+        keys: HashMap<Arc<str>, [u8; 16]>,
     },
     DirectPrefix {
         url: String,
@@ -146,6 +146,7 @@ struct BoundedHttpSource {
     generation: u64,
     source_info: (ureq::Agent, String, String, String),
     reconnects_left: u8,
+    bytes_since_reconnect: u64,
 }
 
 impl BoundedHttpSource {
@@ -170,6 +171,7 @@ impl BoundedHttpSource {
             generation,
             source_info: (agent, url, cookie_header, ua),
             reconnects_left: 3,
+            bytes_since_reconnect: 0,
         }
     }
 
@@ -195,6 +197,7 @@ impl BoundedHttpSource {
             generation,
             source_info: (agent, url, cookie_header, ua),
             reconnects_left: 3,
+            bytes_since_reconnect: 0,
         }
     }
 
@@ -213,6 +216,7 @@ impl BoundedHttpSource {
     }
 
     fn open_at(&mut self, offset: u64) -> io::Result<()> {
+        self.bytes_since_reconnect = 0;
         let (ref agent, ref url, ref cookie, ref ua) = self.source_info;
         let mut req = agent
             .get(url)
@@ -307,6 +311,12 @@ impl BoundedHttpSource {
                     if premature && self.reconnects_left > 0 {
                         self.reconnects_left -= 1;
                         self.reader = None;
+                        for _ in 0..6 {
+                            if self.state.generation.load(Ordering::Relaxed) != self.generation {
+                                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                            }
+                            thread::sleep(Duration::from_millis(50));
+                        }
                         self.ensure_reader()?;
                         continue;
                     }
@@ -315,7 +325,8 @@ impl BoundedHttpSource {
                 }
                 Ok(n) => {
                     self.window.extend_from_slice(&chunk[..n]);
-                    if self.reconnects_left < 3 && self.window.len() >= 64 * 1024 {
+                    self.bytes_since_reconnect = self.bytes_since_reconnect.saturating_add(n as u64);
+                    if self.reconnects_left < 3 && self.bytes_since_reconnect >= 64 * 1024 {
                         self.reconnects_left = 3;
                     }
                 }
@@ -1091,12 +1102,14 @@ fn prefetch_hls_first_segment(
     let first = playlist.segments.first()?;
     let seg_bytes =
         fetch_bytes_with_retry(agent, &first.url, cookie, ua, MAX_SEG_BYTES, state, gen).ok()?;
-    let mut keys: HashMap<Arc<str>, Box<[u8]>> = HashMap::new();
+    let mut keys: HashMap<Arc<str>, [u8; 16]> = HashMap::new();
     if let Some(ref key_uri) = first.key_uri {
         if let Ok(k) =
             fetch_bytes_with_retry(agent, key_uri, cookie, ua, MAX_KEY_BYTES, state, gen)
         {
-            keys.insert(key_uri.clone(), k.into_boxed_slice());
+            if let Ok(k16) = crate::hls::normalize_aes_key(&k) {
+                keys.insert(key_uri.clone(), k16);
+            }
         }
     }
     Some(PrefetchedAudio::Hls {
@@ -1508,7 +1521,9 @@ fn play_hls_track(
 
             // In-place AES-128-CBC decrypt (zero extra 300 KB buffer copy; `raw_bytes` consumed!)
             let decrypted = if let Some(ref key_uri) = seg.key_uri {
-                if !key_cache.contains_key(key_uri) {
+                let key16 = if let Some(&k) = key_cache.get(key_uri) {
+                    k
+                } else {
                     let k = fetch_bytes_with_retry(
                         agent,
                         key_uri,
@@ -1518,10 +1533,14 @@ fn play_hls_track(
                         state,
                         generation,
                     )?;
-                    key_cache.insert(key_uri.clone(), k.into_boxed_slice());
-                }
-                let key = key_cache.get(key_uri).map(|b| &**b).unwrap_or(&[]);
-                decrypt_aes128_cbc_smart(key, seg.iv, seg.seq, raw_bytes)?
+                    let k16 = crate::hls::normalize_aes_key(&k)?;
+                    if key_cache.len() >= 32 {
+                        key_cache.clear();
+                    }
+                    key_cache.insert(key_uri.clone(), k16);
+                    k16
+                };
+                decrypt_aes128_cbc_smart(&key16, seg.iv, seg.seq, raw_bytes)?
             } else {
                 raw_bytes
             };

@@ -277,6 +277,11 @@ fn decode_with_wic_to_bgra(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<Box
             .CreateDecoderFromStream(&stream, ptr::null(), WICDecodeMetadataCacheOnLoad)
             .ok()?;
         let frame = decoder.GetFrame(0).ok()?;
+        let (mut img_w, mut img_h) = (0u32, 0u32);
+        frame.GetSize(&mut img_w, &mut img_h).ok()?;
+        if img_w == 0 || img_h == 0 || img_w > 4096 || img_h > 4096 {
+            return None;
+        }
 
         let converter = factory.CreateFormatConverter().ok()?;
         converter

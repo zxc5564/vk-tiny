@@ -6,6 +6,8 @@
 
 use crate::cover;
 use crate::vk_api::Track;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use windows::core::{factory, HSTRING};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Media::{
@@ -25,6 +27,12 @@ pub const IDM_SMTC_PLAY: usize = 226;
 pub const IDM_SMTC_PAUSE: usize = 227;
 pub const IDM_SMTC_STOP: usize = 228;
 
+struct CoverWorkerState {
+    pending: Option<((i64, i64), Box<[u8]>)>,
+    active_key: (i64, i64),
+    stopped: bool,
+}
+
 pub struct SmtcController {
     controls: Option<SystemMediaTransportControls>,
     token: i64,
@@ -32,6 +40,7 @@ pub struct SmtcController {
     last_status: Option<bool>, // None = stopped, Some(true) = playing, Some(false) = paused
     last_dur_ms: u64,
     pending_cover: Option<((i64, i64), Box<[u8]>)>,
+    cover_worker: Option<Arc<(Mutex<CoverWorkerState>, Condvar)>>,
 }
 
 impl SmtcController {
@@ -43,6 +52,7 @@ impl SmtcController {
             last_status: None,
             last_dur_ms: 0,
             pending_cover: None,
+            cover_worker: None,
         }
     }
 
@@ -125,6 +135,12 @@ impl SmtcController {
                 self.last_meta_key = (0, 0);
                 self.last_dur_ms = 0;
                 self.pending_cover = None;
+                if let Some(ref w) = self.cover_worker {
+                    if let Ok(mut st) = w.0.lock() {
+                        st.active_key = (0, 0);
+                        st.pending = None;
+                    }
+                }
                 let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Stopped);
                 if let Ok(updater) = smtc.DisplayUpdater() {
                     let _ = updater.ClearAll();
@@ -138,6 +154,12 @@ impl SmtcController {
         let meta_changed = key != self.last_meta_key;
         if meta_changed {
             self.last_meta_key = key;
+            if let Some(ref w) = self.cover_worker {
+                if let Ok(mut st) = w.0.lock() {
+                    st.active_key = key;
+                    st.pending = None;
+                }
+            }
             // Push timeline BEFORE `updater.Update()` so listeners (e.g. Pano Scrobbler) never read
             // the previous track's duration when `MediaPropertiesChanged` fires!
             self.update_timeline(pos_ms, dur_ms);
@@ -154,7 +176,7 @@ impl SmtcController {
             // Apply stashed cover immediately if `CoverLoaded` arrived before `UrlResolved`.
             if let Some((pk, bytes)) = self.pending_cover.take() {
                 if pk == key {
-                    self.apply_cover_bytes(&smtc, &bytes);
+                    self.enqueue_cover_bytes(&smtc, key, bytes);
                 }
             }
         } else if dur_ms > 0 && dur_ms != self.last_dur_ms {
@@ -212,38 +234,108 @@ impl SmtcController {
         }
         self.pending_cover = None;
         if let Some(ref smtc) = self.controls {
-            self.apply_cover_bytes(smtc, bgra);
+            let smtc_cl = smtc.clone();
+            self.enqueue_cover_bytes(&smtc_cl, key, Box::from(bgra));
         }
     }
 
-    fn apply_cover_bytes(&self, smtc: &SystemMediaTransportControls, bgra: &[u8]) {
-        let mut bmp = [0u8; 54 + cover::THUMB_BYTES];
-        encode_bgra_bmp_into(bgra, cover::THUMB_PX, &mut bmp);
-        let Ok(stream) = InMemoryRandomAccessStream::new() else {
-            return;
-        };
-        let Ok(out) = stream.GetOutputStreamAt(0) else {
-            return;
-        };
-        let Ok(writer) = DataWriter::CreateDataWriter(&out) else {
-            return;
-        };
-        if writer.WriteBytes(&bmp).is_err() {
-            return;
+    fn enqueue_cover_bytes(
+        &mut self,
+        smtc: &SystemMediaTransportControls,
+        key: (i64, i64),
+        bgra: Box<[u8]>,
+    ) {
+        if self.cover_worker.is_none() {
+            let shared = Arc::new((
+                Mutex::new(CoverWorkerState {
+                    pending: None,
+                    active_key: self.last_meta_key,
+                    stopped: false,
+                }),
+                Condvar::new(),
+            ));
+            let w_shared = shared.clone();
+            let smtc_w = smtc.clone();
+            let spawned = thread::Builder::new()
+                .name("vk-smtc".into())
+                .spawn(move || {
+                    loop {
+                        let (item_key, bytes) = {
+                            let (lock, cv) = &*w_shared;
+                            let Ok(mut st) = lock.lock() else {
+                                return;
+                            };
+                            while st.pending.is_none() && !st.stopped {
+                                let Ok(next) = cv.wait(st) else {
+                                    return;
+                                };
+                                st = next;
+                            }
+                            if st.stopped {
+                                return;
+                            }
+                            let Some(pair) = st.pending.take() else {
+                                continue;
+                            };
+                            if pair.0 != st.active_key {
+                                continue;
+                            }
+                            pair
+                        };
+                        let mut bmp = [0u8; 54 + cover::THUMB_BYTES];
+                        encode_bgra_bmp_into(&bytes, cover::THUMB_PX, &mut bmp);
+                        let Ok(stream) = InMemoryRandomAccessStream::new() else {
+                            continue;
+                        };
+                        let Ok(out) = stream.GetOutputStreamAt(0) else {
+                            continue;
+                        };
+                        let Ok(writer) = DataWriter::CreateDataWriter(&out) else {
+                            continue;
+                        };
+                        if writer.WriteBytes(&bmp).is_err() {
+                            continue;
+                        }
+                        if let Ok(op) = writer.StoreAsync() {
+                            let _ = op.join();
+                        }
+                        let _ = writer.DetachStream();
+                        let still_active = w_shared
+                            .0
+                            .lock()
+                            .is_ok_and(|st| !st.stopped && st.active_key == item_key);
+                        if !still_active {
+                            continue;
+                        }
+                        if let Ok(thumb) = RandomAccessStreamReference::CreateFromStream(&stream) {
+                            if let Ok(updater) = smtc_w.DisplayUpdater() {
+                                let _ = updater.SetThumbnail(&thumb);
+                                let _ = updater.Update();
+                            }
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                self.cover_worker = Some(shared);
+            }
         }
-        if let Ok(op) = writer.StoreAsync() {
-            let _ = op.join();
-        }
-        let _ = writer.DetachStream();
-        if let Ok(thumb) = RandomAccessStreamReference::CreateFromStream(&stream) {
-            if let Ok(updater) = smtc.DisplayUpdater() {
-                let _ = updater.SetThumbnail(&thumb);
-                let _ = updater.Update();
+        if let Some(ref w) = self.cover_worker {
+            if let Ok(mut st) = w.0.lock() {
+                st.active_key = self.last_meta_key;
+                st.pending = Some((key, bgra));
+                w.1.notify_one();
             }
         }
     }
 
     pub fn shutdown(&mut self) {
+        if let Some(w) = self.cover_worker.take() {
+            if let Ok(mut st) = w.0.lock() {
+                st.stopped = true;
+                st.pending = None;
+                w.1.notify_all();
+            }
+        }
         if let Some(smtc) = self.controls.take() {
             if self.token != 0 {
                 let _ = smtc.RemoveButtonPressed(self.token);

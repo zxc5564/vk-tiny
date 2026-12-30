@@ -96,6 +96,7 @@ const WM_APP_WAKE: u32 = WM_APP + 2;
 const WM_APP_RELAYOUT: u32 = WM_APP + 3;
 const WM_APP_SCROLL_QUEUE: u32 = WM_APP + 4;
 const WM_APP_AUDIO_CHANGED: u32 = WM_APP + 5;
+const WM_APP_REPAINT_LISTS: u32 = WM_APP + 6;
 const TIMER_UI_TICK: usize = 1;
 
 #[inline]
@@ -454,6 +455,7 @@ thread_local! {
     static DISP_BUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     pub(super) static APP: RefCell<Option<Box<AppState>>> = const { RefCell::new(None) };
     static COOKIE_DLG_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static REPAINT_DEFERRED: Cell<bool> = const { Cell::new(false) };
 }
 
 const PLAYLIST_SYNC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(180);
@@ -847,6 +849,7 @@ pub fn run_main_player() {
     let ui_queue = Arc::new(Mutex::new(VecDeque::new()));
     let hwnd_raw = hwnd.0 as isize;
     let q_audio = ui_queue.clone();
+    let mut startup_audio_err: Option<String> = None;
     let audio = match AudioEngine::new(
         cfg.volume,
         Arc::new(move |ev| post_ui_msg(hwnd_raw, &q_audio, UiMsg::Player(ev))),
@@ -854,7 +857,7 @@ pub fn run_main_player() {
         Ok(eng) => Some(eng),
         Err(err) => {
             let prefix = i18n::tr(cfg.english).audio_dev_err;
-            show_error(hwnd, &format!("{prefix}: {err}"));
+            startup_audio_err = Some(format!("{prefix}: {err}"));
             None
         }
     };
@@ -978,6 +981,9 @@ pub fn run_main_player() {
             std::mem::size_of::<i32>() as u32,
         );
     }
+    if let Some(err_msg) = startup_audio_err {
+        show_error(hwnd, &err_msg);
+    }
 
     if has_session {
         APP.with(|a| {
@@ -1097,6 +1103,7 @@ fn create_controls(
             | LVS_OWNERDATA
             | LVS_SINGLESEL
             | LVS_SHOWSELALWAYS
+            | 0x0040 /* LVS_SHAREIMAGELISTS */
             | WS_TABSTOP.0;
 
         let btn_shuffle_all = make(w!("BUTTON"), "Перемешать всё", btn_style, ID_BTN_SHUFFLE_ALL, true);
@@ -2902,9 +2909,11 @@ impl AppState {
                             self.status_override = Some(s.lib_added.into());
                         } else {
                             self.user_library_ids.remove(&orig_key);
-                            cache::delete_cover_thumb(orig_key.0, orig_key.1);
-                            cache::flush_cover_index();
                             thumbs::remove_from_ram_cache(orig_key);
+                            thread::spawn(move || {
+                                cache::delete_cover_thumb(orig_key.0, orig_key.1);
+                                cache::flush_cover_index();
+                            });
                             self.status_override = Some(s.lib_deleted.into());
                         }
                         self.status_clear_ticks = 12;
@@ -3341,9 +3350,14 @@ impl AppState {
                 thumbs::register_cached_url(&cover_url, key);
                 Some(cached)
             } else {
+                if active_req.load(Ordering::Relaxed) != req_id {
+                    return;
+                }
                 let fetched = cover::fetch_and_decode_thumb(&cover_url, &ua);
                 if let (Some(ref bytes), true) = (&fetched, save_to_disk) {
-                    if cache_epoch.load(Ordering::SeqCst) == start_epoch {
+                    if cache_epoch.load(Ordering::SeqCst) == start_epoch
+                        && active_req.load(Ordering::Relaxed) == req_id
+                    {
                         cache::save_cover_thumb(key.0, key.1, bytes);
                         cache::flush_cover_index();
                         thumbs::register_cached_url(&cover_url, key);
@@ -4035,6 +4049,14 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_REPAINT_LISTS => {
+            REPAINT_DEFERRED.with(|f| f.set(false));
+            let t = THEME.with(|th| th.get());
+            for lv in [t.lv_playlists, t.lv_tracks, t.lv_queue, t.lv_vk_search] {
+                let _ = InvalidateRect(Some(lv), None, false);
+            }
+            LRESULT(0)
+        }
         WM_APP_AUDIO_CHANGED => {
             APP.with(|a| {
                 if let Ok(mut b) = a.try_borrow_mut() {
@@ -4297,6 +4319,16 @@ unsafe extern "system" fn main_wnd_proc(
                     }
                 }
                 app.set_cover_bitmap(0);
+                // Detach shared image lists from all 3 ListViews before destroying handles
+                // (prevents double-free / dangling handles on exit).
+                for lv in [app.ctrl.listview, app.ctrl.lv_vk_search, app.ctrl.lv_queue] {
+                    SendMessageW(
+                        lv,
+                        LVM_SETIMAGELIST_VAL,
+                        Some(WPARAM(LVSIL_SMALL_VAL)),
+                        Some(LPARAM(0)),
+                    );
+                }
                 if app.two_line_himl != 0 {
                     let _ = ImageList_Destroy(app.two_line_himl);
                     app.two_line_himl = 0;
@@ -4309,7 +4341,7 @@ unsafe extern "system" fn main_wnd_proc(
             });
             // Brief bounded wait so VK status clears cleanly when online without hanging offline exits.
             if let Some(rx) = broadcast_rx {
-                let _ = rx.recv_timeout(std::time::Duration::from_millis(900));
+                let _ = rx.recv_timeout(std::time::Duration::from_millis(250));
             }
             PostQuitMessage(0);
             LRESULT(0)
@@ -5595,7 +5627,10 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
                         true
                     });
                     if !painted {
-                        let _ = InvalidateRect(Some(hdr.hwndFrom), Some(&rc), false);
+                        if !REPAINT_DEFERRED.with(|f| f.replace(true)) {
+                            let mh = THEME.with(|t| t.get().main_hwnd);
+                            let _ = PostMessageW(Some(mh), WM_APP_REPAINT_LISTS, WPARAM(0), LPARAM(0));
+                        }
                     }
                     return LRESULT(CDRF_SKIPDEFAULT_VAL);
                 }
@@ -5803,7 +5838,10 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
                         true
                     });
                     if !painted {
-                        let _ = InvalidateRect(Some(hdr.hwndFrom), Some(&rc), false);
+                        if !REPAINT_DEFERRED.with(|f| f.replace(true)) {
+                            let mh = THEME.with(|t| t.get().main_hwnd);
+                            let _ = PostMessageW(Some(mh), WM_APP_REPAINT_LISTS, WPARAM(0), LPARAM(0));
+                        }
                     }
                     return LRESULT(CDRF_SKIPDEFAULT_VAL);
                 }
@@ -6015,8 +6053,11 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
                         true
                     });
                     if !painted {
-                        // `APP` was momentarily borrowed — schedule repaint instead of painting black!
-                        let _ = InvalidateRect(Some(hdr.hwndFrom), Some(&rc), false);
+                        // `APP` was momentarily borrowed — defer repaint after borrow drops (no WM_PAINT spin-loop!).
+                        if !REPAINT_DEFERRED.with(|f| f.replace(true)) {
+                            let mh = THEME.with(|t| t.get().main_hwnd);
+                            let _ = PostMessageW(Some(mh), WM_APP_REPAINT_LISTS, WPARAM(0), LPARAM(0));
+                        }
                     }
                     return LRESULT(CDRF_SKIPDEFAULT_VAL);
                 }
@@ -6165,7 +6206,10 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
                         true
                     });
                     if !painted {
-                        let _ = InvalidateRect(Some(hdr.hwndFrom), Some(&rc), false);
+                        if !REPAINT_DEFERRED.with(|f| f.replace(true)) {
+                            let mh = THEME.with(|t| t.get().main_hwnd);
+                            let _ = PostMessageW(Some(mh), WM_APP_REPAINT_LISTS, WPARAM(0), LPARAM(0));
+                        }
                     }
                     return LRESULT(CDRF_SKIPDEFAULT_VAL);
                 }
