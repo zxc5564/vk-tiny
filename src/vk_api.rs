@@ -444,7 +444,7 @@ impl VkClient {
                 Ok(resp) => {
                     if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
                         for it in items {
-                            let (Some(id), Some(owner_id)) = (
+                            let (Some(mut id), Some(mut owner_id)) = (
                                 it.get("id").and_then(|v| v.as_i64()),
                                 it.get("owner_id").and_then(|v| v.as_i64()),
                             ) else {
@@ -455,10 +455,33 @@ impl VkClient {
                                 .and_then(|v| v.as_str())
                                 .map(clean_html_text)
                                 .unwrap_or_else(|| "Плейлист".into());
-                            let access_key = it
+                            let mut access_key = it
                                 .get("access_key")
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("");
+                            // Followed/saved playlists point to the author's original playlist & access_key;
+                            // querying the local copy can return VK API (201) if not using `original`.
+                            if let Some(orig) = it.get("original") {
+                                if let (Some(oid), Some(pid)) = (
+                                    orig.get("owner_id").and_then(|v| v.as_i64()),
+                                    orig.get("playlist_id").and_then(|v| v.as_i64()),
+                                ) {
+                                    owner_id = oid;
+                                    id = pid;
+                                    if let Some(ak) = orig
+                                        .get("access_key")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        access_key = ak;
+                                    }
+                                } else if access_key.is_empty() {
+                                    if let Some(ak) = orig.get("access_key").and_then(|v| v.as_str())
+                                    {
+                                        access_key = ak;
+                                    }
+                                }
+                            }
                             playlists.push(Playlist {
                                 id,
                                 owner_id,
@@ -725,6 +748,59 @@ impl VkClient {
         }]
     }
 
+    /// Calls `audio.get` for a playlist using `playlist_id` (current VK API v5.x name),
+    /// falling back to `album_id` and `owner_id = uid` on `VK API (201)`.
+    fn call_audio_get_page(
+        &self,
+        uid: i64,
+        owner_id: i64,
+        playlist_id: i64,
+        access_key: &str,
+        count: &str,
+        offset: &str,
+    ) -> Result<Value, String> {
+        let oid_s = owner_id.to_string();
+        if playlist_id == -1 {
+            return self.call_api(
+                "audio.get",
+                &[("owner_id", oid_s.as_str()), ("count", count), ("offset", offset)],
+            );
+        }
+        let pid_s = playlist_id.to_string();
+        let try_once = |oid: &str, id_param: &str| -> Result<Value, String> {
+            let mut params = vec![
+                ("owner_id", oid),
+                (id_param, pid_s.as_str()),
+                ("count", count),
+                ("offset", offset),
+            ];
+            if !access_key.is_empty() {
+                params.push(("access_key", access_key));
+            }
+            self.call_api("audio.get", &params)
+        };
+
+        let first = try_once(oid_s.as_str(), "playlist_id");
+        let is_201 = |r: &Result<Value, String>| {
+            r.as_ref().err().is_some_and(|e| e.contains("(201)"))
+        };
+        if !is_201(&first) {
+            return first;
+        }
+        let second = try_once(oid_s.as_str(), "album_id");
+        if !is_201(&second) {
+            return second;
+        }
+        if owner_id != uid && uid > 0 {
+            let uid_s = uid.to_string();
+            let third = try_once(uid_s.as_str(), "playlist_id");
+            if !is_201(&third) {
+                return third;
+            }
+        }
+        first
+    }
+
     pub fn load_playlist_tracks<F>(
         &self,
         playlist: &Playlist,
@@ -761,23 +837,17 @@ impl VkClient {
                 on_progress(out.len());
                 return Ok(out);
             }
-            let oid_s = owner_id.to_string();
-            let pid_s = playlist.id.to_string();
             let mut offset = 0usize;
             for _ in 0..40 {
                 let off_s = offset.to_string();
-                let mut params = vec![
-                    ("owner_id", oid_s.as_str()),
-                    ("count", "500"),
-                    ("offset", off_s.as_str()),
-                ];
-                if playlist.id != -1 {
-                    params.push(("album_id", pid_s.as_str()));
-                    if !playlist.access_hash.is_empty() {
-                        params.push(("access_key", playlist.access_hash.as_ref()));
-                    }
-                }
-                let resp = self.call_api("audio.get", &params)?;
+                let resp = self.call_audio_get_page(
+                    uid,
+                    owner_id,
+                    playlist.id,
+                    &playlist.access_hash,
+                    "500",
+                    off_s.as_str(),
+                )?;
                 let Some(items) = resp.get("items").and_then(|v| v.as_array()) else {
                     break;
                 };
@@ -1429,26 +1499,20 @@ impl VkClient {
             for (i, t) in existing.iter().enumerate() {
                 existing_pos.insert((t.owner_id, t.id), i);
             }
-            let oid_s = owner_id.to_string();
-            let pid_s = playlist.id.to_string();
             let mut new_tracks = Vec::new();
             let mut new_seen = HashSet::new();
             let mut cover_updates: Vec<(usize, Box<str>)> = Vec::new();
             let mut remote_count: Option<usize> = None;
             for page in 0..10usize {
                 let offset_s = (page * 100).to_string();
-                let mut params = vec![
-                    ("owner_id", oid_s.as_str()),
-                    ("count", "100"),
-                    ("offset", offset_s.as_str()),
-                ];
-                if playlist.id != -1 {
-                    params.push(("album_id", pid_s.as_str()));
-                    if !playlist.access_hash.is_empty() {
-                        params.push(("access_key", playlist.access_hash.as_ref()));
-                    }
-                }
-                let resp = self.call_api("audio.get", &params)?;
+                let resp = self.call_audio_get_page(
+                    uid,
+                    owner_id,
+                    playlist.id,
+                    &playlist.access_hash,
+                    "100",
+                    offset_s.as_str(),
+                )?;
                 if page == 0 {
                     remote_count = resp
                         .get("count")
