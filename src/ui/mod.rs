@@ -1,5 +1,6 @@
 //! Main Win32 application controller, event loop, tray, hotkeys, and F12 cookie dialog.
 
+mod audio_watch;
 mod i18n;
 mod layout;
 mod qr_dialog;
@@ -94,6 +95,7 @@ const WM_TRAY_ICON: u32 = WM_APP + 1;
 const WM_APP_WAKE: u32 = WM_APP + 2;
 const WM_APP_RELAYOUT: u32 = WM_APP + 3;
 const WM_APP_SCROLL_QUEUE: u32 = WM_APP + 4;
+const WM_APP_AUDIO_CHANGED: u32 = WM_APP + 5;
 const TIMER_UI_TICK: usize = 1;
 
 #[inline]
@@ -344,9 +346,6 @@ enum UiMsg {
         bgra: Box<[u8]>,
         also_thumb: bool,
     },
-    OutputDeviceCheckDone {
-        default_name: Option<String>,
-    },
     ThumbLoaded {
         key: (i64, i64),
         bgra: Option<Box<[u8]>>,
@@ -407,7 +406,7 @@ pub(super) struct AppState {
     audio_track_key: Option<(i64, i64)>,
     play_request_id: u64,
     active_req_atomic: Arc<AtomicU64>,
-    audio_dev_checking: Arc<std::sync::atomic::AtomicBool>,
+    audio_watcher: audio_watch::AudioDeviceWatcher,
     prefetched_for_gen: u64,
     retried_current_track: bool,
     consecutive_errors: u32,
@@ -417,7 +416,7 @@ pub(super) struct AppState {
     last_time_text: String,
     last_status_text: String,
     ram_tick_counter: u8,
-    audio_dev_tick: u8,
+    timer_interval_ms: u32,
     ram_est_cache: Cell<(u64, usize, f64)>,
     tracks_ver: u64,
     taskbar: taskbar::TaskbarControls,
@@ -856,7 +855,7 @@ pub fn run_main_player() {
         audio_track_key: None,
         play_request_id: 0,
         active_req_atomic: Arc::new(AtomicU64::new(0)),
-        audio_dev_checking: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        audio_watcher: audio_watch::AudioDeviceWatcher::new(),
         prefetched_for_gen: 0,
         retried_current_track: false,
         consecutive_errors: 0,
@@ -866,7 +865,7 @@ pub fn run_main_player() {
         last_time_text: String::new(),
         last_status_text: String::new(),
         ram_tick_counter: 0,
-        audio_dev_tick: 0,
+        timer_interval_ms: 0,
         ram_est_cache: Cell::new((0, 0, 0.0)),
         tracks_ver: 0,
         taskbar: taskbar::TaskbarControls::new(),
@@ -896,6 +895,7 @@ pub fn run_main_player() {
     state.add_tray_icon("VK Tiny");
     state.taskbar.install(hwnd, false, init_en);
     state.smtc.install(hwnd, IDM_TRAY_NEXT, IDM_TRAY_PREV);
+    state.audio_watcher.install(hwnd, WM_APP_AUDIO_CHANGED);
 
     unsafe {
         for (id, vk) in [
@@ -906,8 +906,8 @@ pub fn run_main_player() {
         ] {
             let _ = RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(0), vk);
         }
-        SetTimer(Some(hwnd), TIMER_UI_TICK, 250, None);
     }
+    state.sync_timer();
 
     let has_session = state.session.as_ref().is_some_and(|s| s.is_valid());
     APP.with(|a| *a.borrow_mut() = Some(state));
@@ -1588,20 +1588,66 @@ impl AppState {
         self.tray_added = false;
     }
 
-    fn hide_to_tray(&self) {
+    fn hide_to_tray(&mut self) {
         unsafe {
             let _ = ShowWindow(self.ctrl.hwnd, SW_HIDE);
             theme::sync_marquee_timer(self.ctrl.lbl_now_playing);
         }
+        self.sync_timer();
         trim_working_set();
     }
 
-    fn show_from_tray(&self) {
+    fn show_from_tray(&mut self) {
         unsafe {
             let _ = ShowWindow(self.ctrl.hwnd, SW_RESTORE);
             let _ = ShowWindow(self.ctrl.hwnd, SW_SHOW);
             let _ = SetForegroundWindow(self.ctrl.hwnd);
             theme::sync_marquee_timer(self.ctrl.lbl_now_playing);
+        }
+        self.sync_timer();
+    }
+
+    /// Runs `TIMER_UI_TICK` at 250ms only during active playback/search/toast,
+    /// 500ms when lazily browsing covers, 2s only if audio device is lost,
+    /// and stops it completely (0 wakeups/sec!) when idle, paused in tray, or minimized.
+    fn sync_timer(&mut self) {
+        let playing_flag = self.audio.as_ref().is_some_and(|a| {
+            a.state.is_playing.load(Ordering::Relaxed)
+                && !a.state.is_paused.load(Ordering::Relaxed)
+        });
+        let lost_now = self
+            .audio
+            .as_ref()
+            .is_some_and(|a| a.state.device_lost.load(Ordering::Relaxed));
+        let visible = unsafe {
+            IsWindowVisible(self.ctrl.hwnd).as_bool() && !IsIconic(self.ctrl.hwnd).as_bool()
+        };
+        let want_ms: u32 = if playing_flag
+            || self.vk_search_debounce_ticks > 0
+            || self.status_clear_ticks > 0
+        {
+            250
+        } else if visible
+            && self.cfg.two_line_lists
+            && self.cfg.show_list_covers
+            && !self.cfg.all_covers_in_ram
+        {
+            500
+        } else if lost_now {
+            2000
+        } else {
+            0
+        };
+        if want_ms == self.timer_interval_ms {
+            return;
+        }
+        self.timer_interval_ms = want_ms;
+        unsafe {
+            if want_ms == 0 {
+                let _ = KillTimer(Some(self.ctrl.hwnd), TIMER_UI_TICK);
+            } else {
+                SetTimer(Some(self.ctrl.hwnd), TIMER_UI_TICK, want_ms, None);
+            }
         }
     }
 
@@ -1918,6 +1964,7 @@ impl AppState {
             }
             self.vk_search_pending_query = query;
             self.vk_search_debounce_ticks = 2; // ~500ms debounce
+            self.sync_timer();
         }
         self.queue.retain_in_bounds(self.all_tracks.len());
 
@@ -2177,6 +2224,7 @@ impl AppState {
         self.taskbar
             .update_playing(self.ctrl.hwnd, now_playing, self.cfg.english);
         self.sync_integrations(now_playing);
+        self.sync_timer();
         unsafe {
             let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
             let _ = InvalidateRect(Some(self.ctrl.listview), None, false);
@@ -2316,50 +2364,27 @@ impl AppState {
                 self.refresh_status_label();
             }
         }
-        let playing_flag = self.audio.as_ref().is_some_and(|a| {
-            a.state.is_playing.load(Ordering::Relaxed)
-                && !a.state.is_paused.load(Ordering::Relaxed)
-        });
         let lost_now = self
             .audio
             .as_ref()
             .is_some_and(|a| a.state.device_lost.load(Ordering::Relaxed));
-        self.audio_dev_tick = self.audio_dev_tick.wrapping_add(1);
-        let dev_period = if lost_now {
-            8 // 2s retry when device lost
-        } else if playing_flag {
-            4 // 1s check while actively playing
-        } else {
-            20 // 5s low-power check while paused/idle
-        };
-        if self.audio_dev_tick >= dev_period {
-            self.audio_dev_tick = 0;
-            if self.audio.is_some()
-                && !self
-                    .audio_dev_checking
-                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_err()
-            {
-                let flag = self.audio_dev_checking.clone();
-                let hwnd_raw = self.ctrl.hwnd.0 as isize;
-                let q = self.ui_queue.clone();
-                let _ = thread::Builder::new()
-                    .name("vk-dev-probe".into())
-                    .spawn(move || {
-                        let default_name = AudioEngine::probe_default_output_device();
-                        flag.store(false, Ordering::SeqCst);
-                        post_ui_msg(hwnd_raw, &q, UiMsg::OutputDeviceCheckDone { default_name });
-                    });
+        if lost_now {
+            if let Some(audio) = self.audio.as_mut() {
+                audio.poll_output_device();
             }
         }
         let visible = unsafe {
             IsWindowVisible(self.ctrl.hwnd).as_bool() && !IsIconic(self.ctrl.hwnd).as_bool()
         };
         if visible && self.cfg.two_line_lists && self.cfg.show_list_covers {
-            self.ram_tick_counter = self.ram_tick_counter.wrapping_add(1);
-            if self.ram_tick_counter >= 2 {
-                self.ram_tick_counter = 0;
+            if self.timer_interval_ms >= 500 {
                 self.schedule_visible_thumbs(false);
+            } else {
+                self.ram_tick_counter = self.ram_tick_counter.wrapping_add(1);
+                if self.ram_tick_counter >= 2 {
+                    self.ram_tick_counter = 0;
+                    self.schedule_visible_thumbs(false);
+                }
             }
         }
         let play_pos = self.audio.as_ref().and_then(|audio| {
@@ -2717,18 +2742,6 @@ impl AppState {
                     }
                     // Otherwise `OwnedBitmap::drop` frees the HBITMAP automatically!
                 }
-                UiMsg::OutputDeviceCheckDone { default_name } => {
-                    if let Some(audio) = self.audio.as_mut() {
-                        let lost = audio.state.device_lost.load(Ordering::Relaxed);
-                        let changed = match default_name.as_deref() {
-                            Some(n) => n != audio.device_name(),
-                            None => false,
-                        };
-                        if lost || changed {
-                            audio.poll_output_device();
-                        }
-                    }
-                }
                 UiMsg::ThumbLoaded { key, bgra } => {
                     if self.cfg.two_line_lists
                         && self.cfg.show_list_covers
@@ -2875,6 +2888,7 @@ impl AppState {
                 },
             }
         }
+        self.sync_timer();
         dialogs
     }
 
@@ -3453,6 +3467,10 @@ impl AppState {
         {
             return;
         }
+        // Skip spawning `vk-thumb-cache` completely when every track is already indexed on disk!
+        if !cache::is_cover_migrating() && !cache::has_uncached_tracks(&self.all_tracks) {
+            return;
+        }
         let hwnd_raw = self.ctrl.hwnd.0 as isize;
         let q = self.ui_queue.clone();
         let seed = self.cached_all_music.as_ref().map(|(_, arc)| arc.clone());
@@ -3813,11 +3831,25 @@ unsafe extern "system" fn main_wnd_proc(
         WM_SIZE => {
             if wparam.0 == 1 /* SIZE_MINIMIZED */ {
                 theme::sync_marquee_timer(THEME.with(|t| t.get().lbl_now_playing));
+                APP.with(|a| {
+                    if let Ok(mut b) = a.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            app.sync_timer();
+                        }
+                    }
+                });
                 trim_working_set();
                 return LRESULT(0);
             }
             relayout_now();
             theme::sync_marquee_timer(THEME.with(|t| t.get().lbl_now_playing));
+            APP.with(|a| {
+                if let Ok(mut b) = a.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.sync_timer();
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_DWMCOLORIZATIONCOLORCHANGED => {
@@ -3890,6 +3922,7 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Ok(mut b) = a.try_borrow_mut() {
                     if let Some(app) = b.as_mut() {
                         app.on_timer_tick();
+                        app.sync_timer();
                         return app.ui_queue.lock().is_ok_and(|q| !q.is_empty());
                     }
                 }
@@ -3898,6 +3931,19 @@ unsafe extern "system" fn main_wnd_proc(
             if has_pending {
                 let _ = PostMessageW(Some(hwnd), WM_APP_WAKE, WPARAM(0), LPARAM(0));
             }
+            LRESULT(0)
+        }
+        WM_APP_AUDIO_CHANGED => {
+            APP.with(|a| {
+                if let Ok(mut b) = a.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        if let Some(audio) = app.audio.as_mut() {
+                            audio.poll_output_device();
+                        }
+                        app.sync_timer();
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_APP_RELAYOUT => {
@@ -4013,8 +4059,8 @@ unsafe extern "system" fn main_wnd_proc(
         WM_TRAY_ICON => {
             match (lparam.0 & 0xFFFF) as u32 {
                 WM_LBUTTONUP | WM_LBUTTONDBLCLK => APP.with(|a| {
-                    if let Ok(b) = a.try_borrow() {
-                        if let Some(app) = b.as_ref() {
+                    if let Ok(mut b) = a.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
                             if IsWindowVisible(app.ctrl.hwnd).as_bool() {
                                 app.hide_to_tray();
                             } else {
@@ -4127,6 +4173,7 @@ unsafe extern "system" fn main_wnd_proc(
                 let mut b = a.try_borrow_mut().ok()?;
                 let app = b.as_mut()?;
                 app.save_session_position();
+                app.audio_watcher.uninstall();
                 app.smtc.shutdown();
                 if let Some(ref audio) = app.audio {
                     audio.stop();
@@ -4574,10 +4621,10 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
         }
         IDM_TRAY_RELOGIN => {
             let en = APP.with(|a| {
-                a.try_borrow()
+                a.try_borrow_mut()
                     .ok()
-                    .and_then(|b| {
-                        let app = b.as_ref()?;
+                    .and_then(|mut b| {
+                        let app = b.as_mut()?;
                         app.show_from_tray();
                         Some(app.cfg.english)
                     })
@@ -4853,8 +4900,8 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
             }
         }
         ID_BTN_TRAY | IDM_ACT_HIDE_TO_TRAY => APP.with(|a| {
-            if let Ok(b) = a.try_borrow() {
-                if let Some(app) = b.as_ref() {
+            if let Ok(mut b) = a.try_borrow_mut() {
+                if let Some(app) = b.as_mut() {
                     app.hide_to_tray();
                 }
             }
@@ -4874,8 +4921,8 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
             }
         }),
         IDM_TRAY_SHOW => APP.with(|a| {
-            if let Ok(b) = a.try_borrow() {
-                if let Some(app) = b.as_ref() {
+            if let Ok(mut b) = a.try_borrow_mut() {
+                if let Some(app) = b.as_mut() {
                     if IsWindowVisible(app.ctrl.hwnd).as_bool() {
                         app.hide_to_tray();
                     } else {

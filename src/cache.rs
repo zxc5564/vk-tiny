@@ -207,38 +207,62 @@ pub fn flush_cover_index() {
     idx.dirty = false;
 }
 
-/// Returns the set of `(owner_id, track_id)` cover thumbnails currently indexed in cache.
-pub fn list_cached_cover_keys() -> HashSet<(i64, i64)> {
+/// Fast non-allocating check whether a track's cover hash is already indexed.
+pub fn has_cover_thumb(owner_id: i64, track_id: i64) -> bool {
+    cover_thumb_hash(owner_id, track_id).is_some()
+}
+
+/// Fast in-memory lookup returning the FNV-1a content hash for a cached track cover (0 disk I/O).
+pub fn cover_thumb_hash(owner_id: i64, track_id: i64) -> Option<u64> {
+    let idx = cover_index().lock().ok()?;
+    if idx.epoch != CACHE_EPOCH.load(Ordering::SeqCst) {
+        None
+    } else {
+        idx.map.get(&(owner_id, track_id)).copied()
+    }
+}
+
+/// Returns `true` if at least one track with a non-empty `cover_url` is missing from `covers.idx`.
+/// Single lock acquisition, zero heap allocations!
+pub fn has_uncached_tracks(tracks: &[Track]) -> bool {
     let Ok(idx) = cover_index().lock() else {
-        return HashSet::new();
+        return false;
     };
     if idx.epoch != CACHE_EPOCH.load(Ordering::SeqCst) {
-        return HashSet::new();
+        return false;
     }
-    idx.map.keys().copied().collect()
+    tracks.iter().any(|t| {
+        t.cover_url.as_deref().is_some_and(|u| !u.is_empty())
+            && !idx.map.contains_key(&(t.owner_id, t.id))
+    })
+}
+
+/// Reads a `48x48` thumbnail directly by its content hash (skips extra index lookup).
+pub fn load_cover_thumb_by_hash(hash: u64) -> Option<Box<[u8]>> {
+    read_exact_thumb(&cover_hash_path(hash))
+}
+
+/// Removes a stale `(owner_id, track_id) -> hash` mapping if the underlying file disappeared.
+pub fn prune_stale_cover_key(owner_id: i64, track_id: i64, hash: u64) {
+    if let Ok(mut idx) = cover_index().lock() {
+        if idx.map.get(&(owner_id, track_id)).copied() == Some(hash) {
+            idx.map.remove(&(owner_id, track_id));
+            idx.dirty = true;
+        }
+    }
+}
+
+/// Brief check whether one-time legacy migration is currently in progress.
+pub fn is_cover_migrating() -> bool {
+    MIGRATING.load(Ordering::Acquire)
 }
 
 pub fn load_cover_thumb(owner_id: i64, track_id: i64) -> Option<Box<[u8]>> {
-    let key = (owner_id, track_id);
-    let hash_opt = {
-        let idx = cover_index().lock().ok()?;
-        if idx.epoch != CACHE_EPOCH.load(Ordering::SeqCst) {
-            None
-        } else {
-            idx.map.get(&key).copied()
-        }
-    };
-    if let Some(hash) = hash_opt {
-        if let Some(data) = read_exact_thumb(&cover_hash_path(hash)) {
+    if let Some(hash) = cover_thumb_hash(owner_id, track_id) {
+        if let Some(data) = load_cover_thumb_by_hash(hash) {
             return Some(data);
         }
-        // Index pointed to a deleted/corrupt file — prune stale mapping.
-        if let Ok(mut idx) = cover_index().lock() {
-            if idx.map.get(&key).copied() == Some(hash) {
-                idx.map.remove(&key);
-                idx.dirty = true;
-            }
-        }
+        prune_stale_cover_key(owner_id, track_id, hash);
         return None;
     }
     // Brief fallback while the one-time legacy migration runs at first startup.

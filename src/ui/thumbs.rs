@@ -60,43 +60,44 @@ pub fn canonical_cover_url(url: &str) -> &str {
     base
 }
 
-fn url_index() -> &'static Mutex<HashMap<Box<str>, (i64, i64)>> {
-    static IDX: OnceLock<Mutex<HashMap<Box<str>, (i64, i64)>>> = OnceLock::new();
+fn url_index() -> &'static Mutex<HashMap<u64, (i64, i64)>> {
+    static IDX: OnceLock<Mutex<HashMap<u64, (i64, i64)>>> = OnceLock::new();
     IDX.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub fn register_cached_url(url: &str, key: (i64, i64)) {
+#[inline]
+fn url_hash(url: &str) -> Option<u64> {
     let canon = canonical_cover_url(url);
-    if canon.is_empty() {
+    (!canon.is_empty()).then(|| cover::fnv1a64(canon.as_bytes()))
+}
+
+pub fn register_cached_url(url: &str, key: (i64, i64)) {
+    let Some(h) = url_hash(url) else {
         return;
-    }
+    };
     if let Ok(mut map) = url_index().lock() {
-        if map.contains_key(canon) {
+        if map.contains_key(&h) {
             return;
         }
         if map.len() >= MAX_URL_INDEX {
             map.clear();
         }
-        map.insert(canon.into(), key);
+        map.insert(h, key);
     }
 }
 
 fn lookup_url_key(url: &str) -> Option<(i64, i64)> {
-    let canon = canonical_cover_url(url);
-    if canon.is_empty() {
-        return None;
-    }
-    url_index().lock().ok()?.get(canon).copied()
+    let h = url_hash(url)?;
+    url_index().lock().ok()?.get(&h).copied()
 }
 
 fn remove_url_key_if_eq(url: &str, key: (i64, i64)) {
-    let canon = canonical_cover_url(url);
-    if canon.is_empty() {
+    let Some(h) = url_hash(url) else {
         return;
-    }
+    };
     if let Ok(mut map) = url_index().lock() {
-        if map.get(canon).copied() == Some(key) {
-            map.remove(canon);
+        if map.get(&h).copied() == Some(key) {
+            map.remove(&h);
         }
     }
 }
@@ -513,17 +514,45 @@ pub unsafe fn draw_thumb(
             }
         }
         // Instant zero-flash hit from local disk cache (no network, no WIC decode!).
+        // Fast path: if `covers.idx` maps this track to a hash already in `RAM_CACHE.bitmaps`,
+        // bind immediately with ZERO disk I/O!
         if !(st.ram_mode_all && st.bitmaps.len() >= MAX_ALL_RAM_BITMAPS)
             && !st.disk_miss.contains(&key)
             && !st.missing.contains(&key)
         {
-            if let Some(cached) = cache::load_cover_thumb(key.0, key.1) {
-                st.in_flight.remove(&key);
-                if st.insert_raw_bgra(key, &cached) {
-                    if let Some(&(h, _)) = st.entries.get(&key) {
-                        if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&h) {
-                            return Some((mem_dc, bmp, src_px));
+            if let Some(hash) = cache::cover_thumb_hash(key.0, key.1) {
+                if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&hash) {
+                    st.in_flight.remove(&key);
+                    st.insert_hash_entry(key, hash);
+                    st.evict_if_needed();
+                    return Some((mem_dc, bmp, src_px));
+                }
+                if let Some(cached) = cache::load_cover_thumb_by_hash(hash) {
+                    st.in_flight.remove(&key);
+                    if st.insert_raw_bgra(key, &cached) {
+                        if let Some(&(h, _)) = st.entries.get(&key) {
+                            if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&h) {
+                                return Some((mem_dc, bmp, src_px));
+                            }
                         }
+                    } else {
+                        st.mark_disk_miss(key);
+                    }
+                } else {
+                    cache::prune_stale_cover_key(key.0, key.1, hash);
+                    st.mark_disk_miss(key);
+                }
+            } else if cache::is_cover_migrating() {
+                if let Some(cached) = cache::load_cover_thumb(key.0, key.1) {
+                    st.in_flight.remove(&key);
+                    if st.insert_raw_bgra(key, &cached) {
+                        if let Some(&(h, _)) = st.entries.get(&key) {
+                            if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&h) {
+                                return Some((mem_dc, bmp, src_px));
+                            }
+                        }
+                    } else {
+                        st.mark_disk_miss(key);
                     }
                 } else {
                     st.mark_disk_miss(key);
@@ -792,7 +821,6 @@ impl ThumbScheduler {
                     return;
                 }
                 cache::wait_cover_maintenance();
-                let on_disk = cache::list_cached_cover_keys();
                 let mut seen_keys: HashSet<(i64, i64)> = HashSet::new();
                 let mut sent_hashes: HashSet<u64> = HashSet::new();
                 let mut batch: Vec<((i64, i64), u64, Option<Box<[u8]>>)> = Vec::with_capacity(64);
@@ -805,7 +833,7 @@ impl ThumbScheduler {
                     let key = (t.owner_id, t.id);
                     if !seen_keys.insert(key)
                         || already_in_ram.contains(&key)
-                        || !on_disk.contains(&key)
+                        || !cache::has_cover_thumb(key.0, key.1)
                     {
                         continue;
                     }
@@ -881,12 +909,11 @@ impl ThumbScheduler {
                     return;
                 }
                 cache::wait_cover_maintenance();
-                let on_disk = cache::list_cached_cover_keys();
                 // Seed canonical-URL -> cached (owner_id, track_id) from library + current playlist.
                 if let Some(ref lib) = seed_tracks {
                     for t in lib.iter() {
                         let k = (t.owner_id, t.id);
-                        if on_disk.contains(&k) {
+                        if cache::has_cover_thumb(k.0, k.1) {
                             if let Some(ref url) = t.cover_url {
                                 register_cached_url(url, k);
                             }
@@ -896,7 +923,7 @@ impl ThumbScheduler {
                     if let Some(lib) = cache::load_tracks(library_owner_id, -1) {
                         for t in lib.iter() {
                             let k = (t.owner_id, t.id);
-                            if on_disk.contains(&k) {
+                            if cache::has_cover_thumb(k.0, k.1) {
                                 if let Some(ref url) = t.cover_url {
                                     register_cached_url(url, k);
                                 }
@@ -910,7 +937,7 @@ impl ThumbScheduler {
                     if let Some(ref url) = t.cover_url {
                         if !url.is_empty() {
                             let k = (t.owner_id, t.id);
-                            if on_disk.contains(&k) {
+                            if cache::has_cover_thumb(k.0, k.1) {
                                 register_cached_url(url, k);
                             } else if !missing_snapshot.contains(&k) && seen_todo.insert(k) {
                                 todo.push((k, url.as_ref()));

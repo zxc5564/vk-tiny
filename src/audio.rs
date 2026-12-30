@@ -691,18 +691,6 @@ impl AudioEngine {
         })
     }
 
-    /// Returns the name of the currently active output device (empty if none).
-    pub fn device_name(&self) -> &str {
-        &self.device_name
-    }
-
-    /// Probes the OS default output device name (call off the UI thread to avoid COM stalls).
-    pub fn probe_default_output_device() -> Option<String> {
-        cpal::default_host()
-            .default_output_device()
-            .and_then(|d| d.name().ok())
-    }
-
     /// Checks whether the Windows default audio output device changed (or was lost/unplugged)
     /// and hot-swaps the WASAPI output stream seamlessly without losing playback position.
     pub fn poll_output_device(&mut self) {
