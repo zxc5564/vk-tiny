@@ -1426,6 +1426,7 @@ impl VkClient {
             let mut new_tracks = Vec::new();
             let mut new_seen = HashSet::new();
             let mut cover_updates: Vec<(usize, Box<str>)> = Vec::new();
+            let mut remote_count: Option<usize> = None;
             for page in 0..10usize {
                 let offset_s = (page * 100).to_string();
                 let mut params = vec![
@@ -1440,6 +1441,12 @@ impl VkClient {
                     }
                 }
                 let resp = self.call_api("audio.get", &params)?;
+                if page == 0 {
+                    remote_count = resp
+                        .get("count")
+                        .and_then(|v| v.as_u64())
+                        .map(|c| c as usize);
+                }
                 let Some(items) = resp.get("items").and_then(|v| v.as_array()) else {
                     break;
                 };
@@ -1466,6 +1473,16 @@ impl VkClient {
                 if (added_this_page == 0 && updated_this_page == 0) || items.len() < 100 {
                     break;
                 }
+            }
+            // If server count dropped below (cached + newly added), tracks were deleted remotely
+            // (in browser/phone) — reload full playlist so cache & cover auto-GC stay accurate!
+            if remote_count.is_some_and(|rc| rc < existing.len() + new_tracks.len()) {
+                let fresh = self.load_playlist_tracks(playlist, |_| {})?;
+                return Ok(SyncResult {
+                    tracks: fresh,
+                    added_count: 0,
+                    changed: true,
+                });
             }
             if new_tracks.is_empty() && cover_updates.is_empty() {
                 return Ok(SyncResult {

@@ -388,6 +388,7 @@ pub(super) struct AppState {
     sidebar_rows: Vec<SidebarRow>,
     active_playlist_idx: usize,
     playlist_load_gen: u64,
+    last_playlist_sync: HashMap<(i64, i64), std::time::Instant>,
     /// Single zero-copy slot for "All music" so returning from Mixes/Playlists is instant
     /// while NEVER retaining 5-15 visited playlists in RAM forever!
     cached_all_music: Option<((i64, i64), Arc<[Track]>)>,
@@ -447,10 +448,23 @@ thread_local! {
         ..Default::default()
     });
     static QUEUE_ORIG_PROC: Cell<WNDPROC> = const { Cell::new(None) };
+    static TRACK_LV_ORIG_PROC: Cell<WNDPROC> = const { Cell::new(None) };
     static EDIT_ORIG_PROC: Cell<WNDPROC> = const { Cell::new(None) };
+    static VSCROLL_DRAG: Cell<Option<VScrollDrag>> = const { Cell::new(None) };
     static DISP_BUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     pub(super) static APP: RefCell<Option<Box<AppState>>> = const { RefCell::new(None) };
     static COOKIE_DLG_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+const PLAYLIST_SYNC_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(180);
+
+#[derive(Clone, Copy)]
+struct VScrollDrag {
+    hwnd: isize,
+    grab_offset_y: i32,
+    track_top: i32,
+    travel: i32,
+    max_pos: i32,
 }
 
 pub(super) fn to_wide(s: &str) -> Vec<u16> {
@@ -703,6 +717,22 @@ pub fn run_main_player() {
             &dark as *const i32 as _,
             std::mem::size_of::<i32>() as u32,
         );
+        // Set dark caption color from frame 0 (Windows 11) and cloak window during initial paint
+        // to eliminate the classic Win32 white startup flash.
+        let cap_color: u32 = CLR_BG;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(35 /* DWMWA_CAPTION_COLOR */),
+            &cap_color as *const u32 as _,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let cloak: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(13 /* DWMWA_CLOAK */),
+            &cloak as *const i32 as _,
+            std::mem::size_of::<i32>() as u32,
+        );
     }
 
     let font_normal = create_ui_font(-14, FW_NORMAL.0 as i32);
@@ -777,6 +807,24 @@ pub fn run_main_player() {
         };
         QUEUE_ORIG_PROC.with(|p| p.set(prev_proc));
 
+        // Subclass main & VK search ListViews so dragging the scrollbar thumb sideways never snaps back.
+        let prev_lv = SetWindowLongPtrW(
+            ctrl.listview,
+            GWLP_WNDPROC,
+            track_lv_proc as *const () as isize,
+        );
+        SetWindowLongPtrW(
+            ctrl.lv_vk_search,
+            GWLP_WNDPROC,
+            track_lv_proc as *const () as isize,
+        );
+        let prev_lv_proc: WNDPROC = if prev_lv != 0 {
+            Some(std::mem::transmute::<isize, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT>(prev_lv))
+        } else {
+            None
+        };
+        TRACK_LV_ORIG_PROC.with(|p| p.set(prev_lv_proc));
+
         // Subclass both search EDIT controls so pressing Enter never triggers the Windows beep!
         let prev_ed = SetWindowLongPtrW(
             ctrl.edit_search,
@@ -840,6 +888,7 @@ pub fn run_main_player() {
         sidebar_rows: Vec::new(),
         active_playlist_idx: 0,
         playlist_load_gen: 0,
+        last_playlist_sync: HashMap::new(),
         cached_all_music: None,
         user_library_ids: HashSet::new(),
         all_tracks: Arc::from([]),
@@ -915,6 +964,19 @@ pub fn run_main_player() {
     relayout_now();
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        let cloak: i32 = 0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(13 /* DWMWA_CLOAK */),
+            &cloak as *const i32 as _,
+            std::mem::size_of::<i32>() as u32,
+        );
     }
 
     if has_session {
@@ -1741,9 +1803,16 @@ impl AppState {
                         self.tracks_ver = self.tracks_ver.wrapping_add(1);
                         self.queue.clear_all();
                         self.is_loading_tracks = false;
-                        self.status_override =
-                            Some(i18n::tr(self.cfg.english).sync_checking.into());
-                        self.status_clear_ticks = 40;
+                        let recently_synced = self
+                            .last_playlist_sync
+                            .get(&key)
+                            .is_some_and(|t| t.elapsed() < PLAYLIST_SYNC_COOLDOWN);
+                        self.status_override = if recently_synced {
+                            None
+                        } else {
+                            Some(i18n::tr(self.cfg.english).sync_checking.into())
+                        };
+                        self.status_clear_ticks = if recently_synced { 0 } else { 40 };
                         let is_playing_audio = self
                             .audio
                             .as_ref()
@@ -1765,34 +1834,40 @@ impl AppState {
                         self.maybe_start_cover_precache();
                         self.maybe_start_ram_preload();
 
-                        if let Some(client) = self.vk_client.clone() {
-                            let hwnd_raw = self.ctrl.hwnd.0 as isize;
-                            let q = self.ui_queue.clone();
-                            thread::spawn(move || {
-                                let res = client.sync_playlist_incremental(&pl, &arc);
-                                let uid = client.user_id();
-                                let actual_key =
-                                    (if pl.owner_id != 0 { pl.owner_id } else { uid }, pl.id);
-                                if let Ok(ref sync) = res {
-                                    if sync.changed {
-                                        cache::save_tracks(
-                                            actual_key.0,
-                                            actual_key.1,
-                                            &sync.tracks,
-                                        );
-                                        cache::prune_unused_covers();
+                        if !recently_synced {
+                            if let Some(client) = self.vk_client.clone() {
+                                self.last_playlist_sync
+                                    .insert(key, std::time::Instant::now());
+                                let hwnd_raw = self.ctrl.hwnd.0 as isize;
+                                let q = self.ui_queue.clone();
+                                thread::spawn(move || {
+                                    let res = client.sync_playlist_incremental(&pl, &arc);
+                                    let uid = client.user_id();
+                                    let actual_key = (
+                                        if pl.owner_id != 0 { pl.owner_id } else { uid },
+                                        pl.id,
+                                    );
+                                    if let Ok(ref sync) = res {
+                                        if sync.changed {
+                                            cache::save_tracks(
+                                                actual_key.0,
+                                                actual_key.1,
+                                                &sync.tracks,
+                                            );
+                                            cache::prune_unused_covers();
+                                        }
                                     }
-                                }
-                                post_ui_msg(
-                                    hwnd_raw,
-                                    &q,
-                                    UiMsg::TracksSynced {
-                                        playlist_key: actual_key,
-                                        res,
-                                        detected_uid: uid,
-                                    },
-                                );
-                            });
+                                    post_ui_msg(
+                                        hwnd_raw,
+                                        &q,
+                                        UiMsg::TracksSynced {
+                                            playlist_key: actual_key,
+                                            res,
+                                            detected_uid: uid,
+                                        },
+                                    );
+                                });
+                            }
                         }
                         return;
                     }
@@ -2538,6 +2613,10 @@ impl AppState {
                                 });
                                 if active_key == Some(playlist_key) {
                                     self.sync_user_library_ids_if_all(playlist_key.1, &arc);
+                                    let prev_len = self.all_tracks.len();
+                                    let cur_key = self
+                                        .active_track()
+                                        .map(|t| (t.owner_id, t.id));
                                     let added = sync.added_count;
                                     self.all_tracks = arc;
                                     self.tracks_ver = self.tracks_ver.wrapping_add(1);
@@ -2557,6 +2636,27 @@ impl AppState {
                                             format!("+{added} новых треков")
                                         });
                                         self.status_clear_ticks = 12;
+                                    } else if self.all_tracks.len() != prev_len {
+                                        // Full reload triggered by deleted tracks on server:
+                                        // safely rebuild filter & queue indices (no out-of-bounds!).
+                                        let keep_idx = cur_key.and_then(|ck| {
+                                            self.all_tracks
+                                                .iter()
+                                                .position(|t| (t.owner_id, t.id) == ck)
+                                        });
+                                        self.apply_filter();
+                                        self.queue.rebuild_auto(
+                                            &self.filtered_indices,
+                                            self.cfg.shuffle,
+                                            keep_idx,
+                                        );
+                                        self.sync_queue_list_count();
+                                        self.last_thumb_sig = 0;
+                                        self.prune_ram_thumbs_for_current_playlist();
+                                        self.schedule_visible_thumbs(true);
+                                        self.maybe_start_cover_precache();
+                                        self.status_override = None;
+                                        self.status_clear_ticks = 0;
                                     } else {
                                         // Cover-only sync update: refresh visible thumbs & precache.
                                         self.last_thumb_sig = 0;
@@ -2603,6 +2703,8 @@ impl AppState {
                     }
                     match res {
                         Ok(tracks) => {
+                            self.last_playlist_sync
+                                .insert(playlist_key, std::time::Instant::now());
                             self.sync_user_library_ids_if_all(playlist_key.1, &tracks);
                             let arc: Arc<[Track]> = Arc::from(tracks);
                             if playlist_key.1 == -1 {
@@ -4524,6 +4626,7 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                 thumbs::clear_ram_cache();
                 app.last_thumb_sig = 0;
                 app.playlist_load_gen = app.playlist_load_gen.wrapping_add(1);
+                app.last_playlist_sync.clear();
                 app.vk_search_gen = app.vk_search_gen.wrapping_add(1);
                 app.vk_search_pending_query.clear();
                 app.vk_search_debounce_ticks = 0;
@@ -4968,12 +5071,143 @@ unsafe extern "system" fn search_edit_proc(
     CallWindowProcW(orig, hwnd, msg, wparam, lparam)
 }
 
+/// Intercepts dragging the vertical scrollbar thumb on ListViews so moving the cursor
+/// far left/right outside the narrow scrollbar never triggers Windows' rubber-band snap-back.
+unsafe fn try_handle_vscroll_thumb_drag(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetCursorPos, GetScrollBarInfo, GetScrollInfo, OBJID_VSCROLL, SB_VERT, SCROLLBARINFO,
+        SCROLLINFO, SIF_ALL,
+    };
+    const WM_NCLBUTTONDOWN: u32 = 0x00A1;
+    const HTVSCROLL: usize = 7;
+    const LVM_GETTOPINDEX: u32 = 0x1027;
+    const LVM_SCROLL: u32 = 0x1014;
+    const LVM_GETITEMRECT: u32 = 0x100E;
+
+    let hwnd_raw = hwnd.0 as isize;
+    match msg {
+        WM_NCLBUTTONDOWN if wparam.0 == HTVSCROLL => {
+            let mut sbi = SCROLLBARINFO {
+                cbSize: std::mem::size_of::<SCROLLBARINFO>() as u32,
+                ..Default::default()
+            };
+            if GetScrollBarInfo(hwnd, OBJID_VSCROLL, &mut sbi).is_err() {
+                return None;
+            }
+            let mut si = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_ALL,
+                ..Default::default()
+            };
+            if GetScrollInfo(hwnd, SB_VERT, &mut si).is_err() {
+                return None;
+            }
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let thumb_top = sbi.rcScrollBar.top + sbi.xyThumbTop;
+            let thumb_bottom = sbi.rcScrollBar.top + sbi.xyThumbBottom;
+            if y < thumb_top || y > thumb_bottom {
+                return None; // Arrows / track click -> let default scrollbar handle it.
+            }
+            let track_top = sbi.rcScrollBar.top + sbi.dxyLineButton;
+            let track_bottom = sbi.rcScrollBar.bottom - sbi.dxyLineButton;
+            let thumb_h = sbi.xyThumbBottom - sbi.xyThumbTop;
+            let travel = (track_bottom - track_top - thumb_h).max(1);
+            let max_pos = (si.nMax - si.nPage as i32 + 1).max(0);
+            if max_pos <= 0 {
+                return None;
+            }
+            let _ = SetFocus(Some(hwnd));
+            SetCapture(hwnd);
+            VSCROLL_DRAG.with(|c| {
+                c.set(Some(VScrollDrag {
+                    hwnd: hwnd_raw,
+                    grab_offset_y: y - thumb_top,
+                    track_top,
+                    travel,
+                    max_pos,
+                }));
+            });
+            Some(LRESULT(0))
+        }
+        WM_MOUSEMOVE => {
+            let d = VSCROLL_DRAG.with(|c| c.get())?;
+            if d.hwnd != hwnd_raw {
+                return None;
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                let ratio = ((pt.y - d.grab_offset_y - d.track_top) as f64 / d.travel as f64)
+                    .clamp(0.0, 1.0);
+                let target_pos = (ratio * d.max_pos as f64).round() as i32;
+                let cur_top = SendMessageW(hwnd, LVM_GETTOPINDEX, None, None).0 as i32;
+                if target_pos != cur_top {
+                    let mut irc = RECT::default();
+                    let row_h = if SendMessageW(
+                        hwnd,
+                        LVM_GETITEMRECT,
+                        Some(WPARAM(cur_top.max(0) as usize)),
+                        Some(LPARAM(&mut irc as *mut _ as isize)),
+                    )
+                    .0 != 0
+                        && irc.bottom > irc.top
+                    {
+                        irc.bottom - irc.top
+                    } else if theme::is_two_line_lists() {
+                        TWO_LINE_ROW_H
+                    } else {
+                        ONE_LINE_ROW_H
+                    };
+                    let dy = (target_pos - cur_top).saturating_mul(row_h);
+                    SendMessageW(hwnd, LVM_SCROLL, Some(WPARAM(0)), Some(LPARAM(dy as isize)));
+                    if theme::is_two_line_lists() && theme::is_list_covers() {
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+            }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP | WM_CAPTURECHANGED => {
+            let d = VSCROLL_DRAG.with(|c| c.get())?;
+            if d.hwnd != hwnd_raw {
+                return None;
+            }
+            VSCROLL_DRAG.with(|c| c.set(None));
+            if msg == WM_LBUTTONUP {
+                let _ = ReleaseCapture();
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+unsafe extern "system" fn track_lv_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if let Some(res) = try_handle_vscroll_thumb_drag(hwnd, msg, wparam, lparam) {
+        return res;
+    }
+    let orig = TRACK_LV_ORIG_PROC.with(|p| p.get());
+    let res = CallWindowProcW(orig, hwnd, msg, wparam, lparam);
+    if (msg == 0x0115 || msg == 0x020A) && theme::is_two_line_lists() && theme::is_list_covers() {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+    res
+}
+
 unsafe extern "system" fn queue_lv_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if let Some(res) = try_handle_vscroll_thumb_drag(hwnd, msg, wparam, lparam) {
+        return res;
+    }
     let call_orig = || -> LRESULT {
         let orig = QUEUE_ORIG_PROC.with(|p| p.get());
         CallWindowProcW(orig, hwnd, msg, wparam, lparam)
