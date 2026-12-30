@@ -32,17 +32,38 @@
 
 ## Возможности
 
-- **Два стиля интерфейса.** Включите современный двухстрочный вид со скруглёнными обложками или оставьте классический компактный список — переключается в один клик в **⚙**.
-- **Живой адаптивный размер.** Просто тяните край окна: плеер сам переходит из полного 3-панельного вида в компактную очередь, мини-плеер и ультра-мини карточку с обложкой — никаких лишних переключателей.
-- **Мгновенный старт и плавный звук.** Треки запускаются без задержек, следующий подгружается заранее, а при переключении наушников или колонок в Windows звук сам переходит на новое устройство без перезапуска.
-- **Вся ваша VK Музыка и рекомендации.** «Вся музыка», плейлисты и персональные подборки (*Для вас*, *Новый год*, *Открытия*, *Новинки*). Новые треки подгружаются автоматически при запуске.
-- **Двойной поиск.** Ищет сразу и по вашей библиотеке, и по всему ВК. У очереди — свой отдельный фильтр прямо в заголовке.
-- **Умная очередь.** История прослушанного, перетаскивание треков мышкой, добавление и удаление по ПКМ, перемешивание и повтор. Очередь, позиция и размер окна запоминаются при закрытии и даже при выключении ПК.
-- **Сохранение на ПК.** Любой текущий трек можно сохранить по ПКМ в MP3 (или AAC, если ВК отдаёт такой формат).
-- **Встроенный вход по QR.** Отсканируйте код приложением VK на телефоне — и готово. Сессия шифруется средствами Windows и **не слетает** при перезагрузке роутера или смене IP. Если телефона нет под рукой, есть запасной вход по кукам.
-- **Всё как в нативном плеере Windows.** Медиа-виджет Windows 10/11 с обложкой и управлением (работает с наушниками, Rainmeter и Wallpaper Engine), кнопки в превью панели задач, глобальные медиа-клавиши, сворачивание в трей, режим «Поверх всех окон», цвет акцента под вашу тему Windows, плавная бегущая строка для длинных названий.
-- **Интеграции и комфорт.** Трансляция играющего трека в статус VK, отображение в Discord (Rich Presence), запись прослушиваний в историю VK, переключение русского и английского языка на лету, проверка обновлений по кнопке.
-- **Приватность.** Никаких серверов автора, рекламы и телеметрии — все запросы идут напрямую в VK.
+### Управление мышью и ПКМ
+- **ПКМ по треку в списке** — поставить следующим в очередь, не сбивая текущий.
+- **ПКМ по треку в очереди** — мгновенно удалить; **перетаскивание** — менять порядок с автопрокруткой у краёв.
+- **ПКМ по шапке колонок** — скрыть или показать `#` и `Время`.
+- **ПКМ по нижней панели** — сохранить трек в **MP3/AAC**, **Перемешать всё**, **Поверх всех окон**, **Мини / Полный**, **В трей**.
+- **ПКМ по заголовку окна** — **Поверх всех окон** и **Мини / Полный** прямо в системном меню.
+- **ПКМ по иконке в трее** — пульт управления без разворачивания (при наведении виден текущий трек).
+- **Кнопка `+` / корзина в плеере** — добавить чужой трек из поиска ВК или «Для вас» в «Мою музыку» (или удалить свой с подтверждением) в один клик.
+
+### Интерфейс и адаптивность
+- **4 режима окна без тумблеров** — тянете край: полный 3-панельный → компактный с очередью → мини с очередью → ультра-мини карточка с обложкой.
+- **Два стиля списков** — современный двухстрочный с округлыми обложками или классический однострочный.
+- **«Все обложки в ОЗУ»** — опция в `⚙` с точным весом в МБ, чтобы при быстрой прокрутке обложки не догружались на глазах.
+- **Живые разделители и колонки** — тянутся границы плейлистов и очереди; в однострочном виде двигаются все 3 колонки (`#`, `Исполнитель`, `Название`, `Время`) с сохранением; `#` сам расширяется только когда на экране треки `1000+`.
+- **Скроллбар без срывов** — на 3 000+ треках можно кликнуть в любое место полосы прокрутки и вести мышь в сторону, ползунок не отпрыгивает назад.
+- **Цвет акцента Windows** — кнопки, ползунок и активный трек подстраиваются под вашу тему системы.
+- **Бегущая строка и запуск без вспышки** — длинные названия плавно прокручиваются, окно сразу открывается тёмным.
+
+### Поиск, звук и автономность
+- **Двойной поиск** — одна строка сразу фильтрует библиотеку и ищет по всему ВК (`Enter` — мгновенный запрос). У очереди — свой фильтр прямо в шапке.
+- **Плейлисты и подборки ВК** — «Вся музыка», свои и сохранённые чужие плейлисты, *Для вас*, *Новый год*, *Открытия*, *Новинки*.
+- **Предзагрузка и живучий поток** — следующий трек качается заранее, при обрыве сети поток сам переподключается, а недоступные в ВК треки пропускаются мгновенно без зависаний.
+- **Смена наушников ↔ колонок на лету** — переключили вывод звука в Windows, музыка сама ушла туда без перезапуска.
+- **Засыпает в простое** — на паузе и в трее отключает таймеры и сбрасывает лишнюю память (до ~1–3 МБ).
+- **Помнит всё** — очередь, историю, позицию в треке, громкость, размеры панелей и колонок, режим окна.
+
+### Вход, Windows и приватность
+- **QR-вход с 6-значным кодом** — прямо в окне плеера без браузера (если VK просит код с телефона, поле ввода появляется само). Зашифрованная сессия не слетает при смене IP; есть запасной вход по кукам.
+- **Поверх всех окон** — держится над играми и браузером (в заголовке сразу видно `[Поверх]`).
+- **Интеграция с Windows** — медиа-виджет Windows 10/11 с обложкой (наушники, Rainmeter, Wallpaper Engine), кнопки в превью панели задач, глобальные медиа-клавиши.
+- **Статусы и язык** — трансляция в статус VK, Discord Rich Presence, **RU / EN** на лету, проверка обновлений по кнопке.
+- **Без телеметрии** — ни рекламы, ни серверов автора, запросы идут только напрямую в VK.
 
 ## Вход в аккаунт
 
@@ -71,10 +92,10 @@ cargo build --release
 **VK Tiny** is the lightest native **VK Music desktop player for Windows** — a single portable executable written in pure Rust with zero Electron, zero WebView2, and zero browser overhead.
 
 - **~10 MB RAM** even with 3,200+ tracks loaded (**50× lighter** than a browser tab), **~2 MB `.exe`**, practically invisible CPU usage in the background of games and apps.
-- Switch between a **modern two-line view with rounded covers** and a **classic compact one-line list** in one click.
-- **Fluid responsive layout** that automatically morphs from full 3-panel mode to compact queue, mini-player, and ultra-mini cover card as you resize.
-- Instant playback with next-track prefetch, seamless output-device switching, personal VK mixes, split local + global VK search, queue history with drag-and-drop & full persistence, and right-click MP3/AAC export.
-- Built-in **QR code login** (no browser needed, IP-independent encrypted session, optional cookie fallback), **Windows accent color**, **taskbar controls**, **global media keys**, **tray mode**, **always-on-top**, **scrolling title**, **VK status broadcast**, **Discord Rich Presence**, **RU/EN UI**, and zero telemetry.
+- **Right-click & mouse power:** right-click a track to play next, right-click a queue item to remove, drag-and-drop queue reordering with edge auto-scroll, right-click headers to toggle `#` / `Time`, right-click the player for MP3/AAC export, shuffle all, always-on-top, mini mode, and hide-to-tray, plus `+` / delete right in the bar to manage My Music.
+- **4 window modes, zero toggles:** drag to morph between full 3-panel, compact queue, mini queue, and ultra-mini cover card; switch between modern two-line view with rounded covers (plus *All covers in RAM* showing exact MB) and classic one-line view with all 3 column dividers resizable.
+- **Built for daily comfort:** split local + global VK search plus a separate queue filter, snap-free scrollbar dragging on 3,000+ tracks, next-track prefetch, auto-reconnect & instant skip of unavailable tracks, live output-device switching, idle sleep (~1–3 MB in tray/pause), dark launch with zero white flash, and full session persistence.
+- **Native Windows & auth:** QR login with 6-digit phone confirmation (DPAPI-encrypted, IP-independent, cookie fallback), Windows media overlay with cover, taskbar preview buttons, global media keys, Windows accent color, scrolling title, VK status broadcast, Discord Rich Presence, RU/EN UI, and zero telemetry.
 - Download: **[github.com/zxc5564/vk-tiny/releases](https://github.com/zxc5564/vk-tiny/releases)**.
 
 ## Лицензия
