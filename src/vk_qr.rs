@@ -30,6 +30,70 @@ pub enum QrPollState {
     Expired,
     Declined,
     Error(String),
+    NeedVerification {
+        message: String,
+        url: Option<String>,
+    },
+}
+
+fn is_safe_vk_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host_port
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(host.as_str(), "vk.ru" | "vk.com")
+        || host.ends_with(".vk.ru")
+        || host.ends_with(".vk.com")
+}
+
+/// Formats `scheme://host/path` without query string or fragment so no tokens ever leak.
+fn safe_url_summary(url: &str) -> String {
+    url.split(['?', '#']).next().unwrap_or(url).to_string()
+}
+
+/// Builds a sanitized summary of a VK JSON object for diagnosing unknown QR statuses:
+/// NEVER outputs token/secret/hash/cookie values!
+fn describe_qr_response(obj: &Value) -> (String, Option<String>) {
+    let Some(map) = obj.as_object() else {
+        return (String::new(), None);
+    };
+    let mut keys: Vec<&str> = map.keys().map(|k| k.as_str()).collect();
+    keys.sort_unstable();
+    let mut parts = vec![format!("keys=[{}]", keys.join(","))];
+
+    let mut verify_url: Option<String> = None;
+    for url_key in ["redirect_uri", "validation_url", "captcha_img", "verify_url"] {
+        if let Some(u) = map.get(url_key).and_then(|v| v.as_str()) {
+            parts.push(format!("{url_key}={}", safe_url_summary(u)));
+            if verify_url.is_none() && is_safe_vk_https_url(u) {
+                verify_url = Some(u.to_string());
+            }
+        }
+    }
+    for k in ["error_code", "type", "reason", "is_2fa", "need_validation", "validation_type", "next_step", "action"] {
+        if let Some(v) = map.get(k) {
+            match v {
+                Value::Number(n) => parts.push(format!("{k}={n}")),
+                Value::Bool(b) => parts.push(format!("{k}={b}")),
+                Value::String(s) if s.len() <= 40 => parts.push(format!("{k}={s}")),
+                _ => {}
+            }
+        }
+    }
+    for msg_key in ["error_msg", "error_description", "description", "message"] {
+        if let Some(s) = map.get(msg_key).and_then(|v| v.as_str()) {
+            if !s.is_empty() {
+                let short: String = s.chars().take(80).collect();
+                parts.push(format!("{msg_key}=\"{short}\""));
+            }
+        }
+    }
+    (parts.join(" "), verify_url)
 }
 
 fn gen_device_id() -> String {
@@ -141,9 +205,19 @@ pub fn poll_qr_status(ch: &QrChallenge) -> QrPollState {
     };
     if let Some(code) = val.pointer("/error/error_code").and_then(|v| v.as_i64()) {
         if code == 14 {
-            return QrPollState::Error(
-                "VK запросил капчу — используйте вход по кукам (F12).".into(),
-            );
+            let (desc, verify_url) = val
+                .get("error")
+                .map(describe_qr_response)
+                .unwrap_or_default();
+            let msg = if desc.is_empty() {
+                "VK запросил капчу — используйте «Нет телефона» (куки F12).".into()
+            } else {
+                format!("VK запросил капчу (код 14). {desc}")
+            };
+            return QrPollState::NeedVerification {
+                message: msg,
+                url: verify_url,
+            };
         }
         let msg = val
             .pointer("/error/error_msg")
@@ -176,7 +250,45 @@ pub fn poll_qr_status(ch: &QrChallenge) -> QrPollState {
         }
         3 => QrPollState::Expired,
         4 => QrPollState::Declined,
-        other => QrPollState::Error(format!("Неизвестный статус QR: {other}")),
+        other => {
+            let (desc, verify_url) = describe_qr_response(r);
+            let message = if desc.is_empty() {
+                format!("Неизвестный статус QR: {other}")
+            } else {
+                format!("VK статус QR: {other} ({desc})")
+            };
+            QrPollState::NeedVerification {
+                message,
+                url: verify_url,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn describe_qr_response_masks_secrets_and_queries() {
+        let v: Value = serde_json::json!({
+            "status": 5,
+            "access_token": "SECRET_TOKEN_1234567890",
+            "super_app_token": "SUPER_SECRET",
+            "redirect_uri": "https://id.vk.ru/not_robot?token=XYZ&foo=bar",
+            "reason": "captcha",
+            "is_2fa": true
+        });
+        let (desc, url) = describe_qr_response(&v);
+        assert!(!desc.contains("SECRET_TOKEN"));
+        assert!(!desc.contains("SUPER_SECRET"));
+        assert!(!desc.contains("token=XYZ"));
+        assert!(desc.contains("redirect_uri=https://id.vk.ru/not_robot"));
+        assert!(desc.contains("reason=captcha"));
+        assert!(desc.contains("is_2fa=true"));
+        assert_eq!(url.as_deref(), Some("https://id.vk.ru/not_robot?token=XYZ&foo=bar"));
+        assert!(!is_safe_vk_https_url("https://evil.example/vk.ru"));
+        assert!(!is_safe_vk_https_url("http://id.vk.ru/check"));
     }
 }
 
