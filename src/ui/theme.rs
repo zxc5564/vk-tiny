@@ -668,16 +668,8 @@ pub unsafe fn paint_rounded_two_line_track_row(
 
     if pill == RowPill::None {
         let div_pen = SelectObject(hdc, g.pen_divider.into());
-        let mut dx = rc.left;
-        if col_num > 0 {
-            dx += col_num;
-            if col_mid > 0 || col_time > 0 {
-                let _ = MoveToEx(hdc, dx, rc.top, None);
-                let _ = LineTo(hdc, dx, rc.bottom);
-            }
-        }
-        if col_mid > 0 && col_time > 0 {
-            dx += col_mid;
+        if col_num > 0 && (col_mid > 0 || col_time > 0) {
+            let dx = rc.left + col_num;
             let _ = MoveToEx(hdc, dx, rc.top, None);
             let _ = LineTo(hdc, dx, rc.bottom);
         }
@@ -835,12 +827,11 @@ pub unsafe fn paint_rounded_track_row(
 
     let fitted = fit_cols_to_width(cols, rc.right - rc.left);
 
-    // Draw crisp 1px vertical column dividers (# | Artist | Title | Time) BEFORE the active pill
-    // so regular rows align directly under the header while the active rounded pill sits cleanly on top.
+    // Draw crisp 1px vertical column dividers (# | Artist | Title) without a line before Time.
     if pill == RowPill::None {
         let div_pen = SelectObject(hdc, g.pen_divider.into());
         let mut dx = rc.left;
-        for i in 0..4 {
+        for i in 0..2 {
             let cw = fitted[i];
             if cw <= 0 {
                 continue;
@@ -1146,7 +1137,7 @@ pub unsafe extern "system" fn header_wnd_proc(
                             final_align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                         );
                         x += cw;
-                        if parts[idx + 1..].iter().any(|&(w, _, _)| w > 0) {
+                        if idx == 0 && parts[idx + 1..].iter().any(|&(w, _, _)| w > 0) {
                             let _ = MoveToEx(hdc, x, rc.top + 3, None);
                             let _ = LineTo(hdc, x, rc.bottom);
                         }
@@ -1181,7 +1172,7 @@ pub unsafe extern "system" fn header_wnd_proc(
                             final_align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                         );
                         x += cw;
-                        if cols[i + 1..].iter().any(|&w| w > 0) {
+                        if i < 2 && cols[i + 1..].iter().any(|&w| w > 0) {
                             let _ = MoveToEx(hdc, x, rc.top + 3, None);
                             let _ = LineTo(hdc, x, rc.bottom);
                         }

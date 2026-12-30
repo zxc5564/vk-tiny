@@ -480,7 +480,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             put(ctrl.lv_playlists, pad, hdr_y, pl_list_w, mid_h + hdr_h, true);
             put(ctrl.splitter_left, pad + pl_w - 1, hdr_y, split_w, v_div_h, true);
             pl_col_w = Some(pl_list_w.max(70));
-            tracks_x = pad + pl_w + 5;
+            tracks_x = pad + pl_w + 1;
         } else {
             put(ctrl.lv_playlists, 0, 0, 4, 4, false);
             put(ctrl.splitter_left, 0, 0, 4, 4, false);
