@@ -1,7 +1,7 @@
 //! Pure Win32 GDI QR login dialog (no WebView2, no browser, zero PNG/image deps).
 //! Uses `qrcodegen` (~15 KB) to draw crisp black-on-white modules via `FillRect`.
 
-use super::{set_text, to_wide, THEME};
+use super::{get_text, set_text, to_wide, THEME};
 use crate::config::SessionData;
 use crate::vk_qr::{self, QrChallenge, QrPollState};
 use qrcodegen::{QrCode, QrCodeEcc};
@@ -20,16 +20,17 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::SetWindowTheme;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     GetMessageW, GetWindowRect, IsDialogMessageW, IsWindow, LoadCursorW, PostMessageW,
     PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow, ShowWindow,
-    TranslateMessage, BS_PUSHBUTTON, CW_USEDEFAULT, HMENU, IDC_ARROW, MSG, SW_HIDE, SW_SHOW,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CW_USEDEFAULT, ES_AUTOHSCROLL, ES_CENTER,
+    ES_NUMBER, HMENU, IDC_ARROW, MSG, SW_HIDE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SETFONT, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const ID_QR_CANVAS: usize = 501;
@@ -38,6 +39,8 @@ const ID_QR_BTN_REFRESH: usize = 503;
 const ID_QR_BTN_COOKIES: usize = 504;
 const ID_QR_BTN_CANCEL: usize = 505;
 const ID_QR_BTN_VERIFY: usize = 506;
+const ID_QR_EDIT_CODE: usize = 507;
+const ID_QR_BTN_SUBMIT_CODE: usize = 508;
 const WM_QR_EVENT: u32 = WM_APP + 10;
 
 pub enum QrDialogOutcome {
@@ -49,6 +52,8 @@ pub enum QrDialogOutcome {
 enum QrWorkerMsg {
     Ready(QrChallenge),
     Status(String),
+    NeedCode,
+    CodeResult { ok: bool, message: String },
     Success(SessionData),
     Error {
         message: String,
@@ -62,9 +67,12 @@ struct QrDlgState {
     canvas_hwnd: HWND,
     btn_refresh: HWND,
     btn_verify: HWND,
+    edit_code: HWND,
+    btn_submit_code: HWND,
     verify_url: Option<String>,
     modules: Option<(usize, Vec<bool>)>,
     inbox: Arc<Mutex<VecDeque<QrWorkerMsg>>>,
+    pending_code: Arc<Mutex<Option<String>>>,
     stop: Arc<AtomicBool>,
     refresh_req: Arc<AtomicBool>,
     worker_alive: Arc<AtomicBool>,
@@ -92,15 +100,18 @@ fn spawn_qr_worker(
     english: bool,
 ) -> (
     Arc<Mutex<VecDeque<QrWorkerMsg>>>,
+    Arc<Mutex<Option<String>>>,
     Arc<AtomicBool>,
     Arc<AtomicBool>,
     Arc<AtomicBool>,
 ) {
     let inbox = Arc::new(Mutex::new(VecDeque::new()));
+    let pending_code: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
     let refresh_req = Arc::new(AtomicBool::new(false));
     let worker_alive = Arc::new(AtomicBool::new(true));
     let inbox_w = inbox.clone();
+    let code_w = pending_code.clone();
     let stop_w = stop.clone();
     let stop_send = stop.clone();
     let refresh_w = refresh_req.clone();
@@ -130,6 +141,9 @@ fn spawn_qr_worker(
 
         'outer: while !stop_w.load(Ordering::Relaxed) {
             refresh_w.store(false, Ordering::Relaxed);
+            if let Ok(mut pc) = code_w.lock() {
+                *pc = None;
+            }
             send(QrWorkerMsg::Status(
                 if english {
                     "Requesting QR code from VK...".into()
@@ -167,6 +181,38 @@ fn spawn_qr_worker(
                     if refresh_w.load(Ordering::Relaxed) {
                         continue 'outer;
                     }
+                    let submitted = code_w.lock().ok().and_then(|mut g| g.take());
+                    if let Some(code_txt) = submitted {
+                        match vk_qr::submit_validation_code(&ch, &code_txt) {
+                            Ok(true) => {
+                                send(QrWorkerMsg::CodeResult {
+                                    ok: true,
+                                    message: if english {
+                                        "Code accepted — signing in...".into()
+                                    } else {
+                                        "Код принят — завершаю вход...".into()
+                                    },
+                                });
+                                break;
+                            }
+                            Ok(false) => {
+                                send(QrWorkerMsg::CodeResult {
+                                    ok: false,
+                                    message: if english {
+                                        "Wrong code — check the 6 digits on your phone and try again.".into()
+                                    } else {
+                                        "Неверный код — проверьте 6 цифр на телефоне и введите снова.".into()
+                                    },
+                                });
+                            }
+                            Err(e) => {
+                                send(QrWorkerMsg::CodeResult {
+                                    ok: false,
+                                    message: e,
+                                });
+                            }
+                        }
+                    }
                     thread::sleep(Duration::from_millis(100));
                 }
                 let poll = vk_qr::poll_qr_status(&ch);
@@ -190,21 +236,10 @@ fn spawn_qr_worker(
                             ));
                         }
                     }
-                    QrPollState::PendingConfirm(app_id) => {
+                    QrPollState::PendingConfirm(_app_id) => {
                         if !status5_shown {
                             status5_shown = true;
-                            let suffix = app_id
-                                .map(|id| format!(" (app={id})"))
-                                .unwrap_or_default();
-                            send(QrWorkerMsg::Status(if english {
-                                format!(
-                                    "Waiting for VK confirmation{suffix}...\nFinish confirmation on your phone or use No phone."
-                                )
-                            } else {
-                                format!(
-                                    "Ожидаю подтверждение в VK{suffix}...\nЗавершите вход на телефоне или нажмите «Нет телефона»."
-                                )
-                            }));
+                            send(QrWorkerMsg::NeedCode);
                         }
                     }
                     QrPollState::Confirmed {
@@ -270,7 +305,7 @@ fn spawn_qr_worker(
         }
     });
 
-    (inbox, stop, refresh_req, worker_alive)
+    (inbox, pending_code, stop, refresh_req, worker_alive)
 }
 
 pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
@@ -394,6 +429,40 @@ pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
         let btn_y = ch - 44;
         let btn_h = 30;
         let pad = 14;
+        let edit_code = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD
+                | WS_TABSTOP
+                | WS_BORDER
+                | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | ES_CENTER as u32 | ES_NUMBER as u32),
+            pad,
+            btn_y - 38,
+            cw - pad * 2 - 126,
+            30,
+            Some(dlg),
+            Some(HMENU(ID_QR_EDIT_CODE as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+        let w_sub = to_wide(if english { "Confirm" } else { "Подтвердить" });
+        let btn_submit_code = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            PCWSTR(w_sub.as_ptr()),
+            WS_CHILD | WS_TABSTOP | WINDOW_STYLE(BS_DEFPUSHBUTTON as u32),
+            cw - pad - 118,
+            btn_y - 38,
+            118,
+            30,
+            Some(dlg),
+            Some(HMENU(ID_QR_BTN_SUBMIT_CODE as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
         let w_ver = to_wide(if english {
             "Open verification in browser"
         } else {
@@ -464,7 +533,7 @@ pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
         )
         .unwrap_or_default();
 
-        for h in [status, b_ver, b_ref, b_cook, b_can] {
+        for h in [status, edit_code, btn_submit_code, b_ver, b_ref, b_cook, b_can] {
             SendMessageW(
                 h,
                 WM_SETFONT,
@@ -472,11 +541,11 @@ pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
                 Some(LPARAM(1)),
             );
         }
-        for h in [b_ver, b_ref, b_cook, b_can] {
+        for h in [edit_code, btn_submit_code, b_ver, b_ref, b_cook, b_can] {
             let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), None);
         }
 
-        let (inbox, stop, refresh_req, worker_alive) = spawn_qr_worker(dlg, english);
+        let (inbox, pending_code, stop, refresh_req, worker_alive) = spawn_qr_worker(dlg, english);
         QR_STATE.with(|s| {
             *s.borrow_mut() = Some(QrDlgState {
                 outcome: QrDialogOutcome::Cancelled,
@@ -484,9 +553,12 @@ pub fn show_qr_login_dialog(owner: HWND, english: bool) -> QrDialogOutcome {
                 canvas_hwnd: canvas,
                 btn_refresh: b_ref,
                 btn_verify: b_ver,
+                edit_code,
+                btn_submit_code,
                 verify_url: None,
                 modules: None,
                 inbox,
+                pending_code,
                 stop,
                 refresh_req,
                 worker_alive,
@@ -585,6 +657,14 @@ unsafe extern "system" fn qr_dlg_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut _);
+            let t = THEME.with(|th| th.get());
+            SetBkMode(hdc, OPAQUE);
+            SetBkColor(hdc, COLORREF(super::theme::CLR_EDIT_BG));
+            SetTextColor(hdc, COLORREF(super::theme::CLR_TEXT));
+            LRESULT(t.brush_edit.0 as isize)
+        }
         WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
             let hdc = HDC(wparam.0 as *mut _);
             let t = THEME.with(|th| th.get());
@@ -615,6 +695,9 @@ unsafe extern "system" fn qr_dlg_proc(
                                 st.modules = encode_qr(&ch.auth_url);
                                 st.verify_url = None;
                                 let _ = ShowWindow(st.btn_verify, SW_HIDE);
+                                let _ = ShowWindow(st.edit_code, SW_HIDE);
+                                let _ = ShowWindow(st.btn_submit_code, SW_HIDE);
+                                set_text(st.edit_code, "");
                                 canvas_to_paint = st.canvas_hwnd;
                                 let _ = EnableWindow(st.btn_refresh, true);
                                 set_text(
@@ -627,8 +710,38 @@ unsafe extern "system" fn qr_dlg_proc(
                                 );
                             }
                             QrWorkerMsg::Status(txt) => set_text(st.status_hwnd, &txt),
+                            QrWorkerMsg::NeedCode => {
+                                let _ = ShowWindow(st.btn_verify, SW_HIDE);
+                                let _ = ShowWindow(st.edit_code, SW_SHOW);
+                                let _ = ShowWindow(st.btn_submit_code, SW_SHOW);
+                                let _ = EnableWindow(st.edit_code, true);
+                                let _ = EnableWindow(st.btn_submit_code, true);
+                                set_text(
+                                    st.status_hwnd,
+                                    if st.english {
+                                        "Enter the 6-digit code shown in the VK app:"
+                                    } else {
+                                        "Введите 6-значный код из приложения VK на телефоне:"
+                                    },
+                                );
+                                let _ = SetFocus(Some(st.edit_code));
+                            }
+                            QrWorkerMsg::CodeResult { ok, message } => {
+                                set_text(st.status_hwnd, &message);
+                                if ok {
+                                    let _ = EnableWindow(st.edit_code, false);
+                                    let _ = EnableWindow(st.btn_submit_code, false);
+                                } else {
+                                    let _ = EnableWindow(st.edit_code, true);
+                                    let _ = EnableWindow(st.btn_submit_code, true);
+                                    set_text(st.edit_code, "");
+                                    let _ = SetFocus(Some(st.edit_code));
+                                }
+                            }
                             QrWorkerMsg::Error { message, verify_url } => {
                                 let _ = EnableWindow(st.btn_refresh, true);
+                                let _ = ShowWindow(st.edit_code, SW_HIDE);
+                                let _ = ShowWindow(st.btn_submit_code, SW_HIDE);
                                 let show_ver = verify_url.is_some();
                                 st.verify_url = verify_url;
                                 let _ = ShowWindow(
@@ -657,6 +770,38 @@ unsafe extern "system" fn qr_dlg_proc(
         WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             match id {
+                ID_QR_BTN_SUBMIT_CODE | 1 /* IDOK (Enter) */ => {
+                    QR_STATE.with(|s| {
+                        if let Some(ref st) = *s.borrow() {
+                            let code = get_text(st.edit_code).trim().to_string();
+                            if code.len() >= 4 {
+                                let _ = EnableWindow(st.edit_code, false);
+                                let _ = EnableWindow(st.btn_submit_code, false);
+                                set_text(
+                                    st.status_hwnd,
+                                    if st.english {
+                                        "Checking code..."
+                                    } else {
+                                        "Проверяю код..."
+                                    },
+                                );
+                                if let Ok(mut pc) = st.pending_code.lock() {
+                                    *pc = Some(code);
+                                }
+                            } else {
+                                set_text(
+                                    st.status_hwnd,
+                                    if st.english {
+                                        "Enter the 6-digit code from your phone."
+                                    } else {
+                                        "Введите 6 цифр с экрана телефона."
+                                    },
+                                );
+                                let _ = SetFocus(Some(st.edit_code));
+                            }
+                        }
+                    });
+                }
                 ID_QR_BTN_VERIFY => {
                     let url_opt = QR_STATE.with(|s| {
                         s.borrow().as_ref().and_then(|st| st.verify_url.clone())
@@ -679,14 +824,21 @@ unsafe extern "system" fn qr_dlg_proc(
                             st.modules = None;
                             st.verify_url = None;
                             let _ = ShowWindow(st.btn_verify, SW_HIDE);
+                            let _ = ShowWindow(st.edit_code, SW_HIDE);
+                            let _ = ShowWindow(st.btn_submit_code, SW_HIDE);
+                            set_text(st.edit_code, "");
+                            if let Ok(mut pc) = st.pending_code.lock() {
+                                *pc = None;
+                            }
                             if st.worker_alive.load(Ordering::Acquire)
                                 && !st.stop.load(Ordering::Relaxed)
                             {
                                 st.refresh_req.store(true, Ordering::Relaxed);
                             } else {
-                                let (inbox, stop, refresh_req, worker_alive) =
+                                let (inbox, pending_code, stop, refresh_req, worker_alive) =
                                     spawn_qr_worker(hwnd, st.english);
                                 st.inbox = inbox;
+                                st.pending_code = pending_code;
                                 st.stop = stop;
                                 st.refresh_req = refresh_req;
                                 st.worker_alive = worker_alive;

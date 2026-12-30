@@ -299,6 +299,41 @@ mod tests {
     }
 }
 
+/// Submits the 6-digit confirmation code shown on the user's phone when `auth.checkAuthCode`
+/// returns `status: 5` (VK Android `provider_app_id=2274003` anti-phishing step).
+/// Returns `Ok(true)` when VK accepts the code (`status: 0`), `Ok(false)` on wrong/rejected code.
+pub fn submit_validation_code(ch: &QrChallenge, code: &str) -> Result<bool, String> {
+    let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
+    if clean.len() < 4 || clean.len() > 8 {
+        return Err("Введите 6 цифр с телефона.".into());
+    }
+    let agent = qr_agent();
+    let resp = agent
+        .post("https://api.vk.ru/method/auth.validateAuthCode")
+        .header("User-Agent", DESKTOP_UA)
+        .send_form([
+            ("auth_hash", ch.auth_hash.as_str()),
+            ("validation_code", clean.as_str()),
+            ("client_id", VK_WEB_CLIENT_ID),
+            ("v", VK_API_VER),
+            ("access_token", ch.anonym_token.as_str()),
+        ])
+        .map_err(|_| "Ошибка сети при отправке кода.".to_string())?;
+    let val = read_json(resp)?;
+    if let Some(code_err) = val.pointer("/error/error_code").and_then(|v| v.as_i64()) {
+        let msg = val
+            .pointer("/error/error_msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("API error");
+        return Err(format!("VK ({code_err}): {msg}"));
+    }
+    let status = val
+        .pointer("/response/status")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(-1);
+    Ok(status == 0)
+}
+
 /// Builds a DPAPI-ready `SessionData` backed by the QR `access_token` (no IP-bound `remixsid`!).
 pub fn finalize_token_session(access_token: String, mut user_id: i64) -> Result<SessionData, String> {
     let agent = qr_agent();
