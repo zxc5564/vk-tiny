@@ -158,6 +158,7 @@ fn spawn_qr_worker(
             send(QrWorkerMsg::Ready(ch.clone()));
 
             let mut scanned_shown = false;
+            let mut status5_shown = false;
             loop {
                 for _ in 0..15 {
                     if stop_w.load(Ordering::Relaxed) {
@@ -187,6 +188,23 @@ fn spawn_qr_worker(
                                     "Отсканировано — подтвердите вход в приложении VK".into()
                                 },
                             ));
+                        }
+                    }
+                    QrPollState::PendingConfirm(app_id) => {
+                        if !status5_shown {
+                            status5_shown = true;
+                            let suffix = app_id
+                                .map(|id| format!(" (app={id})"))
+                                .unwrap_or_default();
+                            send(QrWorkerMsg::Status(if english {
+                                format!(
+                                    "Waiting for VK confirmation{suffix}...\nFinish confirmation on your phone or use No phone."
+                                )
+                            } else {
+                                format!(
+                                    "Ожидаю подтверждение в VK{suffix}...\nЗавершите вход на телефоне или нажмите «Нет телефона»."
+                                )
+                            }));
                         }
                     }
                     QrPollState::Confirmed {

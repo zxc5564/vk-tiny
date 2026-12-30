@@ -23,6 +23,7 @@ pub struct QrChallenge {
 pub enum QrPollState {
     Waiting,
     Scanned,
+    PendingConfirm(Option<i64>),
     Confirmed {
         access_token: String,
         user_id: i64,
@@ -232,6 +233,12 @@ pub fn poll_qr_status(ch: &QrChallenge) -> QrPollState {
     match status {
         0 => QrPollState::Waiting,
         1 => QrPollState::Scanned,
+        5 => {
+            // `status: 5` returns `{ expires_in, provider_app_id, status }` with no error/captcha/URL.
+            // Keep polling instead of aborting so phone-side confirmation / provider handoff can complete!
+            let app_id = r.get("provider_app_id").and_then(|v| v.as_i64());
+            QrPollState::PendingConfirm(app_id)
+        }
         2 => {
             let Some(token) = r
                 .get("access_token")
