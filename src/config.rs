@@ -32,6 +32,12 @@ pub struct AppConfig {
     pub col_artist_w: i32,
     #[serde(default = "default_col_time_w")]
     pub col_time_w: i32,
+    /// Optional user-dragged `#` column width in one-line mode (`0` = auto `30`/`42`).
+    #[serde(default)]
+    pub col_num_custom: i32,
+    /// Optional user-dragged `Время` column width in one-line mode (`0` = compact `38`).
+    #[serde(default)]
+    pub col_time_custom: i32,
     #[serde(default)]
     pub discord_rpc: bool,
     #[serde(default)]
@@ -108,6 +114,8 @@ impl Default for AppConfig {
             col_num_w: default_col_num_w(),
             col_artist_w: default_col_artist_w(),
             col_time_w: default_col_time_w(),
+            col_num_custom: 0,
+            col_time_custom: 0,
             discord_rpc: false,
             vk_broadcast: false,
             use_windows_accent: true,

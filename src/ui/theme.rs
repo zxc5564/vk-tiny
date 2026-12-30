@@ -952,9 +952,18 @@ pub unsafe fn clear_listview_postpaint(hdc: HDC, hwnd: HWND, is_single_col: bool
 }
 
 fn header_hit_divider(x: i32, cols: [i32; 4]) -> i32 {
-    let d1 = cols[0] + cols[1];
-    if !is_two_line_lists() && (x - d1).abs() <= 5 {
+    if is_two_line_lists() {
+        return -1;
+    }
+    let d0 = cols[0];
+    let d1 = d0 + cols[1];
+    let d2 = d1 + cols[2];
+    if cols[0] > 0 && (x - d0).abs() <= 5 {
+        0
+    } else if (x - d1).abs() <= 5 {
         1
+    } else if cols[3] > 0 && (x - d2).abs() <= 5 {
+        2
     } else {
         -1
     }
@@ -992,8 +1001,13 @@ pub unsafe extern "system" fn header_wnd_proc(
             let cols = INTERACT.with(|s| s.get().col_widths);
             let div = header_hit_divider(x, cols);
             if div >= 0 {
+                let start_w = match div {
+                    0 => cols[0],
+                    1 => cols[1],
+                    2 => cols[3],
+                    _ => return LRESULT(0),
+                };
                 SetCapture(hwnd);
-                let start_w = cols[1];
                 INTERACT.with(|s| {
                     let mut st = s.get();
                     st.hdr_drag_div = div;
@@ -1009,15 +1023,34 @@ pub unsafe extern "system" fn header_wnd_proc(
                 let st = s.get();
                 (st.hdr_drag_div, st.hdr_drag_start_x, st.hdr_drag_start_w)
             });
-            if div == 1 {
+            if div >= 0 && !is_two_line_lists() {
                 let dx = ((lparam.0 & 0xFFFF) as i16 as i32) - start_x;
                 let changed = APP.with(|a| {
                     if let Ok(mut b) = a.try_borrow_mut() {
                         if let Some(app) = b.as_mut() {
-                            let nw = (start_w + dx).clamp(56, 480);
-                            if app.cfg.col_artist_w != nw {
-                                app.cfg.col_artist_w = nw;
-                                return true;
+                            match div {
+                                0 => {
+                                    let nw = (start_w + dx).clamp(24, 96);
+                                    if app.cfg.col_num_custom != nw {
+                                        app.cfg.col_num_custom = nw;
+                                        return true;
+                                    }
+                                }
+                                1 => {
+                                    let nw = (start_w + dx).clamp(56, 480);
+                                    if app.cfg.col_artist_w != nw {
+                                        app.cfg.col_artist_w = nw;
+                                        return true;
+                                    }
+                                }
+                                2 => {
+                                    let nw = (start_w - dx).clamp(32, 120);
+                                    if app.cfg.col_time_custom != nw {
+                                        app.cfg.col_time_custom = nw;
+                                        return true;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }

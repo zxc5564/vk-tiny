@@ -25,6 +25,7 @@ pub struct LayoutPlan {
     pl_col_w: Option<i32>,
     q_col_w: Option<i32>,
     tr_cols: Option<[i32; 4]>,
+    col_num_auto: bool,
     vk_cols: Option<[i32; 4]>,
     lv_playlists: HWND,
     lv_tracks: HWND,
@@ -259,6 +260,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
                 pl_col_w: None,
                 q_col_w: None,
                 tr_cols: None,
+                col_num_auto: cfg.two_line_lists || cfg.col_num_custom <= 0,
                 vk_cols: None,
                 lv_playlists: ctrl.lv_playlists,
                 lv_tracks: ctrl.listview,
@@ -337,6 +339,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             pl_col_w: None,
             q_col_w,
             tr_cols: None,
+            col_num_auto: cfg.two_line_lists || cfg.col_num_custom <= 0,
             vk_cols: None,
             lv_playlists: ctrl.lv_playlists,
             lv_tracks: ctrl.listview,
@@ -467,6 +470,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
     let show_pl = w >= 680;
     let mut pl_col_w = None;
     let mut tr_cols = None;
+    let col_num_auto = cfg.two_line_lists || cfg.col_num_custom <= 0;
     let mut vk_cols = None;
     let q_col_w;
 
@@ -554,12 +558,22 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         let max_vis_num = (top_idx + page).min(row_count);
         let auto_num_w = if max_vis_num >= 1000 { 42 } else { 30 };
         let col_num = if cfg.show_col_num {
-            auto_num_w.min(inner_w / 4).max(24)
+            let want = if !cfg.two_line_lists && cfg.col_num_custom > 0 {
+                cfg.col_num_custom
+            } else {
+                auto_num_w
+            };
+            want.clamp(24, (inner_w / 4).max(24))
         } else {
             0
         };
         let col_time = if cfg.show_col_time {
-            38.min(inner_w / 3).max(24)
+            let want = if !cfg.two_line_lists && cfg.col_time_custom > 0 {
+                cfg.col_time_custom
+            } else {
+                38
+            };
+            want.clamp(24, (inner_w / 3).max(24))
         } else {
             0
         };
@@ -719,6 +733,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         pl_col_w,
         q_col_w,
         tr_cols,
+        col_num_auto,
         vk_cols,
         lv_playlists: ctrl.lv_playlists,
         lv_tracks: ctrl.listview,
@@ -737,17 +752,19 @@ pub fn apply(plan: &LayoutPlan) {
     unsafe {
         // Update `INTERACT.col_widths` BEFORE `EndDeferWindowPos` so any synchronous WM_PAINT
         // fired by Windows during window resizing already renders with the NEW column geometry!
-        let cols_changed = if let Some(cols) = plan.tr_cols {
-            INTERACT.with(|s| {
-                let mut st = s.get();
-                let ch = st.col_widths != cols;
+        let cols_changed = INTERACT.with(|s| {
+            let mut st = s.get();
+            st.col_num_auto = plan.col_num_auto;
+            let ch = if let Some(cols) = plan.tr_cols {
+                let c = st.col_widths != cols;
                 st.col_widths = cols;
-                s.set(st);
-                ch
-            })
-        } else {
-            false
-        };
+                c
+            } else {
+                false
+            };
+            s.set(st);
+            ch
+        });
 
         if let Ok(mut hdwp) = BeginDeferWindowPos(plan.entries.len() as i32) {
             for &(hwnd, x, y, cw, ch, show) in &plan.entries {

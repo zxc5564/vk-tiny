@@ -268,6 +268,7 @@ pub(super) struct InteractiveState {
     pub split_left_dragging: bool,
     pub split_right_dragging: bool,
     pub col_widths: [i32; 4],
+    pub col_num_auto: bool,
     pub hdr_drag_div: i32,
     pub hdr_drag_start_x: i32,
     pub hdr_drag_start_w: i32,
@@ -446,6 +447,7 @@ thread_local! {
         q_press_row: -1,
         q_drag_row: -1,
         col_widths: [38, 180, 260, 54],
+        col_num_auto: true,
         ..Default::default()
     });
     static QUEUE_ORIG_PROC: Cell<WNDPROC> = const { Cell::new(None) };
@@ -792,6 +794,7 @@ pub fn run_main_player() {
         s.set(InteractiveState {
             vol_ratio: cfg.volume.clamp(0.0, 1.0) as f64,
             col_widths: [cfg.col_num_w, cfg.col_artist_w, 240, cfg.col_time_w],
+            col_num_auto: cfg.two_line_lists || cfg.col_num_custom <= 0,
             hdr_drag_div: -1,
             q_press_row: -1,
             q_drag_row: -1,
@@ -5732,8 +5735,11 @@ unsafe fn handle_notify(lparam: LPARAM) -> LRESULT {
                     // Auto-widen `#` from 30px -> 42px ONLY when track list row 1000+ is visible.
                     let th = THEME.with(|t| t.get());
                     if hdr.hwndFrom == th.lv_tracks {
-                        let cur_num = INTERACT.with(|s| s.get().col_widths[0]);
-                        if cur_num > 0 {
+                        let (cur_num, col_num_auto) = INTERACT.with(|s| {
+                            let st = s.get();
+                            (st.col_widths[0], st.col_num_auto)
+                        });
+                        if cur_num > 0 && col_num_auto {
                             let mut cli = RECT::default();
                             let _ = GetClientRect(hdr.hwndFrom, &mut cli);
                             let avail = cli.right.max(0);
