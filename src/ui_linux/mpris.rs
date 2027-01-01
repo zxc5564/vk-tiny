@@ -6,6 +6,7 @@ use crate::vk_api::Track;
 use gtk4::gio::{
     self, BusNameOwnerFlags, BusType, DBusConnection, DBusNodeInfo, RegistrationId,
 };
+use gtk4::glib::prelude::ToVariant;
 use gtk4::glib::{self, Variant};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -137,17 +138,20 @@ impl MprisController {
                 }
                 inv.return_value(None);
             })
-            .property_get(move |_, _, _, _, prop| -> Option<Variant> {
+            .property(move |_, _, _, _, prop| -> Result<Variant, glib::Error> {
                 match prop {
-                    "CanQuit" | "CanRaise" => Some(true.to_variant()),
-                    "HasTrackList" => Some(false.to_variant()),
-                    "Identity" => Some("VK Tiny".to_variant()),
-                    "DesktopEntry" => Some("vktiny".to_variant()),
+                    "CanQuit" | "CanRaise" => Ok(true.to_variant()),
+                    "HasTrackList" => Ok(false.to_variant()),
+                    "Identity" => Ok("VK Tiny".to_variant()),
+                    "DesktopEntry" => Ok("vktiny".to_variant()),
                     "SupportedUriSchemes" | "SupportedMimeTypes" => {
-                        let empty: [&str; 0] = [];
-                        Some(empty.to_variant())
+                        let empty: Vec<&str> = Vec::new();
+                        Ok(empty.to_variant())
                     }
-                    _ => None,
+                    _ => Err(glib::Error::new(
+                        gio::DBusError::UnknownProperty,
+                        "Unknown property",
+                    )),
                 }
             })
             .build()
@@ -176,33 +180,39 @@ impl MprisController {
                 }
                 inv.return_value(None);
             })
-            .property_get(move |_, _, _, _, prop| -> Option<Variant> {
+            .property(move |_, _, _, _, prop| -> Result<Variant, glib::Error> {
                 let s = snap_p.borrow();
                 match prop {
-                    "PlaybackStatus" => Some(s.status.to_variant()),
+                    "PlaybackStatus" => Ok(s.status.to_variant()),
                     "LoopStatus" => {
-                        Some(if s.repeat_one { "Track" } else { "None" }.to_variant())
+                        Ok(if s.repeat_one { "Track" } else { "None" }.to_variant())
                     }
-                    "Rate" | "MinimumRate" | "MaximumRate" => Some(1.0f64.to_variant()),
-                    "Shuffle" => Some(s.shuffle.to_variant()),
-                    "Volume" => Some(s.volume.clamp(0.0, 1.0).to_variant()),
-                    "Position" => Some(s.position_us.max(0).to_variant()),
+                    "Rate" | "MinimumRate" | "MaximumRate" => Ok(1.0f64.to_variant()),
+                    "Shuffle" => Ok(s.shuffle.to_variant()),
+                    "Volume" => Ok(s.volume.clamp(0.0, 1.0).to_variant()),
+                    "Position" => Ok(s.position_us.max(0).to_variant()),
                     "CanGoNext" | "CanGoPrevious" | "CanPlay" | "CanPause" | "CanSeek"
-                    | "CanControl" => Some(true.to_variant()),
-                    "Metadata" => Some(build_metadata_variant(&s)),
-                    _ => None,
+                    | "CanControl" => Ok(true.to_variant()),
+                    "Metadata" => Ok(build_metadata_variant(&s)),
+                    _ => Err(glib::Error::new(
+                        gio::DBusError::UnknownProperty,
+                        "Unknown property",
+                    )),
                 }
             })
-            .property_set(move |_, _, _, _, prop, val| {
+            .set_property(move |_, _, _, _, prop, val| {
                 if prop == "Volume" {
                     if let Some(v) = val.get::<f64>() {
                         let c = v.clamp(0.0, 1.0);
                         snap_s.borrow_mut().volume = c;
                         cb_s(MprisCommand::SetVolume(c));
-                        return true;
+                        return Ok(());
                     }
                 }
-                false
+                Err(glib::Error::new(
+                    gio::DBusError::InvalidArgs,
+                    "Unsupported property",
+                ))
             })
             .build()
             .ok();

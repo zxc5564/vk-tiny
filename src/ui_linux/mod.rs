@@ -1136,8 +1136,9 @@ impl LinuxApp {
                 } else {
                     format!("Доступно обновление: {tag}")
                 };
+                let url_open = url.clone();
                 dialogs::confirm_yes_no(&self.w.win, &title, &url, move || {
-                    dialogs::open_uri(&url);
+                    dialogs::open_uri(&url_open);
                 });
             }
             UiMsg::UpdateChecked(Ok(None), false) => {
