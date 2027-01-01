@@ -1101,9 +1101,9 @@ impl LinuxApp {
     }
 
     fn save_state(&mut self) {
-        if let Some(t) = self.active_track() {
-            self.cfg.last_track_owner_id = t.owner_id;
-            self.cfg.last_track_id = t.id;
+        if let Some((oid, tid)) = self.active_track().map(|t| (t.owner_id, t.id)) {
+            self.cfg.last_track_owner_id = oid;
+            self.cfg.last_track_id = tid;
             self.cfg.last_position_ms = self
                 .audio
                 .as_ref()
@@ -1154,7 +1154,7 @@ fn build_ui(app: &Application) {
     // Load VK Tiny dark stylesheet
     if let Some(display) = gdk::Display::default() {
         let provider = gtk4::CssProvider::new();
-        provider.load_from_string(style::DARK_CSS);
+        provider.load_from_data(style::DARK_CSS);
         gtk4::style_context_add_provider_for_display(
             &display,
             &provider,
@@ -2008,13 +2008,13 @@ fn build_ui(app: &Application) {
     {
         let st = state.clone();
         btn_lib.connect_clicked(move |_| {
-            let prep = {
+            let prep = (|| {
                 let b = st.borrow();
                 let t = b.active_track()?.clone();
                 let c = b.vk_client.clone()?;
                 let in_lib = b.user_library_ids.contains(&(t.owner_id, t.id));
                 Some((t, c, in_lib, b.ui_queue.clone(), b.w.win.clone(), b.cfg.english))
-            };
+            })();
             let Some((track, client, in_lib, q, win_cl, en)) = prep else {
                 return;
             };

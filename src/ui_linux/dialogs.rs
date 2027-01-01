@@ -27,7 +27,7 @@ pub fn open_uri(url: &str) {
     }
 }
 
-pub fn show_message(parent: &Window, title: &str, body: &str) {
+pub fn show_message(parent: &impl IsA<Window>, title: &str, body: &str) {
     let dlg = gtk4::AlertDialog::builder()
         .message(title)
         .detail(body)
@@ -37,7 +37,12 @@ pub fn show_message(parent: &Window, title: &str, body: &str) {
     dlg.show(Some(parent));
 }
 
-pub fn confirm_yes_no(parent: &Window, title: &str, body: &str, on_yes: impl Fn() + 'static) {
+pub fn confirm_yes_no(
+    parent: &impl IsA<Window>,
+    title: &str,
+    body: &str,
+    on_yes: impl Fn() + 'static,
+) {
     let dlg = gtk4::AlertDialog::builder()
         .message(title)
         .detail(body)
@@ -46,7 +51,7 @@ pub fn confirm_yes_no(parent: &Window, title: &str, body: &str, on_yes: impl Fn(
         .default_button(1)
         .modal(true)
         .build();
-    let parent_cl = parent.clone();
+    let parent_cl: Window = (*parent.as_ref()).clone();
     dlg.choose(
         Some(&parent_cl),
         gtk4::gio::Cancellable::NONE,
@@ -103,10 +108,11 @@ enum QrWorkerMsg {
 }
 
 pub fn show_qr_login_dialog(
-    parent: &Window,
+    parent: &impl IsA<Window>,
     english: bool,
     on_session: Rc<dyn Fn(SessionData)>,
 ) {
+    let parent = parent.as_ref();
     let dlg = Window::builder()
         .transient_for(parent)
         .modal(true)
@@ -368,7 +374,7 @@ pub fn show_qr_login_dialog(
 
     {
         let dlg_cl = dlg.clone();
-        let parent_cl = parent.clone();
+        let parent_cl: Window = (*parent).clone();
         let cb = on_session.clone();
         let stop = stop_flag.clone();
         let fin = finished.clone();
@@ -453,10 +459,11 @@ pub fn show_qr_login_dialog(
 }
 
 pub fn show_cookie_login_dialog(
-    parent: &Window,
+    parent: &impl IsA<Window>,
     english: bool,
     on_session: Rc<dyn Fn(SessionData)>,
 ) {
+    let parent = parent.as_ref();
     let s = i18n::tr(english);
     let dlg = Window::builder()
         .transient_for(parent)
@@ -536,11 +543,12 @@ pub enum LbAction {
 }
 
 pub fn show_listenbrainz_dialog(
-    parent: &Window,
+    parent: &impl IsA<Window>,
     english: bool,
     has_existing: bool,
     on_done: Rc<dyn Fn(LbAction)>,
 ) {
+    let parent = parent.as_ref();
     let s = i18n::tr(english);
     let dlg = Window::builder()
         .transient_for(parent)
