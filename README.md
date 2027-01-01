@@ -1,9 +1,9 @@
 # VK Tiny
 
-**Самый лёгкий десктопный плеер для VK Музыки на Windows** — один портативный файл на чистом Rust, без браузера, Electron и WebView2.
+**Самый лёгкий десктопный плеер для VK Музыки на Windows и Linux** — один портативный файл на чистом Rust, без браузера, Electron и WebView2.
 
 - **~10 МБ ОЗУ** даже на библиотеке из 3 200+ треков — в **50 раз легче**, чем открытая вкладка браузера.
-- **~2 МБ** — один `.exe`, запускается мгновенно и не требует установки.
+- **~2 МБ** — один исполняемый файл (`vktiny.exe` / `vktiny-linux-x86_64`), запускается мгновенно и не требует установки.
 - **Почти не трогает процессор** — работает незаметно на фоне игр и любых программ.
 
 | Плеер | ОЗУ | Размер | Установка |
@@ -51,11 +51,11 @@
 - **Засыпает в простое** — на паузе и в трее отключает таймеры и сбрасывает лишнюю память (до ~1–3 МБ).
 - **Помнит всё** — очередь, историю, позицию в треке, громкость, размеры панелей и колонок, режим окна.
 
-### Вход, Windows и приватность
+### Вход, система и приватность
 - **QR-вход с 6-значным кодом** — прямо в окне плеера без браузера. Зашифрованная сессия не слетает при смене IP; есть запасной вход по кукам.
 - **Поверх всех окон** — держится над играми и браузером (в заголовке сразу видно `[Поверх]`).
-- **Интеграция с Windows** — медиа-виджет Windows 10/11 с обложкой (наушники, Rainmeter, Wallpaper Engine), кнопки в превью панели задач, глобальные медиа-клавиши.
-- **Статусы и язык** — трансляция в статус VK, Discord Rich Presence, **RU / EN** на лету, проверка обновлений по кнопке.
+- **Нативно на Windows и Linux** — на Windows: медиа-виджет Windows 10/11 с обложкой (наушники, Rainmeter, Wallpaper Engine), кнопки в превью панели задач, глобальные медиа-клавиши; на Linux: нативный **GTK4** (**Wayland + X11** без XWayland) и **MPRIS2** (GNOME/KDE/Waybar, `playerctl`, наушники и медиа-клавиши).
+- **Статусы, скробблинг и язык** — трансляция в статус VK, **ListenBrainz** (со своим токеном), Discord Rich Presence, **RU / EN** на лету, проверка обновлений по кнопке.
 - **Без телеметрии** — ни рекламы, ни серверов автора, запросы идут только напрямую в VK.
 
 ## Вход в аккаунт
@@ -63,15 +63,29 @@
 1. Нажмите **⚙ → Войти / QR-код**.
 2. Отсканируйте QR-код приложением VK на телефоне и подтвердите вход.
 
-Данные входа хранятся локально в `%LOCALAPPDATA%\VkMusicLite\session.dat` в зашифрованном виде. Если телефона нет рядом — нажмите в окне входа **«Нет телефона»** и вставьте куки (`F12 → Network → Doc → F5 → Copy as cURL`).
+Данные входа хранятся локально: на Windows в `%LOCALAPPDATA%\VkMusicLite\session.dat` (шифрование DPAPI), на Linux в `~/.config/vktiny/session.dat` (права `0600`). Если телефона нет рядом — нажмите в окне входа **«Нет телефона»** и вставьте куки (`F12 → Network → Doc → F5 → Copy as cURL`).
 
 ## Скачать
 
-Готовый `vktiny.exe` (~2 МБ, без установки) и `SHA256SUMS.txt`: **[GitHub Releases](https://github.com/zxc5564/vk-tiny/releases)**.
+- **Windows:** `vktiny.exe` (~2 МБ, без установки) и `SHA256SUMS.txt`
+- **Linux (x86_64):** `vktiny-linux-x86_64`
+
+**[GitHub Releases](https://github.com/zxc5564/vk-tiny/releases)**
+
+### Запуск на Linux
+Нужны системные библиотеки GTK4, ALSA и OpenSSL (на Ubuntu/Fedora/GNOME почти всё уже стоит):
+- **Arch / CachyOS:** `sudo pacman -S --needed gtk4 alsa-lib openssl`
+- **Ubuntu / Debian:** `sudo apt install libgtk-4-1 libasound2 libssl3`
+- **Fedora:** `sudo dnf install gtk4 alsa-lib openssl`
+
+```bash
+chmod +x vktiny-linux-x86_64
+./vktiny-linux-x86_64
+```
 
 ## Сборка из исходников
 
-Нужны Windows, Rust (MSVC) и Windows SDK (`rc.exe` для иконки):
+**Windows** (Rust MSVC + Windows SDK):
 
 ```powershell
 cargo test
@@ -80,15 +94,25 @@ cargo build --release
 
 Готовый файл появится в `target\release\vktiny.exe`.
 
+**Linux** (Rust + `pkg-config`, `gtk4`, `alsa-lib`, `openssl`):
+
+```bash
+cargo test
+cargo build --release
+```
+
+Готовый файл появится в `target/release/vktiny`.
+
 ## English
 
-**VK Tiny** is the lightest native **VK Music desktop player for Windows** — a single portable executable written in pure Rust with zero Electron, zero WebView2, and zero browser overhead.
+**VK Tiny** is the lightest native **VK Music desktop player for Windows and Linux** — written in pure Rust with zero Electron, zero WebView2, and zero browser overhead.
 
-- **~10 MB RAM** even with 3,200+ tracks loaded (**50× lighter** than a browser tab), **~2 MB `.exe`**, practically invisible CPU usage in the background of games and apps.
-- **Right-click & mouse power:** right-click a track to play next, right-click a queue item to remove, drag-and-drop queue reordering with edge auto-scroll, right-click headers to toggle `#` / `Time`, right-click the player for MP3/AAC export, shuffle all, always-on-top, mini mode, and hide-to-tray, plus `+` / delete right in the bar to manage My Music.
+- **~10 MB RAM** on Windows even with 3,200+ tracks loaded (**50× lighter** than a browser tab), **~2 MB executable**, practically invisible CPU usage in the background of games and apps.
+- **Native Linux (GTK4, Wayland + X11):** full port with **MPRIS2** (GNOME/KDE/Waybar media widgets, `playerctl`, media keys), virtualized lists, rounded covers, QR login, dual search, queue drag-and-drop, MP3/AAC export, ListenBrainz, and Discord Rich Presence over Unix sockets.
+- **Right-click & mouse power:** right-click a track to play next, right-click a queue item to remove, drag-and-drop queue reordering, right-click headers to toggle `#` / `Time`, right-click the player for MP3/AAC export, shuffle all, always-on-top, mini mode, and hide-to-tray, plus `+` / delete right in the bar to manage My Music.
 - **4 window modes, zero toggles:** drag to morph between full 3-panel, compact queue, mini queue, and ultra-mini cover card; switch between modern two-line view with rounded covers (plus *All covers in RAM* showing exact MB) and classic one-line view with all 3 column dividers resizable.
-- **Built for daily comfort:** split local + global VK search plus a separate queue filter, snap-free scrollbar dragging on 3,000+ tracks, next-track prefetch, auto-reconnect & instant skip of unavailable tracks, live output-device switching, idle sleep (~1–3 MB in tray/pause), dark launch with zero white flash, and full session persistence.
-- **Native Windows & auth:** QR login with 6-digit phone confirmation (DPAPI-encrypted, IP-independent, cookie fallback), Windows media overlay with cover, taskbar preview buttons, global media keys, Windows accent color, scrolling title, VK status broadcast, Discord Rich Presence, RU/EN UI, and zero telemetry.
+- **Built for daily comfort:** split local + global VK search plus a separate queue filter, next-track prefetch, auto-reconnect & instant skip of unavailable tracks, live output-device switching, idle sleep (~1–3 MB in tray/pause on Windows), dark launch with zero white flash, and full session persistence.
+- **Auth & integrations:** QR login with 6-digit phone confirmation (DPAPI-encrypted on Windows, `0600` on Linux, cookie fallback), Windows media overlay / Linux MPRIS2, global media keys, Windows accent color, scrolling title, **ListenBrainz** scrobbling, VK status broadcast, Discord Rich Presence, RU/EN UI, and zero telemetry.
 - Download: **[github.com/zxc5564/vk-tiny/releases](https://github.com/zxc5564/vk-tiny/releases)**.
 
 ## Лицензия
