@@ -10,11 +10,17 @@ on:
       - 'src/**'
       - '.github/workflows/build-linux.yml'
 
+permissions:
+  contents: read
+
 jobs:
   build-linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        run: |
+          git clone --depth=1 --branch "${GITHUB_REF_NAME:-main}" \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
 
       - name: Install system dependencies
         run: |
