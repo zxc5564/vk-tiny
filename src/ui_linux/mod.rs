@@ -3,6 +3,7 @@
 //! `config`, `cover`, `discord_rpc`, `listenbrainz`, `vk_qr`, `i18n`).
 
 mod dialogs;
+mod mpris;
 mod style;
 
 use crate::audio::{AudioEngine, PlayerEvent};
@@ -48,7 +49,6 @@ enum UiMsg {
         res: Result<SyncResult, String>,
     },
     UrlResolved {
-        track_idx: usize,
         url: Result<String, String>,
         cookie_header: String,
         user_agent: String,
@@ -86,6 +86,7 @@ enum SidebarRow {
     Playlist(usize),
 }
 
+#[allow(dead_code)]
 struct Widgets {
     win: ApplicationWindow,
     top_bar: GtkBox,
@@ -145,7 +146,10 @@ struct LinuxApp {
     play_request_id: u64,
     active_req_atomic: Arc<AtomicU64>,
     prefetched_for_gen: u64,
+    retried_current_track: bool,
     consecutive_errors: u32,
+    session_restored: bool,
+    pending_resume_ms: Option<u64>,
     status_override: Option<String>,
     status_clear_ticks: u8,
     last_time_text: String,
@@ -167,6 +171,7 @@ struct LinuxApp {
     cover_missing: HashSet<(i64, i64)>,
     is_mini: bool,
     saved_size: (i32, i32),
+    mpris: Option<mpris::MprisController>,
     ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
 }
 
@@ -475,9 +480,18 @@ impl LinuxApp {
         let Some(track) = self.all_tracks.get(idx).cloned() else {
             return;
         };
+        if !track.is_playable() {
+            self.show_toast(i18n::tr(self.cfg.english).track_unavailable.to_string());
+            self.consecutive_errors += 1;
+            if self.consecutive_errors < 5 {
+                self.play_next(false);
+            }
+            return;
+        }
         let Some(client) = self.vk_client.clone() else {
             return;
         };
+        self.retried_current_track = false;
         self.current_external_track = None;
         self.queue.select_from_list(idx, &self.filtered_indices, self.cfg.shuffle);
         self.rebuild_queue_filter();
@@ -514,7 +528,6 @@ impl LinuxApp {
             push_msg(
                 &q,
                 UiMsg::UrlResolved {
-                    track_idx: idx,
                     url,
                     cookie_header: client.cookie_header().to_string(),
                     user_agent: client.user_agent().to_string(),
@@ -546,7 +559,6 @@ impl LinuxApp {
             push_msg(
                 &q,
                 UiMsg::UrlResolved {
-                    track_idx: usize::MAX,
                     url,
                     cookie_header: client.cookie_header().to_string(),
                     user_agent: client.user_agent().to_string(),
@@ -647,6 +659,20 @@ impl LinuxApp {
         } else {
             track_opt.as_ref().map_or(0, |t| t.duration as u64 * 1000)
         };
+
+        if let Some(ref mut mp) = self.mpris {
+            let active = self.audio_track_key.is_some() || playing;
+            mp.update(
+                track_opt.as_ref(),
+                active,
+                playing,
+                pos_ms,
+                eff_dur,
+                self.cfg.volume as f64,
+                self.cfg.shuffle,
+                self.cfg.repeat_one,
+            );
+        }
 
         if self.cfg.discord_rpc {
             if let Some(ref t) = track_opt {
@@ -818,6 +844,22 @@ impl LinuxApp {
             } else if let Some(sc) = self.w.paned_main.start_child() {
                 sc.set_visible(true);
             }
+            let s = i18n::tr(self.cfg.english);
+            let want_mix = ww > 0 && ww < 760;
+            let want_lbl = if want_mix { s.mix_short } else { s.shuffle_all };
+            if self.w.btn_shuffle_all.label().as_deref() != Some(want_lbl) {
+                self.w.btn_shuffle_all.set_label(want_lbl);
+            }
+        }
+
+        if self
+            .audio
+            .as_ref()
+            .is_some_and(|a| a.state.device_lost.load(Ordering::Relaxed))
+        {
+            if let Some(audio) = self.audio.as_mut() {
+                audio.poll_output_device();
+            }
         }
 
         if self.is_playing() {
@@ -951,6 +993,7 @@ impl LinuxApp {
                         }
                         self.all_tracks = Arc::from(tracks.into_boxed_slice());
                         self.rebuild_filter();
+                        self.try_restore_session();
                         self.show_toast(format!(
                             "{}: {}",
                             i18n::tr(self.cfg.english).loaded_tracks,
@@ -972,13 +1015,24 @@ impl LinuxApp {
                         self.user_library_ids =
                             sync.tracks.iter().map(|t| (t.owner_id, t.id)).collect();
                     }
+                    let added = sync.added_count;
                     self.all_tracks = Arc::from(sync.tracks.into_boxed_slice());
                     self.rebuild_filter();
+                    if added > 0 {
+                        self.queue.prepend_new_auto(added);
+                        self.show_toast(if self.cfg.english {
+                            format!("+{added} new tracks")
+                        } else {
+                            format!("+{added} новых треков")
+                        });
+                    } else {
+                        self.queue.retain_in_bounds(self.all_tracks.len());
+                    }
+                    self.rebuild_queue_filter();
                 }
             }
             UiMsg::TracksSynced { .. } => {}
             UiMsg::UrlResolved {
-                track_idx: _,
                 url,
                 cookie_header,
                 user_agent,
@@ -993,6 +1047,9 @@ impl LinuxApp {
                         if let Some(ref audio) = self.audio {
                             self.current_generation =
                                 audio.play(u, cookie_header, user_agent, duration_sec);
+                            if let Some(resume) = self.pending_resume_ms.take() {
+                                audio.seek(resume as f64 / 1000.0);
+                            }
                             self.audio_track_key =
                                 self.active_track().map(|t| (t.owner_id, t.id));
                             self.refresh_play_button();
@@ -1030,7 +1087,7 @@ impl LinuxApp {
                         {
                             self.w.player_cover.set_paintable(Some(&tex));
                         }
-                        if self.cover_cache.len() > 256 {
+                        if self.cover_cache.len() > 512 && !self.cfg.all_covers_in_ram {
                             self.cover_cache.clear();
                         }
                         self.cover_cache.insert(key, tex);
@@ -1058,6 +1115,10 @@ impl LinuxApp {
                             self.show_toast(s.lib_added.to_string());
                         } else {
                             self.user_library_ids.remove(&orig_key);
+                            thread::spawn(move || {
+                                cache::delete_cover_thumb(orig_key.0, orig_key.1);
+                                cache::flush_cover_index();
+                            });
                             self.show_toast(s.lib_deleted.to_string());
                         }
                         self.refresh_lib_button();
@@ -1070,9 +1131,14 @@ impl LinuxApp {
                 Err(e) => self.show_toast(e),
             },
             UiMsg::UpdateChecked(Ok(Some((tag, url))), _) => {
-                let msg = format!("{tag}: {url}");
-                dialogs::show_message(&self.w.win, "VK Tiny", &msg);
-                dialogs::open_uri(&url);
+                let title = if self.cfg.english {
+                    format!("Update available: {tag}")
+                } else {
+                    format!("Доступно обновление: {tag}")
+                };
+                dialogs::confirm_yes_no(&self.w.win, &title, &url, move || {
+                    dialogs::open_uri(&url);
+                });
             }
             UiMsg::UpdateChecked(Ok(None), false) => {
                 self.show_toast(format!("✓ v{} (latest)", env!("CARGO_PKG_VERSION")));
@@ -1089,6 +1155,20 @@ impl LinuxApp {
                     self.play_next(false);
                 }
                 PlayerEvent::TrackError(gen, message) if gen == self.current_generation => {
+                    if !self.retried_current_track {
+                        if let (Some(t), Some(c)) =
+                            (self.active_track().cloned(), self.vk_client.clone())
+                        {
+                            self.retried_current_track = true;
+                            c.invalidate_cached_url(t.owner_id, t.id);
+                            if let Some(idx) = self.queue.current() {
+                                if self.current_external_track.is_none() {
+                                    self.play_track_index(idx);
+                                    return;
+                                }
+                            }
+                        }
+                    }
                     self.show_toast(message);
                     self.consecutive_errors += 1;
                     if self.consecutive_errors < 5 {
@@ -1100,7 +1180,71 @@ impl LinuxApp {
         }
     }
 
+    fn try_restore_session(&mut self) {
+        if self.session_restored || self.queue.current().is_some() {
+            return;
+        }
+        let mut restored_queue = false;
+        if let Some(sq) = cache::load_queue() {
+            let mut by_id: HashMap<(i64, i64), usize> =
+                HashMap::with_capacity(self.all_tracks.len());
+            for (i, t) in self.all_tracks.iter().enumerate() {
+                by_id.insert((t.owner_id, t.id), i);
+            }
+            let mut entries = Vec::with_capacity(sq.entries.len());
+            let mut mapped_cur = None;
+            for (raw_pos, (oid, tid, manual)) in sq.entries.into_iter().enumerate() {
+                if let Some(&idx) = by_id.get(&(oid, tid)) {
+                    if sq.current_pos == Some(raw_pos) {
+                        mapped_cur = Some(entries.len());
+                    }
+                    entries.push(crate::queue::QueueEntry::new(idx, manual));
+                }
+            }
+            if !entries.is_empty() {
+                self.queue.restore_entries(entries, mapped_cur);
+                restored_queue = true;
+            }
+        }
+        if !restored_queue {
+            let (oid, tid) = (self.cfg.last_track_owner_id, self.cfg.last_track_id);
+            if tid == 0 {
+                self.session_restored = true;
+                return;
+            }
+            if let Some(idx) = self
+                .all_tracks
+                .iter()
+                .position(|t| t.owner_id == oid && t.id == tid)
+            {
+                self.queue
+                    .select_from_list(idx, &self.filtered_indices, self.cfg.shuffle);
+            } else {
+                return;
+            }
+        }
+        self.session_restored = true;
+        self.rebuild_queue_filter();
+        if let Some(t) = self.active_track().cloned() {
+            self.w.lbl_now_title.set_text(&t.title);
+            self.w.lbl_status.set_text(&t.artist);
+            let dur_ms = (t.duration as u64 * 1000).max(1);
+            let pos_ms = self.cfg.last_position_ms.min(dur_ms);
+            self.pending_resume_ms =
+                (pos_ms > 1500 && pos_ms + 3000 < dur_ms).then_some(pos_ms);
+            self.w.seek_scale.set_value((pos_ms as f64 / dur_ms as f64).clamp(0.0, 1.0));
+            let (ps, ds) = (pos_ms / 1000, dur_ms / 1000);
+            let txt = format!("{}:{:02} / {}:{:02}", ps / 60, ps % 60, ds / 60, ds % 60);
+            self.w.lbl_time.set_text(&txt);
+            self.last_time_text = txt;
+            if let Some(ref cu) = t.cover_url {
+                self.request_cover((t.owner_id, t.id), Some(cu), true);
+            }
+        }
+    }
+
     fn save_state(&mut self) {
+        cache::flush_cover_index();
         if let Some((oid, tid)) = self.active_track().map(|t| (t.owner_id, t.id)) {
             self.cfg.last_track_owner_id = oid;
             self.cfg.last_track_id = tid;
@@ -1118,6 +1262,24 @@ impl LinuxApp {
             }
         }
         config::save_config(&self.cfg);
+        if let Some(pl) = self.playlists.get(self.active_playlist_idx) {
+            let (entries, cur_pos) = self.queue.export_entries();
+            if !entries.is_empty() {
+                let saved_entries: Vec<(i64, i64, bool)> = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let t = self.all_tracks.get(e.track_idx())?;
+                        Some((t.owner_id, t.id, e.is_manual()))
+                    })
+                    .collect();
+                cache::save_queue(&cache::SavedQueue {
+                    playlist_owner_id: pl.owner_id,
+                    playlist_id: pl.id,
+                    current_pos: cur_pos.filter(|&p| p < saved_entries.len()),
+                    entries: saved_entries,
+                });
+            }
+        }
     }
 }
 
@@ -1494,7 +1656,10 @@ fn build_ui(app: &Application) {
         play_request_id: 0,
         active_req_atomic: Arc::new(AtomicU64::new(0)),
         prefetched_for_gen: 0,
+        retried_current_track: false,
         consecutive_errors: 0,
+        session_restored: false,
+        pending_resume_ms: None,
         status_override: None,
         status_clear_ticks: 0,
         last_time_text: String::new(),
@@ -1516,8 +1681,63 @@ fn build_ui(app: &Application) {
         cover_missing: HashSet::new(),
         is_mini: false,
         saved_size: (init_w, init_h),
+        mpris: None,
         ui_queue,
     }));
+
+    // Install native MPRIS2 D-Bus controller (0 extra crates!)
+    {
+        let weak = Rc::downgrade(&state);
+        let mp = mpris::MprisController::install(move |cmd| {
+            let Some(st) = weak.upgrade() else {
+                return;
+            };
+            let mut b = st.borrow_mut();
+            match cmd {
+                mpris::MprisCommand::Play => {
+                    if !b.is_playing() {
+                        b.toggle_play_pause();
+                    }
+                }
+                mpris::MprisCommand::Pause => {
+                    if b.is_playing() {
+                        b.toggle_play_pause();
+                    }
+                }
+                mpris::MprisCommand::PlayPause => b.toggle_play_pause(),
+                mpris::MprisCommand::Stop => {
+                    if let Some(ref a) = b.audio {
+                        a.stop();
+                    }
+                    b.refresh_play_button();
+                    b.sync_integrations(false);
+                }
+                mpris::MprisCommand::Next => b.play_next(true),
+                mpris::MprisCommand::Previous => b.play_prev(),
+                mpris::MprisCommand::SeekRelativeUs(off_us) => {
+                    if let Some(ref a) = b.audio {
+                        let dur = a.state.duration_ms.load(Ordering::Relaxed);
+                        if dur > 0 {
+                            let cur = a.state.position_ms.load(Ordering::Relaxed) as i64;
+                            let target = (cur + off_us / 1000).clamp(0, dur as i64) as f64 / 1000.0;
+                            a.seek(target);
+                        }
+                    }
+                }
+                mpris::MprisCommand::SetVolume(v) => {
+                    let vf = v.clamp(0.0, 1.0) as f32;
+                    b.cfg.volume = vf;
+                    if let Some(ref a) = b.audio {
+                        a.set_volume(vf);
+                    }
+                    b.w.vol_scale.set_value(v.clamp(0.0, 1.0));
+                }
+                mpris::MprisCommand::Raise => b.w.win.present(),
+                mpris::MprisCommand::Quit => b.w.win.close(),
+            }
+        });
+        state.borrow_mut().mpris = Some(mp);
+    }
 
     // Bind Playlist ListView
     pl_factory.connect_setup(|_, obj| {
@@ -1573,7 +1793,9 @@ fn build_ui(app: &Application) {
     }
 
     // Bind Track ListView (supports modern 2-line + covers AND classic 1-line!)
-    tr_factory.connect_setup(|_, obj| {
+    {
+        let st = state.clone();
+        tr_factory.connect_setup(move |_, obj| {
         let item = obj.downcast_ref::<ListItem>().unwrap();
         let row = GtkBox::new(Orientation::Horizontal, 8);
         let num = Label::new(None);
@@ -1600,8 +1822,31 @@ fn build_ui(app: &Application) {
         row.append(&pic);
         row.append(&mid);
         row.append(&dur);
+        // Right-click directly on this row -> enqueue THAT exact track next
+        let g = GestureClick::builder().button(3).build();
+        let row_cl = row.clone();
+        let st_rc = st.clone();
+        g.connect_pressed(move |_, _, _, _| {
+            let Ok(vrow) = row_cl.widget_name().parse::<usize>() else {
+                return;
+            };
+            let mut b = st_rc.borrow_mut();
+            if let Some(&tidx) = b.filtered_indices.get(vrow) {
+                b.queue.add_manual(tidx);
+                let name = b
+                    .all_tracks
+                    .get(tidx)
+                    .map(|t| t.display_name())
+                    .unwrap_or_default();
+                b.rebuild_queue_filter();
+                let prefix = i18n::tr(b.cfg.english).added_to_queue;
+                b.show_toast(format!("{prefix}: {name}"));
+            }
+        });
+        row.add_controller(g);
         item.set_child(Some(&row));
     });
+    }
     {
         let st = state.clone();
         tr_factory.connect_bind(move |_, obj| {
@@ -1615,6 +1860,7 @@ fn build_ui(app: &Application) {
             let Some(row_box) = item.child().and_downcast::<GtkBox>() else {
                 return;
             };
+            row_box.set_widget_name(&vrow.to_string());
             let (num, pic, mid, dur) = (
                 row_box.first_child().and_downcast::<Label>().unwrap(),
                 row_box.first_child().unwrap().next_sibling().and_downcast::<Picture>().unwrap(),
@@ -1640,11 +1886,14 @@ fn build_ui(app: &Application) {
                     row_box.add_css_class("vk-row-active");
                     t1.add_css_class("vk-row-title-active");
                 }
+                num.set_visible(b.cfg.show_col_num);
+                num.set_width_chars(if b.filtered_indices.len() >= 1000 { 4 } else { 2 });
                 num.set_text(&if is_cur {
                     if b.is_playing() { "▶" } else { "||" }.to_string()
                 } else {
                     (vrow + 1).to_string()
                 });
+                dur.set_visible(b.cfg.show_col_time);
                 dur.set_text(&t.duration_str());
                 if b.cfg.two_line_lists {
                     t1.set_text(&t.title);
@@ -1702,29 +1951,93 @@ fn build_ui(app: &Application) {
         });
     }
 
-    // Bind Queue ListView
-    q_factory.connect_setup(|_, obj| {
-        let item = obj.downcast_ref::<ListItem>().unwrap();
-        let row = GtkBox::new(Orientation::Horizontal, 6);
-        let pic = Picture::new();
-        pic.set_size_request(28, 28);
-        pic.set_can_shrink(true);
-        let mid = GtkBox::new(Orientation::Vertical, 0);
-        mid.set_hexpand(true);
-        let t1 = Label::new(None);
-        t1.set_xalign(0.0);
-        t1.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        t1.add_css_class("vk-row-title");
-        let t2 = Label::new(None);
-        t2.set_xalign(0.0);
-        t2.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        t2.add_css_class("vk-row-artist");
-        mid.append(&t1);
-        mid.append(&t2);
-        row.append(&pic);
-        row.append(&mid);
-        item.set_child(Some(&row));
-    });
+    // Bind Queue ListView (with per-row right-click remove + drag-and-drop reorder!)
+    {
+        let st = state.clone();
+        q_factory.connect_setup(move |_, obj| {
+            let item = obj.downcast_ref::<ListItem>().unwrap();
+            let row = GtkBox::new(Orientation::Horizontal, 6);
+            let pic = Picture::new();
+            pic.set_size_request(28, 28);
+            pic.set_can_shrink(true);
+            let mid = GtkBox::new(Orientation::Vertical, 0);
+            mid.set_hexpand(true);
+            let t1 = Label::new(None);
+            t1.set_xalign(0.0);
+            t1.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            t1.add_css_class("vk-row-title");
+            let t2 = Label::new(None);
+            t2.set_xalign(0.0);
+            t2.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            t2.add_css_class("vk-row-artist");
+            mid.append(&t1);
+            mid.append(&t2);
+            row.append(&pic);
+            row.append(&mid);
+
+            // Right-click directly on this row -> remove THAT exact item
+            let g = GestureClick::builder().button(3).build();
+            let row_rc = row.clone();
+            let st_rc = st.clone();
+            g.connect_pressed(move |_, _, _, _| {
+                let Ok(vrow) = row_rc.widget_name().parse::<usize>() else {
+                    return;
+                };
+                let mut b = st_rc.borrow_mut();
+                let actual = b
+                    .queue_filter_rows
+                    .as_ref()
+                    .and_then(|v| v.get(vrow).copied())
+                    .unwrap_or(vrow);
+                b.queue.remove_display_row(actual);
+                b.rebuild_queue_filter();
+            });
+            row.add_controller(g);
+
+            // Drag-and-drop reorder upcoming queue rows
+            let drag = gtk4::DragSource::builder()
+                .actions(gdk::DragAction::MOVE)
+                .build();
+            let row_dg = row.clone();
+            drag.connect_prepare(move |_, _, _| {
+                let vrow = row_dg.widget_name().parse::<i64>().ok()?;
+                Some(gdk::ContentProvider::for_value(&vrow.to_value()))
+            });
+            row.add_controller(drag);
+
+            let drop = gtk4::DropTarget::new(i64::static_type(), gdk::DragAction::MOVE);
+            let row_dp = row.clone();
+            let st_dp = st.clone();
+            drop.connect_drop(move |_, val, _, _| {
+                let (Ok(from_v), Ok(to_v)) = (
+                    val.get::<i64>(),
+                    row_dp.widget_name().parse::<usize>(),
+                ) else {
+                    return false;
+                };
+                let mut b = st_dp.borrow_mut();
+                let from_actual = b
+                    .queue_filter_rows
+                    .as_ref()
+                    .and_then(|v| v.get(from_v.max(0) as usize).copied())
+                    .unwrap_or(from_v.max(0) as usize);
+                let to_actual = b
+                    .queue_filter_rows
+                    .as_ref()
+                    .and_then(|v| v.get(to_v).copied())
+                    .unwrap_or(to_v);
+                if b.queue.move_upcoming_row(from_actual, to_actual).is_some() {
+                    b.rebuild_queue_filter();
+                    true
+                } else {
+                    false
+                }
+            });
+            row.add_controller(drop);
+
+            item.set_child(Some(&row));
+        });
+    }
     {
         let st = state.clone();
         q_factory.connect_bind(move |_, obj| {
@@ -1738,53 +2051,63 @@ fn build_ui(app: &Application) {
             let Some(row_box) = item.child().and_downcast::<GtkBox>() else {
                 return;
             };
+            row_box.set_widget_name(&vrow.to_string());
             let pic = row_box.first_child().and_downcast::<Picture>().unwrap();
             let mid = row_box.last_child().and_downcast::<GtkBox>().unwrap();
             let t1 = mid.first_child().and_downcast::<Label>().unwrap();
             let t2 = mid.last_child().and_downcast::<Label>().unwrap();
 
-            let b = st.borrow();
-            let actual_row = b
-                .queue_filter_rows
-                .as_ref()
-                .and_then(|v| v.get(vrow).copied())
-                .unwrap_or(vrow);
-            let Some((tidx, kind)) = b.queue.display_item_at(actual_row) else {
-                return;
-            };
-            let Some(t) = b.all_tracks.get(tidx) else {
-                return;
-            };
-            let is_cur = kind == QueueItemKind::Current;
-            row_box.remove_css_class("vk-row-active");
-            t1.remove_css_class("vk-row-title-active");
-            if is_cur {
-                row_box.add_css_class("vk-row-active");
-                t1.add_css_class("vk-row-title-active");
-            }
-            let prefix = if is_cur {
-                if b.is_playing() { "▶ " } else { "|| " }
-            } else {
-                ""
-            };
-            if b.cfg.two_line_lists {
-                t1.set_text(&format!("{}. {prefix}{}", actual_row + 1, t.title));
-                t2.set_text(&t.artist);
-                t2.set_visible(true);
-                if b.cfg.show_list_covers {
-                    pic.set_visible(true);
-                    if let Some(tex) = b.cover_cache.get(&(t.owner_id, t.id)) {
-                        pic.set_paintable(Some(tex));
+            let mut need_cover = None;
+            {
+                let b = st.borrow();
+                let actual_row = b
+                    .queue_filter_rows
+                    .as_ref()
+                    .and_then(|v| v.get(vrow).copied())
+                    .unwrap_or(vrow);
+                let Some((tidx, kind)) = b.queue.display_item_at(actual_row) else {
+                    return;
+                };
+                let Some(t) = b.all_tracks.get(tidx) else {
+                    return;
+                };
+                let is_cur = kind == QueueItemKind::Current;
+                row_box.remove_css_class("vk-row-active");
+                t1.remove_css_class("vk-row-title-active");
+                if is_cur {
+                    row_box.add_css_class("vk-row-active");
+                    t1.add_css_class("vk-row-title-active");
+                }
+                let prefix = if is_cur {
+                    if b.is_playing() { "▶ " } else { "|| " }
+                } else {
+                    ""
+                };
+                if b.cfg.two_line_lists {
+                    t1.set_text(&format!("{}. {prefix}{}", actual_row + 1, t.title));
+                    t2.set_text(&t.artist);
+                    t2.set_visible(true);
+                    if b.cfg.show_list_covers {
+                        pic.set_visible(true);
+                        if let Some(tex) = b.cover_cache.get(&(t.owner_id, t.id)) {
+                            pic.set_paintable(Some(tex));
+                        } else {
+                            pic.set_paintable(gdk::Paintable::NONE);
+                            if let Some(ref cu) = t.cover_url {
+                                need_cover = Some(((t.owner_id, t.id), cu.to_string()));
+                            }
+                        }
                     } else {
-                        pic.set_paintable(gdk::Paintable::NONE);
+                        pic.set_visible(false);
                     }
                 } else {
                     pic.set_visible(false);
+                    t2.set_visible(false);
+                    t1.set_text(&format!("{}. {prefix}{} — {}", actual_row + 1, t.artist, t.title));
                 }
-            } else {
-                pic.set_visible(false);
-                t2.set_visible(false);
-                t1.set_text(&format!("{}. {prefix}{} — {}", actual_row + 1, t.artist, t.title));
+            }
+            if let Some((key, url)) = need_cover {
+                st.borrow_mut().request_cover(key, Some(&url), false);
             }
         });
     }
@@ -1837,60 +2160,50 @@ fn build_ui(app: &Application) {
         });
     }
 
-    // Right-click on track list -> queue next
+    // Right-click on track header -> toggle `#` and `Time` columns
     {
         let st = state.clone();
+        let hdr_lbl = state.borrow().w.tr_hdr.clone();
         let g = GestureClick::builder().button(3).build();
-        let lv_cl = tr_lv.clone();
-        g.connect_pressed(move |_, _, _, _| {
-            let pos = lv_cl
-                .model()
-                .and_downcast::<SingleSelection>()
-                .map(|m| m.selected())
-                .unwrap_or(u32::MAX);
-            if pos == u32::MAX {
-                return;
-            }
-            let mut b = st.borrow_mut();
-            if let Some(&tidx) = b.filtered_indices.get(pos as usize) {
-                b.queue.add_manual(tidx);
-                let name = b
-                    .all_tracks
-                    .get(tidx)
-                    .map(|t| t.display_name())
-                    .unwrap_or_default();
-                b.rebuild_queue_filter();
-                let prefix = i18n::tr(b.cfg.english).added_to_queue;
-                b.show_toast(format!("{prefix}: {name}"));
-            }
+        let hdr_cl = hdr_lbl.clone();
+        g.connect_pressed(move |_, _, x, y| {
+            let pop = Popover::new();
+            pop.set_parent(&hdr_cl);
+            pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            let bx = GtkBox::new(Orientation::Vertical, 2);
+            let (en, sn, stime) = {
+                let b = st.borrow();
+                (b.cfg.english, b.cfg.show_col_num, b.cfg.show_col_time)
+            };
+            let s = i18n::tr(en);
+            let st1 = st.clone();
+            add_menu_item(
+                &bx,
+                &pop,
+                if sn { "✓ #" } else { "   #" },
+                move || {
+                    let mut b = st1.borrow_mut();
+                    b.cfg.show_col_num = !b.cfg.show_col_num;
+                    config::save_config(&b.cfg);
+                    replace_model_indices(&b.w.tr_model, b.filtered_indices.len());
+                },
+            );
+            let st2 = st.clone();
+            let t_lbl = if stime {
+                format!("✓ {}", s.col_time)
+            } else {
+                format!("   {}", s.col_time)
+            };
+            add_menu_item(&bx, &pop, &t_lbl, move || {
+                let mut b = st2.borrow_mut();
+                b.cfg.show_col_time = !b.cfg.show_col_time;
+                config::save_config(&b.cfg);
+                replace_model_indices(&b.w.tr_model, b.filtered_indices.len());
+            });
+            pop.set_child(Some(&bx));
+            pop.popup();
         });
-        tr_lv.add_controller(g);
-    }
-
-    // Right-click on queue -> remove instantly
-    {
-        let st = state.clone();
-        let g = GestureClick::builder().button(3).build();
-        let lv_cl = q_lv.clone();
-        g.connect_pressed(move |_, _, _, _| {
-            let pos = lv_cl
-                .model()
-                .and_downcast::<SingleSelection>()
-                .map(|m| m.selected())
-                .unwrap_or(u32::MAX);
-            if pos == u32::MAX {
-                return;
-            }
-            let mut b = st.borrow_mut();
-            let actual = b
-                .queue_filter_rows
-                .as_ref()
-                .and_then(|v| v.get(pos as usize).copied())
-                .unwrap_or(pos as usize);
-            b.queue.remove_display_row(actual);
-            b.rebuild_queue_filter();
-        });
-        q_lv.add_controller(g);
+        hdr_lbl.add_controller(g);
     }
 
     // Right-click on player bar (Save MP3, Shuffle all, Mini/Full)
@@ -2223,6 +2536,40 @@ fn build_ui(app: &Application) {
                 b.rebuild_queue_filter();
             });
 
+            let (all_ram, ram_lbl) = {
+                let b = st.borrow();
+                let on = b.cfg.all_covers_in_ram && b.cfg.two_line_lists && b.cfg.show_list_covers;
+                let mb = if on {
+                    (b.cover_cache.len() as f64 * cover::THUMB_BYTES as f64) / (1024.0 * 1024.0)
+                } else {
+                    (b.all_tracks.len() as f64 * cover::THUMB_BYTES as f64) / (1024.0 * 1024.0)
+                };
+                let lbl = if b.cfg.english {
+                    if on {
+                        format!("All covers in RAM ({mb:.1} MB)")
+                    } else {
+                        format!("All covers in RAM (+~{mb:.1} MB)")
+                    }
+                } else if on {
+                    format!("Все обложки в ОЗУ ({mb:.1} МБ)")
+                } else {
+                    format!("Все обложки в ОЗУ (+~{mb:.1} МБ)")
+                };
+                (on, lbl)
+            };
+            let st5b = st.clone();
+            add_menu_item(&bx, &pop, &chk(all_ram, &ram_lbl), move || {
+                let mut b = st5b.borrow_mut();
+                b.cfg.all_covers_in_ram = !b.cfg.all_covers_in_ram;
+                if b.cfg.all_covers_in_ram {
+                    b.cfg.two_line_lists = true;
+                    b.cfg.show_list_covers = true;
+                }
+                config::save_config(&b.cfg);
+                replace_model_indices(&b.w.tr_model, b.filtered_indices.len());
+                b.rebuild_queue_filter();
+            });
+
             let st6 = st.clone();
             add_menu_item(&bx, &pop, &chk(rem, s.menu_remember_size), move || {
                 let mut b = st6.borrow_mut();
@@ -2258,6 +2605,12 @@ fn build_ui(app: &Application) {
             let st9 = st.clone();
             add_menu_item(&bx, &pop, s.menu_logout, move || {
                 let mut b = st9.borrow_mut();
+                if b.last_broadcast_key.2 {
+                    b.last_broadcast_key = (0, 0, false);
+                    if let Some(c) = b.vk_client.clone() {
+                        thread::spawn(move || c.clear_broadcast_once());
+                    }
+                }
                 config::clear_session();
                 b.session = None;
                 b.vk_client = None;
@@ -2293,6 +2646,23 @@ fn build_ui(app: &Application) {
                 a.stop();
             }
             b.discord.disconnect();
+            let rx_opt = if b.last_broadcast_key.2 {
+                b.last_broadcast_key = (0, 0, false);
+                b.vk_client.clone().map(|c| {
+                    let (tx, rx) = std::sync::mpsc::channel::<()>();
+                    thread::spawn(move || {
+                        c.clear_broadcast_once();
+                        let _ = tx.send(());
+                    });
+                    rx
+                })
+            } else {
+                None
+            };
+            drop(b);
+            if let Some(rx) = rx_opt {
+                let _ = rx.recv_timeout(Duration::from_millis(250));
+            }
             glib::Propagation::Proceed
         });
     }
@@ -2306,7 +2676,7 @@ fn build_ui(app: &Application) {
         });
     }
 
-    // Kick off initial data load or QR login
+    // Kick off initial data load + silent update check + background cover cleanup
     {
         let mut b = state.borrow_mut();
         if !b.playlists.is_empty() {
@@ -2316,6 +2686,14 @@ fn build_ui(app: &Application) {
         if let Some(client) = b.vk_client.clone() {
             b.load_playlists_async(client);
         }
+        let q_upd = b.ui_queue.clone();
+        thread::spawn(move || {
+            cache::prune_unused_covers();
+            let res = vk_api::check_github_update(env!("CARGO_PKG_VERSION"));
+            if matches!(res, Ok(Some(_))) {
+                push_msg(&q_upd, UiMsg::UpdateChecked(res, true));
+            }
+        });
     }
 
     win.present();

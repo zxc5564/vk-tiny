@@ -1,6 +1,7 @@
 //! Tiny zero-allocation RU / EN UI string table.
 
 #[derive(Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct Strings {
     pub shuffle_all: &'static str,
     pub mix_short: &'static str,
