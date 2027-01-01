@@ -138,20 +138,17 @@ impl MprisController {
                 }
                 inv.return_value(None);
             })
-            .property(move |_, _, _, _, prop| -> Result<Variant, glib::Error> {
+            .property(move |_, _, _, _, prop| -> Variant {
                 match prop {
-                    "CanQuit" | "CanRaise" => Ok(true.to_variant()),
-                    "HasTrackList" => Ok(false.to_variant()),
-                    "Identity" => Ok("VK Tiny".to_variant()),
-                    "DesktopEntry" => Ok("vktiny".to_variant()),
+                    "CanQuit" | "CanRaise" => true.to_variant(),
+                    "HasTrackList" => false.to_variant(),
+                    "Identity" => "VK Tiny".to_variant(),
+                    "DesktopEntry" => "vktiny".to_variant(),
                     "SupportedUriSchemes" | "SupportedMimeTypes" => {
                         let empty: Vec<&str> = Vec::new();
-                        Ok(empty.to_variant())
+                        empty.to_variant()
                     }
-                    _ => Err(glib::Error::new(
-                        gio::DBusError::UnknownProperty,
-                        "Unknown property",
-                    )),
+                    _ => "".to_variant(),
                 }
             })
             .build()
@@ -180,24 +177,19 @@ impl MprisController {
                 }
                 inv.return_value(None);
             })
-            .property(move |_, _, _, _, prop| -> Result<Variant, glib::Error> {
+            .property(move |_, _, _, _, prop| -> Variant {
                 let s = snap_p.borrow();
                 match prop {
-                    "PlaybackStatus" => Ok(s.status.to_variant()),
-                    "LoopStatus" => {
-                        Ok(if s.repeat_one { "Track" } else { "None" }.to_variant())
-                    }
-                    "Rate" | "MinimumRate" | "MaximumRate" => Ok(1.0f64.to_variant()),
-                    "Shuffle" => Ok(s.shuffle.to_variant()),
-                    "Volume" => Ok(s.volume.clamp(0.0, 1.0).to_variant()),
-                    "Position" => Ok(s.position_us.max(0).to_variant()),
+                    "PlaybackStatus" => s.status.to_variant(),
+                    "LoopStatus" => if s.repeat_one { "Track" } else { "None" }.to_variant(),
+                    "Rate" | "MinimumRate" | "MaximumRate" => 1.0f64.to_variant(),
+                    "Shuffle" => s.shuffle.to_variant(),
+                    "Volume" => s.volume.clamp(0.0, 1.0).to_variant(),
+                    "Position" => s.position_us.max(0).to_variant(),
                     "CanGoNext" | "CanGoPrevious" | "CanPlay" | "CanPause" | "CanSeek"
-                    | "CanControl" => Ok(true.to_variant()),
-                    "Metadata" => Ok(build_metadata_variant(&s)),
-                    _ => Err(glib::Error::new(
-                        gio::DBusError::UnknownProperty,
-                        "Unknown property",
-                    )),
+                    | "CanControl" => true.to_variant(),
+                    "Metadata" => build_metadata_variant(&s),
+                    _ => "".to_variant(),
                 }
             })
             .set_property(move |_, _, _, _, prop, val| {
@@ -206,13 +198,10 @@ impl MprisController {
                         let c = v.clamp(0.0, 1.0);
                         snap_s.borrow_mut().volume = c;
                         cb_s(MprisCommand::SetVolume(c));
-                        return Ok(());
+                        return true;
                     }
                 }
-                Err(glib::Error::new(
-                    gio::DBusError::InvalidArgs,
-                    "Unsupported property",
-                ))
+                false
             })
             .build()
             .ok();
