@@ -73,10 +73,10 @@
 **[GitHub Releases](https://github.com/zxc5564/vk-tiny/releases)**
 
 ### Запуск на Linux
-Нужны системные библиотеки GTK4, ALSA и OpenSSL (на Ubuntu/Fedora/GNOME почти всё уже стоит):
-- **Arch / CachyOS:** `sudo pacman -S --needed gtk4 alsa-lib openssl`
-- **Ubuntu / Debian:** `sudo apt install libgtk-4-1 libasound2 libssl3`
-- **Fedora:** `sudo dnf install gtk4 alsa-lib openssl`
+Нужны системные библиотеки GTK4 и ALSA (OpenSSL не нужен — используется встроенный `rustls`; на Ubuntu/Fedora/GNOME почти всё уже стоит):
+- **Arch / CachyOS:** `sudo pacman -S --needed gtk4 alsa-lib`
+- **Ubuntu / Debian:** `sudo apt install libgtk-4-1 libasound2`
+- **Fedora:** `sudo dnf install gtk4 alsa-lib`
 
 ```bash
 chmod +x vktiny-linux-x86_64
@@ -94,7 +94,7 @@ cargo build --release
 
 Готовый файл появится в `target\release\vktiny.exe`.
 
-**Linux** (Rust + `pkg-config`, `gtk4`, `alsa-lib`, `openssl`):
+**Linux** (Rust + `pkg-config`, `gtk4`, `alsa-lib`):
 
 ```bash
 cargo test

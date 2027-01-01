@@ -86,10 +86,27 @@ pub struct Playlist {
     pub is_mix: bool,
 }
 
+fn build_tls_config() -> TlsConfig {
+    #[cfg(windows)]
+    {
+        TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .build()
+    }
+    #[cfg(not(windows))]
+    {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+        TlsConfig::builder()
+            .provider(TlsProvider::Rustls)
+            .build()
+    }
+}
+
 pub fn build_http_agent(timeout_secs: u64, follow_redirects: bool) -> ureq::Agent {
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .build();
+    let tls = build_tls_config();
     let mut b = ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(timeout_secs)))
@@ -104,9 +121,7 @@ pub fn build_http_agent(timeout_secs: u64, follow_redirects: bool) -> ureq::Agen
 
 /// Long progressive stream agent: NO global or recv_body deadline (ureq 3.x recv_body is total-body!).
 pub fn build_streaming_http_agent() -> ureq::Agent {
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .build();
+    let tls = build_tls_config();
     ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(None)
@@ -123,9 +138,7 @@ pub fn build_streaming_http_agent() -> ureq::Agent {
 
 /// Short-request agent for HLS `.m3u8` / AES keys / ~6s `.ts` segments (15s cap prevents stalled sockets).
 pub fn build_segment_http_agent() -> ureq::Agent {
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::NativeTls)
-        .build();
+    let tls = build_tls_config();
     ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_global(Some(Duration::from_secs(15)))
