@@ -1987,8 +1987,10 @@ fn build_ui(app: &Application) {
                 btn.remove_css_class("vk-btn-accent");
             }
             if let Some(cur) = b.queue.current() {
-                b.queue.rebuild_auto(&b.filtered_indices, b.cfg.shuffle, Some(cur));
-                b.rebuild_queue_filter();
+                let app = &mut *b;
+                app.queue
+                    .rebuild_auto(&app.filtered_indices, app.cfg.shuffle, Some(cur));
+                app.rebuild_queue_filter();
             }
         });
     }
