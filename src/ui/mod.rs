@@ -14,6 +14,7 @@ use crate::cache;
 use crate::config::{self, AppConfig, SessionData};
 use crate::cover;
 use crate::discord_rpc::DiscordRpc;
+use crate::listenbrainz::{self, ListenBrainzClient};
 use crate::queue::{PlayQueue, QueueItemKind};
 use crate::vk_api::{self, Playlist, SyncResult, Track, VkClient};
 use std::cell::{Cell, RefCell};
@@ -165,6 +166,8 @@ const IDM_SET_LIST_COVERS: usize = 222;
 const IDM_SET_ALL_COVERS_RAM: usize = 223;
 const IDM_ACT_SHUFFLE_ALL: usize = 224;
 const IDM_ACT_HIDE_TO_TRAY: usize = 225;
+const IDM_SET_LISTENBRAINZ: usize = 229;
+const IDM_SET_LISTENBRAINZ_TOKEN: usize = 230;
 const LVM_SETIMAGELIST_VAL: u32 = 0x1003;
 const LVM_GETTOPINDEX_VAL: u32 = 0x1027;
 const LVSIL_SMALL_VAL: usize = 1;
@@ -187,6 +190,13 @@ const ID_DLG_COOKIE_EDIT: usize = 301;
 const ID_DLG_COOKIE_OK: usize = 302;
 const ID_DLG_COOKIE_CANCEL: usize = 303;
 const ID_DLG_OPEN_VK: usize = 304;
+
+// ListenBrainz token dialog IDs
+const ID_DLG_LB_EDIT: usize = 311;
+const ID_DLG_LB_OK: usize = 312;
+const ID_DLG_LB_REMOVE: usize = 313;
+const ID_DLG_LB_CANCEL: usize = 314;
+const ID_DLG_LB_OPEN: usize = 315;
 
 // Global media hotkey IDs
 const HK_PLAY_PAUSE: i32 = 1;
@@ -375,6 +385,7 @@ enum UiMsg {
         res: Result<(), String>,
     },
     UpdateChecked(Result<Option<(String, String)>, String>, bool),
+    ListenBrainzStatus(Result<&'static str, String>),
     Player(PlayerEvent),
 }
 
@@ -427,6 +438,13 @@ pub(super) struct AppState {
     taskbar_msg: u32,
     taskbar_created_msg: u32,
     discord: DiscordRpc,
+    listenbrainz: ListenBrainzClient,
+    lb_has_token: bool,
+    last_lb_now_key: (i64, i64, u64),
+    lb_play_gen: u64,
+    lb_played_ms: u64,
+    lb_last_tick: Option<std::time::Instant>,
+    lb_scrobbled_gen: u64,
     session_restored: bool,
     pending_resume_ms: Option<u64>,
     last_discord_key: (i64, i64, bool),
@@ -457,6 +475,8 @@ thread_local! {
     static DISP_BUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     pub(super) static APP: RefCell<Option<Box<AppState>>> = const { RefCell::new(None) };
     static COOKIE_DLG_RESULT: RefCell<Option<String>> = const { RefCell::new(None) };
+    static LB_DLG_RESULT: RefCell<LbDlgOutcome> = const { RefCell::new(LbDlgOutcome::Cancel) };
+    static LB_DLG_EN: Cell<bool> = const { Cell::new(false) };
     static REPAINT_DEFERRED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -881,6 +901,23 @@ pub fn run_main_player() {
             }]
         });
 
+    let mut lb_has_token = config::has_listenbrainz_token();
+    let mut listenbrainz = ListenBrainzClient::new();
+    let q_lb = ui_queue.clone();
+    listenbrainz.set_status_callback(Arc::new(move |res| {
+        post_ui_msg(hwnd_raw, &q_lb, UiMsg::ListenBrainzStatus(res));
+    }));
+    let mut cfg = cfg;
+    if cfg.listenbrainz {
+        if let Some(tok) = config::load_listenbrainz_token() {
+            listenbrainz.set_token(Some(tok));
+            lb_has_token = listenbrainz.has_token();
+        }
+        if !lb_has_token {
+            cfg.listenbrainz = false;
+        }
+    }
+
     let init_en = cfg.english;
     let mut state = Box::new(AppState {
         ctrl,
@@ -928,6 +965,13 @@ pub fn run_main_player() {
         taskbar_msg: unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) },
         taskbar_created_msg: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         discord: DiscordRpc::new(),
+        listenbrainz,
+        lb_has_token,
+        last_lb_now_key: (0, 0, 0),
+        lb_play_gen: 0,
+        lb_played_ms: 0,
+        lb_last_tick: None,
+        lb_scrobbled_gen: 0,
         session_restored: false,
         pending_resume_ms: None,
         last_discord_key: (0, 0, false),
@@ -2527,6 +2571,40 @@ impl AppState {
                     });
                 }
             }
+            // ListenBrainz: accumulate real elapsed playback time (ignores paused time & seeks)
+            if self.cfg.listenbrainz && self.listenbrainz.has_token() && self.current_generation != 0 {
+                let now = std::time::Instant::now();
+                if self.lb_play_gen != self.current_generation {
+                    self.lb_play_gen = self.current_generation;
+                    self.lb_played_ms = 0;
+                    self.lb_last_tick = Some(now);
+                } else if let Some(prev) = self.lb_last_tick.replace(now) {
+                    let dt = (now.saturating_duration_since(prev).as_millis() as u64).min(2000);
+                    self.lb_played_ms = self.lb_played_ms.saturating_add(dt);
+                } else {
+                    self.lb_last_tick = Some(now);
+                }
+                if self.lb_scrobbled_gen != self.current_generation {
+                    let meta = self.active_track().map(|t| {
+                        let eff_dur = if dur_ms > 1 {
+                            dur_ms
+                        } else {
+                            t.duration as u64 * 1000
+                        };
+                        (t.artist.clone(), t.title.clone(), eff_dur)
+                    });
+                    if let Some((artist, title, eff_dur)) = meta {
+                        if let Some(lb_thr) = listenbrainz::scrobble_threshold_ms(eff_dur) {
+                            if self.lb_played_ms >= lb_thr {
+                                self.lb_scrobbled_gen = self.current_generation;
+                                self.listenbrainz.submit_single(&artist, &title, eff_dur);
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.lb_last_tick = None;
+            }
             self.maybe_prefetch_next_track();
             if visible && !INTERACT.with(|s| s.get().seek_dragging) {
                 let (ps, ds) = ((pos_ms / 1000).min(dur_ms / 1000), dur_ms / 1000);
@@ -2562,6 +2640,8 @@ impl AppState {
                     }
                 }
             }
+        } else {
+            self.lb_last_tick = None;
         }
     }
 
@@ -2945,6 +3025,15 @@ impl AppState {
                         dialogs.push(DeferredDialog::Error(e));
                     }
                 },
+                UiMsg::ListenBrainzStatus(res) => match res {
+                    Ok("single") => {
+                        self.show_toast("✓ ListenBrainz: scrobble".to_string());
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.show_toast(format!("ListenBrainz: {err}"));
+                    }
+                },
                 UiMsg::UpdateChecked(res, silent_if_none) => match res {
                     Ok(Some((tag, url))) => {
                         dialogs.push(DeferredDialog::UpdateAvailable {
@@ -3262,6 +3351,27 @@ impl AppState {
         } else if self.last_discord_key.2 {
             self.last_discord_key = (0, 0, false);
             self.discord.disconnect();
+        }
+
+        if self.cfg.listenbrainz && self.listenbrainz.has_token() {
+            if let Some(ref t) = track_opt {
+                if playing {
+                    let key = (t.owner_id, t.id, self.current_generation);
+                    if key != self.last_lb_now_key {
+                        self.last_lb_now_key = key;
+                        self.listenbrainz
+                            .submit_playing_now(&t.artist, &t.title, eff_dur);
+                    }
+                } else {
+                    self.lb_last_tick = None;
+                }
+            } else {
+                self.last_lb_now_key = (0, 0, 0);
+                self.lb_last_tick = None;
+            }
+        } else {
+            self.last_lb_now_key = (0, 0, 0);
+            self.lb_last_tick = None;
         }
 
         if self.cfg.vk_broadcast {
@@ -3695,6 +3805,8 @@ impl AppState {
             btn_account: self.ctrl.btn_account,
             english: self.cfg.english,
             discord_rpc: self.cfg.discord_rpc,
+            listenbrainz: self.cfg.listenbrainz && self.lb_has_token,
+            lb_has_token: self.lb_has_token,
             vk_broadcast: self.cfg.vk_broadcast,
             use_windows_accent: self.cfg.use_windows_accent,
             marquee_title: self.cfg.marquee_title,
@@ -3715,6 +3827,13 @@ impl AppState {
         }
     }
 
+    fn show_toast(&mut self, msg: String) {
+        self.status_override = Some(msg);
+        self.status_clear_ticks = 12;
+        self.refresh_status_label();
+        self.sync_timer();
+    }
+
     fn tray_menu_snapshot(&self) -> (HWND, bool) {
         (self.ctrl.hwnd, self.cfg.english)
     }
@@ -3725,6 +3844,8 @@ struct AccountMenuSnapshot {
     btn_account: HWND,
     english: bool,
     discord_rpc: bool,
+    listenbrainz: bool,
+    lb_has_token: bool,
     vk_broadcast: bool,
     use_windows_accent: bool,
     marquee_title: bool,
@@ -3757,8 +3878,14 @@ fn open_account_menu(snap: AccountMenuSnapshot) {
                 MF_STRING | MF_UNCHECKED
             }
         };
-        for (flags, id, label) in [
+        let mut items: Vec<(windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS, usize, &str)> = vec![
             (chk(snap.discord_rpc), IDM_SET_DISCORD, s.menu_discord),
+            (chk(snap.listenbrainz), IDM_SET_LISTENBRAINZ, s.menu_listenbrainz),
+        ];
+        if snap.lb_has_token {
+            items.push((MF_STRING, IDM_SET_LISTENBRAINZ_TOKEN, s.menu_listenbrainz_token));
+        }
+        items.extend([
             (
                 chk(snap.vk_broadcast),
                 IDM_SET_VK_BROADCAST,
@@ -3795,7 +3922,8 @@ fn open_account_menu(snap: AccountMenuSnapshot) {
             (MF_STRING, IDM_TRAY_RELOGIN, s.menu_relogin),
             (MF_STRING, IDM_TRAY_LOGOUT, s.menu_logout),
             (MF_STRING, IDM_CHECK_UPDATE, s.menu_check_update),
-        ] {
+        ]);
+        for (flags, id, label) in items {
             if flags == MF_SEPARATOR {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             } else {
@@ -4309,6 +4437,7 @@ unsafe extern "system" fn main_wnd_proc(
                 thumbs::clear_ram_cache();
                 app.remove_tray_icon();
                 app.discord.disconnect();
+                app.listenbrainz.reset();
                 let mut rx_out = None;
                 if app.last_broadcast_key.2 {
                     app.last_broadcast_key = (0, 0, false);
@@ -4539,6 +4668,65 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                 }
             }
         }),
+        IDM_SET_LISTENBRAINZ => {
+            let need_dialog = APP.with(|a| {
+                let Ok(mut b) = a.try_borrow_mut() else {
+                    return None;
+                };
+                let Some(app) = b.as_mut() else {
+                    return None;
+                };
+                if app.cfg.listenbrainz && app.lb_has_token {
+                    app.cfg.listenbrainz = false;
+                    app.listenbrainz.reset();
+                    app.last_lb_now_key = (0, 0, 0);
+                    app.lb_last_tick = None;
+                    config::save_config(&app.cfg);
+                    let msg = i18n::tr(app.cfg.english).lb_removed.to_string();
+                    app.show_toast(msg);
+                    None
+                } else if app.lb_has_token {
+                    if !app.listenbrainz.has_token() {
+                        if let Some(tok) = config::load_listenbrainz_token() {
+                            app.listenbrainz.set_token(Some(tok));
+                        }
+                    }
+                    if app.listenbrainz.has_token() {
+                        app.cfg.listenbrainz = true;
+                        config::save_config(&app.cfg);
+                        app.last_lb_now_key = (0, 0, 0);
+                        let playing = app.audio.as_ref().is_some_and(|e| {
+                            e.state.is_playing.load(Ordering::Relaxed)
+                                && !e.state.is_paused.load(Ordering::Relaxed)
+                        });
+                        app.sync_integrations(playing);
+                        let msg = i18n::tr(app.cfg.english).lb_connected.to_string();
+                        app.show_toast(msg);
+                        None
+                    } else {
+                        app.lb_has_token = false;
+                        Some((app.cfg.english, false))
+                    }
+                } else {
+                    Some((app.cfg.english, false))
+                }
+            });
+            if let Some((en, has_tok)) = need_dialog {
+                let outcome = show_listenbrainz_dialog(hwnd, en, has_tok);
+                apply_listenbrainz_outcome(outcome);
+            }
+        }
+        IDM_SET_LISTENBRAINZ_TOKEN => {
+            let snap = APP.with(|a| {
+                a.try_borrow()
+                    .ok()
+                    .and_then(|b| b.as_ref().map(|app| (app.cfg.english, app.lb_has_token)))
+            });
+            if let Some((en, has_tok)) = snap {
+                let outcome = show_listenbrainz_dialog(hwnd, en, has_tok);
+                apply_listenbrainz_outcome(outcome);
+            }
+        }
         IDM_SET_VK_BROADCAST => APP.with(|a| {
             if let Ok(mut b) = a.try_borrow_mut() {
                 if let Some(app) = b.as_mut() {
@@ -4691,8 +4879,11 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                     }
                 }
                 app.discord.disconnect();
+                app.listenbrainz.reset();
                 app.smtc.update(None, false, false, 0, 0);
                 app.last_discord_key = (0, 0, false);
+                app.last_lb_now_key = (0, 0, 0);
+                app.lb_last_tick = None;
                 app.taskbar
                     .update_playing(app.ctrl.hwnd, false, app.cfg.english);
                 app.session = None;
@@ -6545,6 +6736,424 @@ unsafe extern "system" fn cookie_dlg_proc(
                 let _ = DestroyWindow(hwnd);
             } else if id == ID_DLG_COOKIE_CANCEL {
                 let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+enum LbDlgOutcome {
+    Save(String, String),
+    Remove,
+    Cancel,
+}
+
+fn apply_listenbrainz_outcome(outcome: LbDlgOutcome) {
+    APP.with(|a| {
+        if let Ok(mut b) = a.try_borrow_mut() {
+            if let Some(app) = b.as_mut() {
+                match outcome {
+                    LbDlgOutcome::Save(token, user) => {
+                        if let Err(err) = config::save_listenbrainz_token(&token) {
+                            let en = app.cfg.english;
+                            let title = i18n::tr(en).lb_dlg_title;
+                            drop(b);
+                            show_error_box(hwnd_main_safe(), title, &err);
+                            return;
+                        }
+                        app.listenbrainz.set_token(Some(token));
+                        app.lb_has_token = true;
+                        app.cfg.listenbrainz = true;
+                        app.last_lb_now_key = (0, 0, 0);
+                        app.lb_play_gen = 0;
+                        app.lb_played_ms = 0;
+                        app.lb_last_tick = None;
+                        config::save_config(&app.cfg);
+                        let playing = app.audio.as_ref().is_some_and(|e| {
+                            e.state.is_playing.load(Ordering::Relaxed)
+                                && !e.state.is_paused.load(Ordering::Relaxed)
+                        });
+                        app.sync_integrations(playing);
+                        let prefix = i18n::tr(app.cfg.english).lb_connected;
+                        app.show_toast(format!("{prefix}: {user}"));
+                    }
+                    LbDlgOutcome::Remove => {
+                        config::clear_listenbrainz_token();
+                        app.listenbrainz.set_token(None);
+                        app.lb_has_token = false;
+                        app.cfg.listenbrainz = false;
+                        app.last_lb_now_key = (0, 0, 0);
+                        app.lb_last_tick = None;
+                        config::save_config(&app.cfg);
+                        let msg = i18n::tr(app.cfg.english).lb_removed.to_string();
+                        app.show_toast(msg);
+                    }
+                    LbDlgOutcome::Cancel => {}
+                }
+            }
+        }
+    });
+}
+
+fn hwnd_main_safe() -> HWND {
+    THEME.with(|t| t.get().main_hwnd)
+}
+
+fn show_error_box(owner: HWND, title: &str, msg: &str) {
+    let wt = to_wide(title);
+    let wm = to_wide(msg);
+    unsafe {
+        MessageBoxW(
+            Some(owner),
+            PCWSTR(wm.as_ptr()),
+            PCWSTR(wt.as_ptr()),
+            windows::Win32::UI::WindowsAndMessaging::MB_ICONERROR
+                | windows::Win32::UI::WindowsAndMessaging::MB_OK,
+        );
+    }
+}
+
+fn show_listenbrainz_dialog(owner: HWND, english: bool, has_existing: bool) -> LbDlgOutcome {
+    LB_DLG_RESULT.with(|r| *r.borrow_mut() = LbDlgOutcome::Cancel);
+    LB_DLG_EN.with(|e| e.set(english));
+    let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
+    let cls = w!("VkMusicListenBrainzDlgClass");
+    let theme = THEME.with(|t| t.get());
+    let s = i18n::tr(english);
+
+    unsafe {
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(lb_dlg_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hbrBackground: theme.brush_bg,
+            lpszClassName: cls,
+            ..Default::default()
+        });
+
+        let dlg_w = 500;
+        let dlg_h = if has_existing { 210 } else { 235 };
+        let mut orc = RECT::default();
+        let (dx, dy) = if GetWindowRect(owner, &mut orc).is_ok() {
+            (
+                orc.left + ((orc.right - orc.left - dlg_w) / 2).max(0),
+                orc.top + ((orc.bottom - orc.top - dlg_h) / 2).max(0),
+            )
+        } else {
+            (CW_USEDEFAULT, CW_USEDEFAULT)
+        };
+
+        let w_title = to_wide(s.lb_dlg_title);
+        let dlg = match CreateWindowExW(
+            Default::default(),
+            cls,
+            PCWSTR(w_title.as_ptr()),
+            WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+            dx,
+            dy,
+            dlg_w,
+            dlg_h,
+            Some(owner),
+            None,
+            Some(hinst),
+            None,
+        ) {
+            Ok(h) => h,
+            Err(_) => return LbDlgOutcome::Cancel,
+        };
+
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(
+            dlg,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const i32 as _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let cap_clr = CLR_BG;
+        let _ = DwmSetWindowAttribute(
+            dlg,
+            windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE(35 /* DWMWA_CAPTION_COLOR */),
+            &cap_clr as *const u32 as _,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        let mut cli = RECT::default();
+        let _ = GetClientRect(dlg, &mut cli);
+        let cw = (cli.right - cli.left).max(420);
+        let ch = (cli.bottom - cli.top).max(150);
+        let pad = 14;
+        let inner_w = cw - pad * 2;
+        let font = theme.font_normal;
+        let help_str = if has_existing {
+            s.lb_dlg_help_edit
+        } else {
+            s.lb_dlg_help_new
+        };
+        let mut help_txt = to_wide(help_str);
+
+        let mut text_rc = RECT {
+            left: 0,
+            top: 0,
+            right: inner_w,
+            bottom: 0,
+        };
+        let hdc = GetDC(Some(dlg));
+        if !hdc.is_invalid() {
+            let old_f = SelectObject(hdc, font.into());
+            let len = help_txt.len().saturating_sub(1);
+            DrawTextW(
+                hdc,
+                &mut help_txt[..len],
+                &mut text_rc,
+                DT_CALCRECT | DT_WORDBREAK | DT_LEFT | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old_f);
+            ReleaseDC(Some(dlg), hdc);
+        }
+        let lbl_h = (text_rc.bottom - text_rc.top + 4).max(44);
+        let btn_h = 30;
+        let btn_y = ch - pad - btn_h;
+        let edit_y = 12 + lbl_h + 10;
+        let edit_h = 26;
+
+        let lbl = CreateWindowExW(
+            Default::default(),
+            w!("STATIC"),
+            PCWSTR(help_txt.as_ptr()),
+            WS_CHILD | WS_VISIBLE,
+            pad,
+            12,
+            inner_w,
+            lbl_h,
+            Some(dlg),
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        let edit = CreateWindowExW(
+            Default::default(),
+            w!("EDIT"),
+            w!(""),
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_BORDER
+                | WS_TABSTOP
+                | WINDOW_STYLE(0x0080 /* ES_AUTOHSCROLL */ | 0x0020 /* ES_PASSWORD */),
+            pad,
+            edit_y,
+            inner_w,
+            edit_h,
+            Some(dlg),
+            Some(HMENU(ID_DLG_LB_EDIT as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        let w_open = to_wide(s.lb_dlg_open);
+        let w_ok = to_wide(s.lb_dlg_ok);
+        let w_remove = to_wide(s.lb_dlg_remove);
+        let w_cancel = to_wide(s.lb_dlg_cancel);
+
+        let btn_open = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            PCWSTR(w_open.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            pad,
+            btn_y,
+            136,
+            btn_h,
+            Some(dlg),
+            Some(HMENU(ID_DLG_LB_OPEN as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        let btn_cancel_x = cw - pad - 86;
+        let btn_ok_x = btn_cancel_x - 8 - 92;
+
+        let btn_remove = if has_existing {
+            CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                PCWSTR(w_remove.as_ptr()),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+                pad + 144,
+                btn_y,
+                84,
+                btn_h,
+                Some(dlg),
+                Some(HMENU(ID_DLG_LB_REMOVE as *mut _)),
+                Some(hinst),
+                None,
+            )
+            .unwrap_or_default()
+        } else {
+            HWND::default()
+        };
+
+        let btn_ok = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            PCWSTR(w_ok.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            btn_ok_x,
+            btn_y,
+            92,
+            btn_h,
+            Some(dlg),
+            Some(HMENU(ID_DLG_LB_OK as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        let btn_cancel = CreateWindowExW(
+            Default::default(),
+            w!("BUTTON"),
+            PCWSTR(w_cancel.as_ptr()),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
+            btn_cancel_x,
+            btn_y,
+            86,
+            btn_h,
+            Some(dlg),
+            Some(HMENU(ID_DLG_LB_CANCEL as *mut _)),
+            Some(hinst),
+            None,
+        )
+        .unwrap_or_default();
+
+        for h in [lbl, edit, btn_open, btn_ok, btn_cancel] {
+            SendMessageW(h, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        }
+        if !btn_remove.is_invalid() {
+            SendMessageW(
+                btn_remove,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+            let _ = SetWindowTheme(btn_remove, w!("DarkMode_Explorer"), None);
+        }
+        for h in [edit, btn_open, btn_ok, btn_cancel] {
+            let _ = SetWindowTheme(h, w!("DarkMode_Explorer"), None);
+        }
+        SendMessageW(edit, 0x00C5 /* EM_LIMITTEXT */, Some(WPARAM(128)), Some(LPARAM(0)));
+
+        let _ = EnableWindow(owner, false);
+        let _ = SetFocus(Some(edit));
+        let mut msg = MSG::default();
+        while IsWindow(Some(dlg)).as_bool() {
+            let gm = GetMessageW(&mut msg, None, 0, 0);
+            if gm.0 <= 0 {
+                if msg.message == WM_QUIT {
+                    let _ = DestroyWindow(dlg);
+                    PostQuitMessage(msg.wParam.0 as i32);
+                }
+                break;
+            }
+            if msg.message == 0x0100 /* WM_KEYDOWN */ && msg.wParam.0 == 0x1B /* VK_ESCAPE */ {
+                let _ = DestroyWindow(dlg);
+                continue;
+            }
+            if msg.message == 0x0100 /* WM_KEYDOWN */
+                && msg.wParam.0 == 0x0D /* VK_RETURN */
+                && msg.hwnd == edit
+            {
+                let _ = SendMessageW(dlg, WM_COMMAND, Some(WPARAM(ID_DLG_LB_OK)), Some(LPARAM(0)));
+                continue;
+            }
+            if !IsDialogMessageW(dlg, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        let _ = EnableWindow(owner, true);
+        let _ = SetForegroundWindow(owner);
+    }
+
+    LB_DLG_RESULT.with(|r| std::mem::replace(&mut *r.borrow_mut(), LbDlgOutcome::Cancel))
+}
+
+unsafe extern "system" fn lb_dlg_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            let hdc = HDC(wparam.0 as *mut _);
+            let t = THEME.with(|th| th.get());
+            SetBkMode(hdc, OPAQUE);
+            SetBkColor(hdc, COLORREF(CLR_BG));
+            SetTextColor(hdc, COLORREF(CLR_TEXT));
+            LRESULT(t.brush_bg.0 as isize)
+        }
+        WM_CTLCOLOREDIT => {
+            let hdc = HDC(wparam.0 as *mut _);
+            let t = THEME.with(|th| th.get());
+            SetBkMode(hdc, OPAQUE);
+            SetTextColor(hdc, COLORREF(CLR_TEXT));
+            SetBkColor(hdc, COLORREF(CLR_EDIT_BG));
+            LRESULT(t.brush_edit.0 as isize)
+        }
+        WM_COMMAND => {
+            let id = wparam.0 & 0xFFFF;
+            match id {
+                ID_DLG_LB_OPEN => {
+                    open_in_default_browser("https://listenbrainz.org/settings/");
+                }
+                ID_DLG_LB_REMOVE => {
+                    LB_DLG_RESULT.with(|r| *r.borrow_mut() = LbDlgOutcome::Remove);
+                    let _ = DestroyWindow(hwnd);
+                }
+                ID_DLG_LB_OK => {
+                    let en = LB_DLG_EN.with(|e| e.get());
+                    let s = i18n::tr(en);
+                    let raw = GetDlgItem(Some(hwnd), ID_DLG_LB_EDIT as i32)
+                        .map(get_text)
+                        .unwrap_or_default();
+                    let prev_cur = LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_WAIT)
+                        .ok()
+                        .map(|c| SetCursor(Some(c)));
+                    let res = listenbrainz::validate_token(&raw);
+                    if let Some(prev) = prev_cur {
+                        SetCursor(Some(prev));
+                    }
+                    match res {
+                        Ok((token, user)) => {
+                            if let Ok(edit) = GetDlgItem(Some(hwnd), ID_DLG_LB_EDIT as i32) {
+                                let _ = SetWindowTextW(edit, w!(""));
+                            }
+                            LB_DLG_RESULT.with(|r| {
+                                *r.borrow_mut() = LbDlgOutcome::Save(token, user);
+                            });
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        Err(err) => {
+                            show_error_box(
+                                hwnd,
+                                s.lb_dlg_title,
+                                &format!("{}:\n{err}", s.lb_invalid_err),
+                            );
+                        }
+                    }
+                }
+                ID_DLG_LB_CANCEL => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                _ => {}
             }
             LRESULT(0)
         }

@@ -6,8 +6,11 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{LocalFree, HLOCAL};
+#[cfg(windows)]
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
@@ -40,6 +43,8 @@ pub struct AppConfig {
     pub col_time_custom: i32,
     #[serde(default)]
     pub discord_rpc: bool,
+    #[serde(default)]
+    pub listenbrainz: bool,
     #[serde(default)]
     pub vk_broadcast: bool,
     #[serde(default = "default_true")]
@@ -117,6 +122,7 @@ impl Default for AppConfig {
             col_num_custom: 0,
             col_time_custom: 0,
             discord_rpc: false,
+            listenbrainz: false,
             vk_broadcast: false,
             use_windows_accent: true,
             show_col_num: true,
@@ -416,11 +422,28 @@ fn extract_curl_header(curl: &str, header_lower: &str) -> Option<String> {
 pub fn app_data_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let base = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        let dir = base.join("VkMusicLite");
+        #[cfg(windows)]
+        let dir = {
+            let base = std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            base.join("VkMusicLite")
+        };
+        #[cfg(not(windows))]
+        let dir = {
+            let base = std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            base.join("vktiny")
+        };
         let _ = fs::create_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
         dir
     })
     .clone()
@@ -517,8 +540,10 @@ pub fn save_session(session: &SessionData) -> Result<(), String> {
     let encrypted_res = dpapi_protect(&plain);
     zeroize_bytes(&mut plain);
     let encrypted = encrypted_res?;
-    atomic_write(&app_data_dir().join("session.dat"), &encrypted)
-        .map_err(|e| format!("Write session: {e}"))
+    let path = app_data_dir().join("session.dat");
+    atomic_write(&path, &encrypted).map_err(|e| format!("Write session: {e}"))?;
+    set_private_file_mode(&path);
+    Ok(())
 }
 
 pub fn load_session() -> Option<SessionData> {
@@ -534,6 +559,38 @@ pub fn clear_session() {
     let _ = fs::remove_file(app_data_dir().join("session.dat"));
 }
 
+fn listenbrainz_token_path() -> PathBuf {
+    app_data_dir().join("listenbrainz.dat")
+}
+
+pub fn has_listenbrainz_token() -> bool {
+    listenbrainz_token_path().is_file()
+}
+
+pub fn save_listenbrainz_token(token: &str) -> Result<(), String> {
+    let mut plain = token.trim().as_bytes().to_vec();
+    let encrypted_res = dpapi_protect(&plain);
+    zeroize_bytes(&mut plain);
+    let encrypted = encrypted_res?;
+    let path = listenbrainz_token_path();
+    atomic_write(&path, &encrypted).map_err(|e| format!("Write ListenBrainz token: {e}"))?;
+    set_private_file_mode(&path);
+    Ok(())
+}
+
+pub fn load_listenbrainz_token() -> Option<String> {
+    let bytes = fs::read(listenbrainz_token_path()).ok()?;
+    let mut plain = dpapi_unprotect(&bytes).ok()?;
+    let s = String::from_utf8(plain.clone()).ok();
+    zeroize_bytes(&mut plain);
+    let trimmed = s?.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+pub fn clear_listenbrainz_token() {
+    let _ = fs::remove_file(listenbrainz_token_path());
+}
+
 fn zeroize_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe {
@@ -543,6 +600,16 @@ fn zeroize_bytes(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
+#[cfg(unix)]
+fn set_private_file_mode(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_private_file_mode(_path: &Path) {}
+
+#[cfg(windows)]
 fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
     let cb = u32::try_from(data.len()).map_err(|_| "Session payload too large".to_string())?;
     unsafe {
@@ -572,6 +639,7 @@ fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(windows)]
 fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.is_empty() {
         return Err("Empty session file".to_string());
@@ -602,6 +670,19 @@ fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
         let _ = LocalFree(Some(HLOCAL(output.pbData as _)));
         Ok(slice)
     }
+}
+
+#[cfg(not(windows))]
+fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    Ok(data.to_vec())
+}
+
+#[cfg(not(windows))]
+fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.is_empty() {
+        return Err("Empty session file".to_string());
+    }
+    Ok(data.to_vec())
 }
 
 #[cfg(test)]

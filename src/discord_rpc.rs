@@ -4,8 +4,13 @@
 //!   thread NEVER blocks even if Discord is starting, updating, or hung.
 
 use serde_json::json;
-use std::fs::{File, OpenOptions};
+#[cfg(windows)]
+use std::fs::File;
+#[cfg(windows)]
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -119,8 +124,13 @@ impl Drop for DiscordRpc {
     }
 }
 
+#[cfg(windows)]
+type IpcStream = File;
+#[cfg(unix)]
+type IpcStream = UnixStream;
+
 struct PipeClient {
-    pipe: Option<File>,
+    pipe: Option<IpcStream>,
     client_id: String,
     next_retry_at: Option<std::time::Instant>,
 }
@@ -161,17 +171,59 @@ impl PipeClient {
             return false;
         }
         self.pipe = None;
-        for i in 0..10 {
-            let path = format!(r"\\.\pipe\discord-ipc-{i}");
-            if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) {
-                let hs = json!({ "v": 1, "client_id": cid });
-                if write_packet(&mut f, OP_HANDSHAKE, &hs.to_string()).is_ok()
-                    && read_packet_discard(&mut f).is_ok()
-                {
-                    self.client_id = cid.to_string();
-                    self.pipe = Some(f);
-                    self.next_retry_at = None;
-                    return true;
+        #[cfg(windows)]
+        {
+            for i in 0..10 {
+                let path = format!(r"\\.\pipe\discord-ipc-{i}");
+                if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) {
+                    let hs = json!({ "v": 1, "client_id": cid });
+                    if write_packet(&mut f, OP_HANDSHAKE, &hs.to_string()).is_ok()
+                        && read_packet_discard(&mut f).is_ok()
+                    {
+                        self.client_id = cid.to_string();
+                        self.pipe = Some(f);
+                        self.next_retry_at = None;
+                        return true;
+                    }
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            let mut dirs = Vec::new();
+            for var in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
+                if let Ok(val) = std::env::var(var) {
+                    if !val.is_empty() {
+                        dirs.push(val);
+                    }
+                }
+            }
+            if dirs.is_empty() {
+                dirs.push("/tmp".to_string());
+            }
+            for base in &dirs {
+                let base = base.trim_end_matches('/');
+                for prefix in [
+                    format!("{base}"),
+                    format!("{base}/app/com.discordapp.Discord"),
+                    format!("{base}/snap.discord"),
+                ] {
+                    for i in 0..10 {
+                        let path = format!("{prefix}/discord-ipc-{i}");
+                        if let Ok(mut s) = UnixStream::connect(&path) {
+                            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
+                            let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(3)));
+                            let hs = json!({ "v": 1, "client_id": cid });
+                            if write_packet(&mut s, OP_HANDSHAKE, &hs.to_string()).is_ok()
+                                && read_packet_discard(&mut s).is_ok()
+                            {
+                                self.client_id = cid.to_string();
+                                self.pipe = Some(s);
+                                self.next_retry_at = None;
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -310,16 +362,17 @@ fn now_nonce() -> String {
         .unwrap_or_else(|_| "0".to_string())
 }
 
-fn write_packet(file: &mut File, op: u32, json_body: &str) -> io::Result<()> {
+fn write_packet(stream: &mut IpcStream, op: u32, json_body: &str) -> io::Result<()> {
     let payload = json_body.as_bytes();
     let mut header = [0u8; 8];
     header[..4].copy_from_slice(&op.to_le_bytes());
     header[4..8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
-    file.write_all(&header)?;
-    file.write_all(payload)?;
-    file.flush()
+    stream.write_all(&header)?;
+    stream.write_all(payload)?;
+    stream.flush()
 }
 
+#[cfg(windows)]
 #[link(name = "kernel32")]
 extern "system" {
     fn PeekNamedPipe(
@@ -332,6 +385,7 @@ extern "system" {
     ) -> i32;
 }
 
+#[cfg(windows)]
 fn wait_pipe_readable(file: &File, need_bytes: usize, timeout_ms: u64) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
@@ -367,7 +421,12 @@ fn wait_pipe_readable(file: &File, need_bytes: usize, timeout_ms: u64) -> io::Re
     }
 }
 
-fn read_packet_discard(file: &mut File) -> io::Result<()> {
+#[cfg(not(windows))]
+fn wait_pipe_readable(_stream: &IpcStream, _need_bytes: usize, _timeout_ms: u64) -> io::Result<()> {
+    Ok(())
+}
+
+fn read_packet_discard(file: &mut IpcStream) -> io::Result<()> {
     wait_pipe_readable(file, 8, 1500)?;
     let mut header = [0u8; 8];
     file.read_exact(&mut header)?;

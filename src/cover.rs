@@ -3,16 +3,20 @@
 
 use crate::vk_api::{build_http_agent, DESKTOP_UA};
 use std::io::Read;
+#[cfg(windows)]
 use std::ptr;
 use std::sync::OnceLock;
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
+#[cfg(windows)]
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -117,17 +121,22 @@ fn fetch_cover_bytes(url: &str, user_agent: &str, max_bytes: u64) -> Option<Vec<
 /// with anti-aliased rounded corners so `AlphaBlend` composites cleanly over any background.
 pub fn fetch_and_decode_thumb(url: &str, user_agent: &str) -> Option<Box<[u8]>> {
     let bytes = fetch_cover_bytes(url, user_agent, 384 * 1024)?;
+    #[cfg(windows)]
     let mut bgra = decode_with_wic_to_bgra(&bytes, THUMB_PX, THUMB_PX)?;
+    #[cfg(target_os = "linux")]
+    let mut bgra = decode_with_image_to_bgra(&bytes, THUMB_PX, THUMB_PX)?;
     apply_rounded_corner_alpha(&mut bgra, THUMB_PX as usize, 7.0);
     Some(bgra)
 }
 
 /// Creates a top-down 32-bit BGRA `HBITMAP` directly from a `THUMB_BYTES` buffer (no WIC needed!).
+#[cfg(windows)]
 pub fn create_thumb_hbitmap(bgra: &[u8]) -> Option<isize> {
     create_dib_hbitmap(bgra, THUMB_PX)
 }
 
 /// Creates a top-down 32-bit BGRA `HBITMAP` of arbitrary square size `px` (used for `48x48` and `32x32`).
+#[cfg(windows)]
 pub fn create_dib_hbitmap(bgra: &[u8], px: u32) -> Option<isize> {
     let expected = (px as usize).checked_mul(px as usize)?.checked_mul(4)?;
     if bgra.len() != expected || px == 0 {
@@ -217,11 +226,13 @@ pub fn apply_rounded_corner_alpha(buf: &mut [u8], size: usize, radius: f32) {
     }
 }
 
+#[cfg(windows)]
 struct WicThreadState {
     factory: std::mem::ManuallyDrop<IWICImagingFactory>,
     com_uninit: bool,
 }
 
+#[cfg(windows)]
 impl Drop for WicThreadState {
     fn drop(&mut self) {
         // Release the WIC COM interface strictly BEFORE calling CoUninitialize().
@@ -234,6 +245,7 @@ impl Drop for WicThreadState {
     }
 }
 
+#[cfg(windows)]
 fn with_wic_factory<R>(f: impl FnOnce(&IWICImagingFactory) -> Option<R>) -> Option<R> {
     thread_local! {
         static WIC: std::cell::RefCell<Option<WicThreadState>> = const { std::cell::RefCell::new(None) };
@@ -266,6 +278,7 @@ fn with_wic_factory<R>(f: impl FnOnce(&IWICImagingFactory) -> Option<R>) -> Opti
     })
 }
 
+#[cfg(windows)]
 fn decode_with_wic_to_bgra(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<Box<[u8]>> {
     with_wic_factory(|factory| unsafe {
         let stream = factory.CreateStream().ok()?;
@@ -305,6 +318,26 @@ fn decode_with_wic_to_bgra(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<Box
         scaler.CopyPixels(ptr::null(), dst_w * 4, &mut buf).ok()?;
         Some(buf)
     })
+}
+
+#[cfg(target_os = "linux")]
+fn decode_with_image_to_bgra(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<Box<[u8]>> {
+    use image::imageops::FilterType;
+    let img = image::load_from_memory(encoded).ok()?;
+    let (iw, ih) = (img.width(), img.height());
+    if iw == 0 || ih == 0 || iw > 4096 || ih > 4096 {
+        return None;
+    }
+    let resized = img.resize_exact(dst_w, dst_h, FilterType::CatmullRom).to_rgba8();
+    let mut bgra = vec![0u8; (dst_w * dst_h * 4) as usize].into_boxed_slice();
+    for (dst, src) in bgra.chunks_exact_mut(4).zip(resized.as_raw().chunks_exact(4)) {
+        let a = src[3] as u16;
+        dst[0] = ((src[2] as u16 * a + 127) / 255) as u8; // B
+        dst[1] = ((src[1] as u16 * a + 127) / 255) as u8; // G
+        dst[2] = ((src[0] as u16 * a + 127) / 255) as u8; // R
+        dst[3] = src[3]; // A
+    }
+    Some(bgra)
 }
 
 #[cfg(test)]

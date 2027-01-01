@@ -1,7 +1,6 @@
 //! Native Windows System Media Transport Controls (SMTC) integration.
 //! - Powers the Windows 10/11 volume/media overlay with track title, artist, album cover, and buttons.
-//! - Automatically feeds free scrobblers like **Pano Scrobbler for Windows** (SMTC -> Last.fm -> AyuGram!),
-//!   Bluetooth headsets, hardware media keys, Rainmeter, and Wallpaper Engine.
+//! - Works with Bluetooth headsets, hardware media keys, Rainmeter, and Wallpaper Engine.
 //! - Zero external crates, zero API keys, ~0 MB extra RAM.
 
 use crate::cover;
@@ -117,7 +116,7 @@ impl SmtcController {
         self.controls = Some(smtc);
     }
 
-    /// Updates SMTC metadata, playback state, and timeline (for overlay & scrobblers).
+    /// Updates SMTC metadata, playback state, and timeline for the Windows media overlay.
     pub fn update(
         &mut self,
         track: Option<&Track>,
@@ -160,8 +159,8 @@ impl SmtcController {
                     st.pending = None;
                 }
             }
-            // Push timeline BEFORE `updater.Update()` so listeners (e.g. Pano Scrobbler) never read
-            // the previous track's duration when `MediaPropertiesChanged` fires!
+            // Push timeline BEFORE `updater.Update()` so listeners never read
+            // the previous track's duration when `MediaPropertiesChanged` fires.
             self.update_timeline(pos_ms, dur_ms);
             if let Ok(updater) = smtc.DisplayUpdater() {
                 // Clear old thumbnail & properties so previous track art never lingers.
@@ -199,7 +198,7 @@ impl SmtcController {
         }
     }
 
-    /// Updates the timeline position/duration shown in Windows 11 media controls and scrobblers.
+    /// Updates the timeline position/duration shown in Windows 11 media controls.
     pub fn update_timeline(&mut self, pos_ms: u64, dur_ms: u64) {
         let Some(smtc) = self.controls.clone() else {
             return;

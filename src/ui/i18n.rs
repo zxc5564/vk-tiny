@@ -19,6 +19,8 @@ pub struct Strings {
     pub ready_hint: &'static str,
     pub shown_word: &'static str,
     pub menu_discord: &'static str,
+    pub menu_listenbrainz: &'static str,
+    pub menu_listenbrainz_token: &'static str,
     pub menu_vk_broadcast: &'static str,
     pub menu_win_accent: &'static str,
     pub menu_marquee: &'static str,
@@ -67,6 +69,16 @@ pub struct Strings {
     pub cookie_dlg_open_vk: &'static str,
     pub cookie_dlg_ok: &'static str,
     pub cookie_dlg_cancel: &'static str,
+    pub lb_dlg_title: &'static str,
+    pub lb_dlg_help_new: &'static str,
+    pub lb_dlg_help_edit: &'static str,
+    pub lb_dlg_open: &'static str,
+    pub lb_dlg_ok: &'static str,
+    pub lb_dlg_remove: &'static str,
+    pub lb_dlg_cancel: &'static str,
+    pub lb_connected: &'static str,
+    pub lb_removed: &'static str,
+    pub lb_invalid_err: &'static str,
 }
 
 const RU: Strings = Strings {
@@ -87,6 +99,8 @@ const RU: Strings = Strings {
     ready_hint: "Готово — клик: играть • ПКМ: в очередь",
     shown_word: "Показано",
     menu_discord: "Discord Rich Presence",
+    menu_listenbrainz: "ListenBrainz",
+    menu_listenbrainz_token: "ListenBrainz: токен...",
     menu_vk_broadcast: "Трансляция в статус VK",
     menu_win_accent: "Цвет темы Windows",
     menu_marquee: "Бегущая строка",
@@ -135,6 +149,16 @@ const RU: Strings = Strings {
     cookie_dlg_open_vk: "Открыть vk.ru",
     cookie_dlg_ok: "Войти",
     cookie_dlg_cancel: "Отмена",
+    lb_dlg_title: "Подключение ListenBrainz",
+    lb_dlg_help_new: "1. Откройте настройки ListenBrainz (кнопка ниже).\n2. Скопируйте User token.\n3. Вставьте токен ниже и нажмите «Сохранить».\n\nТокен хранится локально в зашифрованном виде (Windows DPAPI).",
+    lb_dlg_help_edit: "Токен уже сохранён в зашифрованном виде.\nВставьте новый токен для замены или нажмите «Удалить», чтобы отключить ListenBrainz.",
+    lb_dlg_open: "Открыть настройки",
+    lb_dlg_ok: "Сохранить",
+    lb_dlg_remove: "Удалить",
+    lb_dlg_cancel: "Отмена",
+    lb_connected: "✓ ListenBrainz",
+    lb_removed: "ListenBrainz отключён",
+    lb_invalid_err: "Не удалось проверить токен ListenBrainz",
 };
 
 const EN: Strings = Strings {
@@ -155,6 +179,8 @@ const EN: Strings = Strings {
     ready_hint: "Ready — click: play • right-click: queue",
     shown_word: "Shown",
     menu_discord: "Discord Rich Presence",
+    menu_listenbrainz: "ListenBrainz",
+    menu_listenbrainz_token: "ListenBrainz: token...",
     menu_vk_broadcast: "Broadcast to VK status",
     menu_win_accent: "Windows accent color",
     menu_marquee: "Scrolling title",
@@ -203,6 +229,16 @@ const EN: Strings = Strings {
     cookie_dlg_open_vk: "Open vk.ru",
     cookie_dlg_ok: "Sign in",
     cookie_dlg_cancel: "Cancel",
+    lb_dlg_title: "Connect ListenBrainz",
+    lb_dlg_help_new: "1. Open your ListenBrainz settings (button below).\n2. Copy your User token.\n3. Paste it below and click \"Save\".\n\nThe token is stored locally encrypted with Windows DPAPI.",
+    lb_dlg_help_edit: "A token is already saved (encrypted).\nPaste a new token to replace it, or click \"Remove\" to disconnect ListenBrainz.",
+    lb_dlg_open: "Open settings",
+    lb_dlg_ok: "Save",
+    lb_dlg_remove: "Remove",
+    lb_dlg_cancel: "Cancel",
+    lb_connected: "✓ ListenBrainz",
+    lb_removed: "ListenBrainz disconnected",
+    lb_invalid_err: "Failed to validate ListenBrainz token",
 };
 
 #[inline]
