@@ -340,7 +340,10 @@ impl LinuxApp {
             }
             return;
         }
-        if self.cover_inflight.contains(&key) || self.cover_missing.contains(&key) {
+        if self.cover_inflight.contains(&key)
+            || self.cover_missing.contains(&key)
+            || (!for_player && self.cover_inflight.len() >= 6)
+        {
             return;
         }
         let Some(url_str) = url.filter(|u| u.starts_with("http://") || u.starts_with("https://"))
@@ -378,10 +381,10 @@ impl LinuxApp {
         self.w.btn_shuffle_all.set_label(s.shuffle_all);
         self.w.lbl_search.set_text(s.search_label);
         self.w.edit_q_search.set_placeholder_text(Some(s.queue_cue));
-        self.w.tr_hdr.set_text(if self.cfg.two_line_lists {
-            s.col_title_artist
+        self.w.tr_hdr.set_text(&if self.cfg.two_line_lists {
+            s.col_title_artist.to_string()
         } else {
-            "  #   Исполнитель / Название   Время"
+            format!("  #   {} / {}   {}", s.col_artist, s.col_title, s.col_time)
         });
         self.w.vk_hdr.set_text(s.vk_search_hdr);
         self.refresh_queue_header();
@@ -426,6 +429,7 @@ impl LinuxApp {
                     self.user_library_ids = self.all_tracks.iter().map(|t| (t.owner_id, t.id)).collect();
                 }
                 self.rebuild_filter();
+                self.try_restore_session();
                 self.show_toast(format!("{} ({len})", pl.title));
                 let recently = self
                     .last_playlist_sync
@@ -515,6 +519,9 @@ impl LinuxApp {
                     client.user_agent().to_string(),
                     track.duration,
                 );
+                if let Some(resume) = self.pending_resume_ms.take() {
+                    audio.seek(resume as f64 / 1000.0);
+                }
                 self.audio_track_key = Some((track.owner_id, track.id));
                 self.refresh_play_button();
                 self.sync_integrations(true);
@@ -615,6 +622,7 @@ impl LinuxApp {
             return;
         }
         self.cfg.shuffle = true;
+        self.w.btn_shuffle.add_css_class("vk-btn-accent");
         config::save_config(&self.cfg);
         if let Some(idx) = self.queue.shuffle_all_start(&self.filtered_indices) {
             self.rebuild_queue_filter();
@@ -1091,8 +1099,38 @@ impl LinuxApp {
                             self.cover_cache.clear();
                         }
                         self.cover_cache.insert(key, tex);
-                        replace_model_indices(&self.w.tr_model, self.filtered_indices.len());
-                        self.rebuild_queue_filter();
+                        // Re-bind ONLY the specific matching row(s) instead of splicing the whole 3,000+ list!
+                        for (vrow, &tidx) in self.filtered_indices.iter().enumerate() {
+                            if self
+                                .all_tracks
+                                .get(tidx)
+                                .is_some_and(|t| (t.owner_id, t.id) == key)
+                            {
+                                let s = vrow.to_string();
+                                self.w.tr_model.splice(vrow as u32, 1, &[s.as_str()]);
+                            }
+                        }
+                        let q_len = self
+                            .queue_filter_rows
+                            .as_ref()
+                            .map_or_else(|| self.queue.display_len(), |v| v.len());
+                        for vrow in 0..q_len {
+                            let actual = self
+                                .queue_filter_rows
+                                .as_ref()
+                                .and_then(|v| v.get(vrow).copied())
+                                .unwrap_or(vrow);
+                            if let Some((tidx, _)) = self.queue.display_item_at(actual) {
+                                if self
+                                    .all_tracks
+                                    .get(tidx)
+                                    .is_some_and(|t| (t.owner_id, t.id) == key)
+                                {
+                                    let s = vrow.to_string();
+                                    self.w.q_model.splice(vrow as u32, 1, &[s.as_str()]);
+                                }
+                            }
+                        }
                     }
                 } else {
                     self.cover_missing.insert(key);
@@ -1261,6 +1299,15 @@ impl LinuxApp {
                 self.cfg.window_width = ww;
                 self.cfg.window_height = wh;
             }
+            let pl_pos = self.w.paned_main.position();
+            if pl_pos >= 100 && pl_pos <= 400 {
+                self.cfg.playlist_width = pl_pos;
+            }
+            let mid_w = self.w.paned_mid.width();
+            let mid_pos = self.w.paned_mid.position();
+            if mid_w > mid_pos + 100 {
+                self.cfg.queue_width = (mid_w - mid_pos).clamp(110, 500);
+            }
         }
         config::save_config(&self.cfg);
         if let Some(pl) = self.playlists.get(self.active_playlist_idx) {
@@ -1422,11 +1469,12 @@ fn build_ui(app: &Application) {
 
     // Tracks pane
     let tr_col = GtkBox::new(Orientation::Vertical, 4);
-    let tr_hdr = Label::new(Some(if cfg.two_line_lists {
-        s.col_title_artist
+    let tr_hdr_text = if cfg.two_line_lists {
+        s.col_title_artist.to_string()
     } else {
-        "  #   Исполнитель / Название   Время"
-    }));
+        format!("  #   {} / {}   {}", s.col_artist, s.col_title, s.col_time)
+    };
+    let tr_hdr = Label::new(Some(&tr_hdr_text));
     tr_hdr.set_xalign(0.0);
     tr_hdr.add_css_class("vk-header");
     let tr_model = StringList::new(&[]);
@@ -2170,6 +2218,7 @@ fn build_ui(app: &Application) {
         g.connect_pressed(move |_, _, x, y| {
             let pop = Popover::new();
             pop.set_parent(&hdr_cl);
+            pop.connect_closed(|p| p.unparent());
             pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             let bx = GtkBox::new(Orientation::Vertical, 2);
             let (en, sn, stime) = {
@@ -2215,6 +2264,7 @@ fn build_ui(app: &Application) {
         g.connect_pressed(move |_, _, x, y| {
             let pop = Popover::new();
             pop.set_parent(&bar_cl);
+            pop.connect_closed(|p| p.unparent());
             pop.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
             let bx = GtkBox::new(Orientation::Vertical, 2);
             let (en, has_tr) = {
@@ -2306,6 +2356,8 @@ fn build_ui(app: &Application) {
                     .rebuild_auto(&app.filtered_indices, app.cfg.shuffle, Some(cur));
                 app.rebuild_queue_filter();
             }
+            let pl = b.is_playing();
+            b.sync_integrations(pl);
         });
     }
     {
@@ -2319,6 +2371,8 @@ fn build_ui(app: &Application) {
             } else {
                 btn.remove_css_class("vk-btn-accent");
             }
+            let pl = b.is_playing();
+            b.sync_integrations(pl);
         });
     }
     {
@@ -2417,6 +2471,7 @@ fn build_ui(app: &Application) {
         btn_settings.connect_clicked(move |_| {
             let pop = Popover::new();
             pop.set_parent(&btn_cl);
+            pop.connect_closed(|p| p.unparent());
             let bx = GtkBox::new(Orientation::Vertical, 2);
             let (en, drpc, lb_on, lb_tok, vkb, two, cov, rem) = {
                 let b = st.borrow();
