@@ -5,6 +5,7 @@ mod audio_watch;
 mod eq_dialog;
 mod i18n;
 mod layout;
+mod lyrics_view;
 mod qr_dialog;
 mod smtc;
 mod taskbar;
@@ -27,8 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use theme::{
-    AccentPalette, RowPill, CLR_BG, CLR_EDIT_BG, CLR_HDR_BG, CLR_MANUAL_Q_TXT, CLR_MUTED,
-    CLR_PANEL, CLR_TEXT,
+    AccentPalette, RowPill, CLR_BG, CLR_BTN_BG, CLR_BTN_BORDER, CLR_EDIT_BG, CLR_HDR_BG,
+    CLR_MANUAL_Q_TXT, CLR_MUTED, CLR_PANEL, CLR_TEXT,
 };
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -85,7 +86,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_HIDE, SW_RESTORE, SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_TOPALIGN, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
     WM_CTLCOLORSTATIC, WM_DESTROY, WM_DRAWITEM, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NOTIFY, WM_QUIT,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVE, WM_NOTIFY, WM_QUIT,
     WM_RBUTTONUP, WM_SETFONT, WM_SIZE, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WNDPROC, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     WS_VSCROLL,
@@ -103,6 +104,7 @@ const WM_APP_AUDIO_CHANGED: u32 = WM_APP + 5;
 const WM_APP_REPAINT_LISTS: u32 = WM_APP + 6;
 const WM_APP_LB_VALIDATED: u32 = WM_APP + 7;
 const WM_APP_SHOW_INSTANCE: u32 = WM_APP + 8;
+const WM_APP_LYRICS_SYNC: u32 = WM_APP + 9;
 const TIMER_UI_TICK: usize = 1;
 const TIMER_WAKE_RETRY: usize = 2;
 
@@ -141,6 +143,7 @@ pub(super) const ID_BTN_REPEAT: usize = 120;
 pub(super) const ID_BTN_LIB_ACTION: usize = 121;
 pub(super) const ID_BTN_EQ: usize = 128;
 pub(super) const ID_BTN_MY_MUSIC: usize = 129;
+pub(super) const ID_BTN_LYRICS: usize = 130;
 const ID_SLIDER_VOL: usize = 122;
 const ID_COVER: usize = 123;
 const ID_LV_VK_SEARCH: usize = 124;
@@ -338,6 +341,8 @@ pub(super) struct Controls {
     pub btn_repeat: HWND,
     pub btn_lib_action: HWND,
     pub btn_eq: HWND,
+    pub btn_lyrics: HWND,
+    pub lyrics_panel: HWND,
     pub slider_vol: HWND,
 }
 
@@ -479,6 +484,7 @@ pub(super) struct AppState {
     last_tray_show: Option<std::time::Instant>,
     thumb_sched: thumbs::ThumbScheduler,
     last_thumb_sig: u64,
+    pub lyrics_open: bool,
     ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
 }
 
@@ -600,15 +606,19 @@ pub(super) fn get_text(hwnd: HWND) -> String {
 }
 
 pub(super) fn relayout_now() {
-    let plan = APP.with(|a| {
+    let out = APP.with(|a| {
         a.try_borrow().ok().and_then(|b| {
             let app = b.as_ref()?;
             let search_active = !get_text(app.ctrl.edit_search).trim().is_empty();
-            Some(layout::compute(&app.ctrl, &app.cfg, search_active))
+            Some((
+                app.ctrl.hwnd,
+                layout::compute(&app.ctrl, &app.cfg, search_active, app.lyrics_open),
+            ))
         })
     });
-    if let Some(p) = plan {
+    if let Some((main_hwnd, p)) = out {
         layout::apply(&p);
+        lyrics_view::sync_mode(main_hwnd, p.wide_mode, p.lyrics_open);
     }
 }
 
@@ -1080,6 +1090,7 @@ pub fn run_main_player() {
     }
 
     let init_en = cfg.english;
+    lyrics_view::init_config(cfg.lyrics_source, cfg.english);
     let mut state = Box::new(AppState {
         ctrl,
         tray_icon,
@@ -1148,6 +1159,7 @@ pub fn run_main_player() {
         last_tray_show: None,
         thumb_sched: thumbs::ThumbScheduler::new(),
         last_thumb_sig: 0,
+        lyrics_open: false,
         ui_queue,
     });
 
@@ -1234,9 +1246,11 @@ pub fn run_main_player() {
 
     // Release AppState (and ITaskbarList3) BEFORE tearing down COM, window classes, and GDI handles!
     eq_dialog::destroy();
+    lyrics_view::destroy();
     APP.with(|a| *a.borrow_mut() = None);
     unsafe {
         eq_dialog::unregister_class(hinst);
+        lyrics_view::unregister_class(hinst);
         for cls in [
             class_name,
             w!("VkMusicLiteSlider"),
@@ -1422,6 +1436,8 @@ fn create_controls(
         let btn_repeat = make(w!("BUTTON"), "", btn_style, ID_BTN_REPEAT, false);
         let btn_lib_action = make(w!("BUTTON"), "", btn_style, ID_BTN_LIB_ACTION, false);
         let btn_eq = make(w!("BUTTON"), "", btn_style, ID_BTN_EQ, false);
+        let btn_lyrics = make(w!("BUTTON"), "", btn_style, ID_BTN_LYRICS, false);
+        let lyrics_panel = lyrics_view::create_inline_panel(parent, hinst);
         let slider_vol = make(w!("VkMusicLiteSlider"), "", 0, ID_SLIDER_VOL, false);
 
         let _ = SetWindowTheme(edit_search, w!("DarkMode_Explorer"), None);
@@ -1460,6 +1476,8 @@ fn create_controls(
             btn_repeat,
             btn_lib_action,
             btn_eq,
+            btn_lyrics,
+            lyrics_panel,
             slider_vol,
         }
     }
@@ -1613,6 +1631,32 @@ impl AppState {
         self.user_library_ids.contains(&(t.owner_id, t.id))
     }
 
+    pub(super) fn set_lyrics_open(&mut self, open: bool) {
+        if self.lyrics_open == open {
+            return;
+        }
+        self.lyrics_open = open;
+        unsafe {
+            let _ = InvalidateRect(Some(self.ctrl.btn_lyrics), None, false);
+            let _ = PostMessageW(Some(self.ctrl.hwnd), WM_APP_RELAYOUT, WPARAM(0), LPARAM(0));
+        }
+    }
+
+    pub(super) fn toggle_lyrics(&mut self) {
+        self.set_lyrics_open(!self.lyrics_open);
+    }
+
+    fn post_lyrics_sync(&self, track_changed: bool) {
+        unsafe {
+            let _ = PostMessageW(
+                Some(self.ctrl.hwnd),
+                WM_APP_LYRICS_SYNC,
+                WPARAM(usize::from(track_changed)),
+                LPARAM(0),
+            );
+        }
+    }
+
     fn apply_accent_color(&self, accent: Option<u32>) {
         let pal = theme::accent_from_color(accent);
         THEME.with(|th| {
@@ -1630,6 +1674,7 @@ impl AppState {
                 self.ctrl.btn_shuffle,
                 self.ctrl.btn_repeat,
                 self.ctrl.btn_eq,
+                self.ctrl.btn_lyrics,
                 self.ctrl.btn_my_music,
                 self.ctrl.lv_playlists,
                 self.ctrl.listview,
@@ -1640,6 +1685,7 @@ impl AppState {
             }
         }
         eq_dialog::notify_changed();
+        lyrics_view::notify_theme_or_lang(self.cfg.english);
     }
 
     fn on_audio_device_switched(&mut self, new_id: String, new_name: String) {
@@ -1963,6 +2009,7 @@ impl AppState {
             .update_playing(self.ctrl.hwnd, false, self.cfg.english);
         self.sync_integrations(false);
         self.refresh_playing_highlight();
+        self.post_lyrics_sync(true);
         unsafe {
             let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
         }
@@ -2342,6 +2389,7 @@ impl AppState {
         self.update_tray_tip(&format!("VK Tiny: {display}"));
         self.set_cover_bitmap(0, 0);
         self.refresh_playing_highlight();
+        self.post_lyrics_sync(true);
 
         if let Some(ref cover_url) = track.cover_url {
             self.spawn_shared_player_cover_fetch(
@@ -2366,6 +2414,7 @@ impl AppState {
                 self.taskbar
                     .update_playing(self.ctrl.hwnd, true, self.cfg.english);
                 self.sync_integrations(true);
+                self.post_lyrics_sync(false);
                 unsafe {
                     let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
                 }
@@ -2530,6 +2579,7 @@ impl AppState {
         self.sync_queue_list_count();
         self.scroll_queue_to_current();
         self.refresh_playing_highlight();
+        self.post_lyrics_sync(true);
 
         // Start fetching/loading the shared 48x48 cover asynchronously AFTER kicking off playback
         if let Some(ref cover_url) = track.cover_url {
@@ -2573,6 +2623,7 @@ impl AppState {
                 self.taskbar
                     .update_playing(self.ctrl.hwnd, true, self.cfg.english);
                 self.sync_integrations(true);
+                self.post_lyrics_sync(false);
                 unsafe {
                     let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
                 }
@@ -2708,6 +2759,7 @@ impl AppState {
             .update_playing(self.ctrl.hwnd, now_playing, self.cfg.english);
         self.sync_integrations(now_playing);
         self.sync_timer();
+        self.post_lyrics_sync(false);
         unsafe {
             let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
             let _ = InvalidateRect(Some(self.ctrl.listview), None, false);
@@ -2730,6 +2782,7 @@ impl AppState {
                 .update_playing(self.ctrl.hwnd, false, self.cfg.english);
             self.sync_integrations(false);
             self.refresh_playing_highlight();
+            self.post_lyrics_sync(false);
             unsafe {
                 let _ = InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
             }
@@ -2775,6 +2828,7 @@ impl AppState {
         if commit {
             audio.seek(target_ms as f64 / 1000.0);
             self.smtc.update_timeline(target_ms, dur_ms);
+            self.post_lyrics_sync(false);
             let playing = audio.state.is_playing.load(Ordering::Relaxed)
                 && !audio.state.is_paused.load(Ordering::Relaxed);
             if self.cfg.discord_rpc && playing {
@@ -3258,6 +3312,7 @@ impl AppState {
                                     self.cfg.english,
                                 );
                                 self.sync_integrations(true);
+                                self.post_lyrics_sync(false);
                                 unsafe {
                                     let _ =
                                         InvalidateRect(Some(self.ctrl.btn_play_pause), None, false);
@@ -3837,6 +3892,7 @@ impl AppState {
         unsafe {
             let _ = InvalidateRect(Some(self.ctrl.btn_my_music), None, false);
         }
+        lyrics_view::notify_theme_or_lang(self.cfg.english);
     }
 
     /// Fetches or reads compressed cover bytes from disk cache ONCE, decoding directly into
@@ -4280,6 +4336,7 @@ impl AppState {
                 self.ctrl.btn_repeat,
                 self.ctrl.btn_lib_action,
                 self.ctrl.btn_eq,
+                self.ctrl.btn_lyrics,
             ] {
                 SendMessageW(h, WM_SETFONT, Some(WPARAM(new_normal.0 as usize)), Some(LPARAM(0)));
             }
@@ -4342,6 +4399,7 @@ impl AppState {
             let _ = InvalidateRect(Some(self.ctrl.lv_playlists), None, true);
         }
         // Re-decode covers at exact 1:1 physical size for the new monitor DPI from local `.img` cache.
+        lyrics_view::notify_theme_or_lang(self.cfg.english);
         self.thumb_sched.cancel_all();
         thumbs::clear_ram_cache();
         self.last_thumb_sig = 0;
@@ -4721,6 +4779,10 @@ unsafe extern "system" fn main_wnd_proc(
             });
             LRESULT(0)
         }
+        WM_MOVE => {
+            lyrics_view::notify_monitor_changed();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as u32;
             set_current_dpi(new_dpi);
@@ -4739,7 +4801,7 @@ unsafe extern "system" fn main_wnd_proc(
                 suggested.left,
                 suggested.top,
                 (suggested.right - suggested.left).max(dpi_scale(260, new_dpi)),
-                (suggested.bottom - suggested.top).max(dpi_scale(152, new_dpi)),
+                (suggested.bottom - suggested.top).max(dpi_scale(117, new_dpi)),
                 SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
             );
             let _ = InvalidateRect(Some(hwnd), None, true);
@@ -4752,7 +4814,7 @@ unsafe extern "system" fn main_wnd_proc(
                 left: 0,
                 top: 0,
                 right: dpi_scale(244, dpi),
-                bottom: dpi_scale(113, dpi),
+                bottom: dpi_scale(78, dpi),
             };
             let ok = AdjustWindowRectExForDpi(
                 &mut rc,
@@ -4763,10 +4825,10 @@ unsafe extern "system" fn main_wnd_proc(
             ) != 0;
             if ok {
                 mmi.ptMinTrackSize.x = (rc.right - rc.left).max(dpi_scale(260, dpi));
-                mmi.ptMinTrackSize.y = (rc.bottom - rc.top).max(dpi_scale(152, dpi));
+                mmi.ptMinTrackSize.y = (rc.bottom - rc.top).max(dpi_scale(117, dpi));
             } else {
                 mmi.ptMinTrackSize.x = dpi_scale(260, dpi);
-                mmi.ptMinTrackSize.y = dpi_scale(152, dpi);
+                mmi.ptMinTrackSize.y = dpi_scale(117, dpi);
             }
             LRESULT(0)
         }
@@ -4865,6 +4927,18 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_APP_RELAYOUT => {
             relayout_now();
+            LRESULT(0)
+        }
+        WM_APP_LYRICS_SYNC => {
+            if wparam.0 != 0 {
+                lyrics_view::notify_track_changed();
+            } else {
+                lyrics_view::notify_playback_state();
+            }
+            LRESULT(0)
+        }
+        x if x == lyrics_view::WM_LYRICS_DONE => {
+            lyrics_view::handle_fetch_done(lparam);
             LRESULT(0)
         }
         WM_APP_SCROLL_QUEUE => {
@@ -5620,6 +5694,7 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
             });
             config::clear_session();
             cache::clear_all();
+            lyrics_view::notify_track_changed();
             // Clear search boxes AFTER dropping `APP` borrow so synchronous `EN_CHANGE` never re-enters!
             if let Some((e1, e2)) = edits_to_clear {
                 set_text(e1, "");
@@ -5821,6 +5896,17 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
             }
         }),
         ID_BTN_EQ => eq_dialog::open(hwnd),
+        ID_BTN_LYRICS => {
+            APP.with(|a| {
+                if let Ok(mut b) = a.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.lyrics_open = !app.lyrics_open;
+                        let _ = InvalidateRect(Some(app.ctrl.btn_lyrics), None, false);
+                    }
+                }
+            });
+            relayout_now();
+        }
         ID_BTN_MY_MUSIC => APP.with(|a| {
             if let Ok(mut b) = a.try_borrow_mut() {
                 if let Some(app) = b.as_mut() {

@@ -12,6 +12,7 @@ mod http;
 #[path = "ui/i18n.rs"]
 mod i18n;
 mod listenbrainz;
+mod lyrics;
 mod queue;
 #[cfg(windows)]
 mod ui;

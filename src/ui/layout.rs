@@ -37,6 +37,8 @@ pub struct LayoutPlan {
     btn_shuffle_all: HWND,
     shuffle_all_compact: bool,
     english: bool,
+    pub wide_mode: bool,
+    pub lyrics_open: bool,
 }
 
 thread_local! {
@@ -130,7 +132,7 @@ fn measure_ram_label_w(hwnd: HWND, max_w: i32) -> i32 {
 }
 
 /// Pure geometry computation — never invokes Win32 move/redraw while `APP` is borrowed.
-pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutPlan {
+pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool, lyrics_open: bool) -> LayoutPlan {
     let dpi = super::current_dpi();
     let sc = |px: i32| super::dpi_scale(px, dpi);
     let mut rc = RECT::default();
@@ -138,7 +140,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         let _ = GetClientRect(ctrl.hwnd, &mut rc);
     }
     let w = (rc.right - rc.left).max(sc(240));
-    let h = (rc.bottom - rc.top).max(sc(96));
+    let h = (rc.bottom - rc.top).max(sc(72));
     let pad = sc(8);
     let cover_sz = sc(48);
     let vscroll = super::vscroll_w(dpi);
@@ -168,11 +170,11 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
 
     let time_w = measure_time_label_w(ctrl.lbl_time);
 
-    // Ultra-mini mode (no 48x48 cover, 1-line title, extra room for Queue):
-    //   - Two-line lists: switch whenever fewer than 2 full 40px tracks fit in the normal layout (h < 234).
-    //     Below 234px, hiding the cover frees enough space for up to 3 full two-line tracks!
+    // Ultra-mini modes:
+    //   - Two-line lists: switch whenever fewer than 2 full 44px tracks fit in the normal layout (h < 234).
     //   - One-line lists: switch whenever fewer than 2 full 23px tracks fit (h < 196).
-    //   - h < 130:        compact player WITH 48x48 cover + stacked Title/Artist, NO queue.
+    //   - sc(98) <= h < sc(130): compact player WITH 48x48 cover + stacked Title/Artist, NO queue.
+    //   - h < sc(98):            ultra-slim strip WITHOUT cover, 1-line Title — Artist, NO queue.
     let mini_h_threshold = sc(if cfg.two_line_lists { 234 } else { 196 });
     if h < mini_h_threshold {
         for ctl in [
@@ -195,10 +197,120 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             ctrl.edit_queue_search,
             ctrl.btn_clear_queue_search,
             ctrl.lbl_ram_status,
-            ctrl.btn_lib_action,
-            ctrl.btn_eq,
+            ctrl.lyrics_panel,
         ] {
             put(ctl, 0, 0, 4, 4, false);
+        }
+
+        let layout_mini_controls = |put: &mut dyn FnMut(HWND, i32, i32, i32, i32, bool), y: i32, compact: bool| {
+            let bh = sc(28);
+            let gap = sc(if compact { 5 } else { 6 });
+            let prev_w = sc(if compact { 34 } else { 36 });
+            let play_w = sc(if compact { 42 } else { 44 });
+            let eq_w = sc(if compact { 30 } else { 32 });
+            let lib_w = sc(if compact { 30 } else { 32 });
+            let mut cx = pad;
+            put(ctrl.btn_prev, cx, y, prev_w, bh, true);
+            cx += prev_w + gap;
+            put(ctrl.btn_play_pause, cx, y, play_w, bh, true);
+            cx += play_w + gap;
+            put(ctrl.btn_next, cx, y, prev_w, bh, true);
+            cx += prev_w + gap + if compact { 0 } else { sc(6) };
+
+            if cx + prev_w + gap + prev_w <= w - pad {
+                put(ctrl.btn_shuffle, cx, y, prev_w, bh, true);
+                cx += prev_w + gap;
+                put(ctrl.btn_repeat, cx, y, prev_w, bh, true);
+                cx += prev_w + gap;
+            } else {
+                put(ctrl.btn_shuffle, 0, 0, 4, 4, false);
+                put(ctrl.btn_repeat, 0, 0, 4, 4, false);
+            }
+
+            if cx + eq_w <= w - pad {
+                put(ctrl.btn_eq, cx, y, eq_w, bh, true);
+                cx += eq_w + gap;
+            } else {
+                put(ctrl.btn_eq, 0, 0, 4, 4, false);
+            }
+
+            if cx + eq_w <= w - pad {
+                put(ctrl.btn_lyrics, cx, y, eq_w, bh, true);
+                cx += eq_w + gap;
+            } else {
+                put(ctrl.btn_lyrics, 0, 0, 4, 4, false);
+            }
+
+            let vol_avail = w - pad - cx - sc(4);
+            let min_vol = sc(if compact { 64 } else { 60 });
+            if vol_avail >= min_vol {
+                let vol_w = vol_avail.min(sc(if compact { 110 } else { 138 }));
+                let vol_x = w - pad - vol_w;
+                put(ctrl.slider_vol, vol_x, y + sc(3), vol_w, sc(22), true);
+                let lib_gap = sc(8);
+                if vol_x - lib_gap - lib_w >= cx + sc(4) {
+                    put(ctrl.btn_lib_action, vol_x - lib_gap - lib_w, y, lib_w, bh, true);
+                } else {
+                    put(ctrl.btn_lib_action, 0, 0, 4, 4, false);
+                }
+            } else {
+                put(ctrl.slider_vol, 0, 0, 4, 4, false);
+                if cx + lib_w <= w - pad {
+                    put(ctrl.btn_lib_action, w - pad - lib_w, y, lib_w, bh, true);
+                } else {
+                    put(ctrl.btn_lib_action, 0, 0, 4, 4, false);
+                }
+            }
+        };
+
+        if h < sc(98) {
+            // Ultra-slim strip: NO cover, single-line Artist — Title, seekbar + time, controls.
+            put(ctrl.cover_ctrl, 0, 0, 4, 4, false);
+            put(ctrl.lv_queue, 0, 0, 4, 4, false);
+
+            let py = ((h - sc(72)) / 2).max(sc(2));
+            put(ctrl.lbl_now_playing, pad, py, (w - pad * 2).max(sc(80)), sc(20), true);
+
+            let sy = py + sc(22);
+            put(
+                ctrl.slider_seek,
+                pad,
+                sy,
+                (w - pad * 2 - time_w - sc(2)).max(sc(70)),
+                sc(18),
+                true,
+            );
+            put(ctrl.lbl_time, w - pad - time_w, sy, time_w, sc(18), true);
+
+            let cy = py + sc(44);
+            layout_mini_controls(&mut put, cy, false);
+
+            return LayoutPlan {
+                entries,
+                repaint_labels,
+                search_box_rc: None,
+                q_search_box_rc: None,
+                q_hdr_div_rc: None,
+                player_div_rc: None,
+                main_hwnd: ctrl.hwnd,
+                pl_col_w: None,
+                q_col_w: None,
+                tr_cols: None,
+                col_num_auto: cfg.two_line_lists || cfg.col_num_custom <= 0,
+                vk_cols: None,
+                lv_playlists: ctrl.lv_playlists,
+                lv_tracks: ctrl.listview,
+                lv_vk_search: ctrl.lv_vk_search,
+                lv_queue: ctrl.lv_queue,
+                hdr_tracks: ctrl.hdr_tracks,
+                cover_ctrl: ctrl.cover_ctrl,
+                cover_sz,
+                btn_shuffle_all: ctrl.btn_shuffle_all,
+                shuffle_all_compact: false,
+                english: cfg.english,
+                wide_mode: false,
+                lyrics_open,
+            };
         }
 
         if h < sc(130) {
@@ -236,33 +348,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             put(ctrl.lbl_time, w - pad - time_w, sy + sc(1), time_w, sc(18), true);
 
             let cy = py + cover_sz + sc(23);
-            let bh = sc(28);
-            let gap = sc(6);
-            let mut cx = pad;
-            put(ctrl.btn_prev, cx, cy, sc(36), bh, true);
-            cx += sc(36) + gap;
-            put(ctrl.btn_play_pause, cx, cy, sc(44), bh, true);
-            cx += sc(44) + gap;
-            put(ctrl.btn_next, cx, cy, sc(36), bh, true);
-            cx += sc(36) + gap + sc(6);
-
-            if cx + sc(36) + gap + sc(36) <= w - pad {
-                put(ctrl.btn_shuffle, cx, cy, sc(36), bh, true);
-                cx += sc(36) + gap;
-                put(ctrl.btn_repeat, cx, cy, sc(36), bh, true);
-                cx += sc(36) + gap;
-            } else {
-                put(ctrl.btn_shuffle, 0, 0, 4, 4, false);
-                put(ctrl.btn_repeat, 0, 0, 4, 4, false);
-            }
-
-            let vol_avail = w - pad - cx - sc(4);
-            if vol_avail >= sc(60) {
-                let vol_w = vol_avail.min(sc(138));
-                put(ctrl.slider_vol, w - pad - vol_w, cy + sc(3), vol_w, sc(22), true);
-            } else {
-                put(ctrl.slider_vol, 0, 0, 4, 4, false);
-            }
+            layout_mini_controls(&mut put, cy, false);
 
             return LayoutPlan {
                 entries,
@@ -287,6 +373,8 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
                 btn_shuffle_all: ctrl.btn_shuffle_all,
                 shuffle_all_compact: false,
                 english: cfg.english,
+                wide_mode: false,
+                lyrics_open,
             };
         }
 
@@ -308,32 +396,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
 
         let y3 = y2 + sc(26);
         let bh = sc(28);
-        let gap = sc(5);
-        let mut cx = pad;
-        put(ctrl.btn_prev, cx, y3, sc(34), bh, true);
-        cx += sc(34) + gap;
-        put(ctrl.btn_play_pause, cx, y3, sc(42), bh, true);
-        cx += sc(42) + gap;
-        put(ctrl.btn_next, cx, y3, sc(34), bh, true);
-        cx += sc(34) + gap;
-
-        if w >= sc(295) {
-            put(ctrl.btn_shuffle, cx, y3, sc(34), bh, true);
-            cx += sc(34) + gap;
-            put(ctrl.btn_repeat, cx, y3, sc(34), bh, true);
-            cx += sc(34) + gap;
-        } else {
-            put(ctrl.btn_shuffle, 0, 0, 4, 4, false);
-            put(ctrl.btn_repeat, 0, 0, 4, 4, false);
-        }
-
-        let vol_avail = w - pad - cx - sc(4);
-        if vol_avail >= sc(64) {
-            let vol_w = vol_avail.min(sc(110));
-            put(ctrl.slider_vol, w - pad - vol_w, y3 + sc(3), vol_w, sc(22), true);
-        } else {
-            put(ctrl.slider_vol, 0, 0, 4, 4, false);
-        }
+        layout_mini_controls(&mut put, y3, true);
 
         let q_y = y3 + bh + sc(6);
         let q_h = h - q_y - sc(6);
@@ -368,6 +431,8 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             btn_shuffle_all: ctrl.btn_shuffle_all,
             shuffle_all_compact: false,
             english: cfg.english,
+            wide_mode: false,
+            lyrics_open,
         };
     }
 
@@ -497,31 +562,14 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         let mut tracks_x = pad;
         let tracks_right;
 
-        if show_pl {
-            let pl_w = sc(cfg.playlist_width).clamp(sc(100), (w - sc(440)).max(sc(110)));
-            let pl_list_w = (pl_w - sc(6)).max(sc(80));
-            let my_music_h = sc(40);
-            let my_music_gap = sc(4);
-            put(ctrl.btn_my_music, pad, hdr_y, pl_list_w, my_music_h, true);
-            put(
-                ctrl.lv_playlists,
-                pad,
-                hdr_y + my_music_h + my_music_gap,
-                pl_list_w,
-                (mid_h + hdr_h - my_music_h - my_music_gap).max(sc(40)),
-                true,
-            );
-            put(ctrl.splitter_left, pad + pl_w - 1, hdr_y, split_w, v_div_h, true);
-            pl_col_w = Some(pl_list_w.max(sc(70)));
-            tracks_x = pad + pl_w + 1;
+        let pl_w_calc = if show_pl {
+            sc(cfg.playlist_width).clamp(sc(100), (w - sc(440)).max(sc(110)))
         } else {
-            put(ctrl.btn_my_music, 0, 0, 4, 4, false);
-            put(ctrl.lv_playlists, 0, 0, 4, 4, false);
-            put(ctrl.splitter_left, 0, 0, 4, 4, false);
-        }
-
+            0
+        };
+        let tracks_x_if_pl = if show_pl { pad + pl_w_calc + 1 } else { pad };
         let min_tracks = sc(if show_pl { 220 } else { 190 });
-        let max_q = (w - pad - tracks_x - min_tracks - sc(10)).max(sc(110));
+        let max_q = (w - pad - tracks_x_if_pl - min_tracks - sc(10)).max(sc(110));
         let q_w = sc(cfg.queue_width).clamp(sc(110), max_q);
         let q_x = w - pad - q_w;
         put(ctrl.splitter_right, q_x - sc(5), hdr_y, split_w, v_div_h, true);
@@ -574,64 +622,104 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         q_col_w = Some((q_w - vscroll - 2).max(sc(70)));
         tracks_right = q_x - sc(9);
 
-        let tracks_w = (tracks_right - tracks_x).max(sc(160));
-        put(ctrl.hdr_tracks, tracks_x, hdr_y, tracks_w, hdr_h, true);
-
-        let inner_w = (tracks_w - vscroll).max(sc(120));
-        let row_count = unsafe { SendMessageW(ctrl.listview, 0x1004 /* LVM_GETITEMCOUNT */, None, None).0.max(0) };
-        let top_idx = unsafe { SendMessageW(ctrl.listview, 0x1027 /* LVM_GETTOPINDEX */, None, None).0.max(0) };
-        let page = unsafe { SendMessageW(ctrl.listview, 0x1028 /* LVM_GETCOUNTPERPAGE */, None, None).0.max(1) };
-        let max_vis_num = (top_idx + page).min(row_count);
-        let auto_num_w = sc(if max_vis_num >= 1000 { 42 } else { 30 });
-        let col_num = if cfg.show_col_num {
-            let want = if !cfg.two_line_lists && cfg.col_num_custom > 0 {
-                sc(cfg.col_num_custom)
-            } else {
-                auto_num_w
-            };
-            want.clamp(sc(24), (inner_w / 4).max(sc(24)))
-        } else {
-            0
-        };
-        let col_time = if cfg.show_col_time {
-            let want = if !cfg.two_line_lists && cfg.col_time_custom > 0 {
-                sc(cfg.col_time_custom)
-            } else {
-                sc(38)
-            };
-            want.clamp(sc(24), (inner_w / 3).max(sc(24)))
-        } else {
-            0
-        };
-        let rem = (inner_w - col_num - col_time).max(sc(40));
-        let min_each = (rem / 2).min(sc(56));
-        let col_artist = sc(cfg.col_artist_w).clamp(min_each, (rem - min_each).max(min_each));
-        let col_title = (rem - col_artist).max(0);
-        let cols = [col_num, col_artist, col_title, col_time];
-        tr_cols = Some(cols);
-
-        if search_active && mid_h >= sc(120) {
-            let vk_hdr_h = sc(20);
-            let local_h = (mid_h - vk_hdr_h) / 2;
-            let vk_hdr_y = mid_y + local_h + 2;
-            let vk_y = vk_hdr_y + vk_hdr_h;
-            let vk_h = (mid_y + mid_h - vk_y).max(sc(30));
-
-            put(ctrl.listview, tracks_x, mid_y, tracks_w, local_h, true);
-            put(
+        if lyrics_open {
+            // Wide Lyrics mode replaces EVERYTHING left of Queue (playlists + tracks + VK search).
+            for ctl in [
+                ctrl.btn_my_music,
+                ctrl.lv_playlists,
+                ctrl.splitter_left,
+                ctrl.hdr_tracks,
+                ctrl.listview,
                 ctrl.lbl_vk_hdr,
-                tracks_x + 2,
-                vk_hdr_y,
-                tracks_w - 4,
-                vk_hdr_h - 2,
-                true,
-            );
-            put(ctrl.lv_vk_search, tracks_x, vk_y, tracks_w, vk_h, true);
-            vk_cols = Some(cols);
+                ctrl.lv_vk_search,
+            ] {
+                put(ctl, 0, 0, 4, 4, false);
+            }
+            let lyr_w = (tracks_right - pad).max(sc(160));
+            put(ctrl.lyrics_panel, pad, hdr_y, lyr_w, v_div_h, true);
         } else {
-            put(ctrl.listview, tracks_x, mid_y, tracks_w, mid_h, true);
-            put(ctrl.lbl_vk_hdr, 0, 0, 4, 4, false);
-            put(ctrl.lv_vk_search, 0, 0, 4, 4, false);
+            put(ctrl.lyrics_panel, 0, 0, 4, 4, false);
+            if show_pl {
+                let pl_list_w = (pl_w_calc - sc(6)).max(sc(80));
+                let my_music_h = sc(40);
+                let my_music_gap = sc(4);
+                put(ctrl.btn_my_music, pad, hdr_y, pl_list_w, my_music_h, true);
+                put(
+                    ctrl.lv_playlists,
+                    pad,
+                    hdr_y + my_music_h + my_music_gap,
+                    pl_list_w,
+                    (mid_h + hdr_h - my_music_h - my_music_gap).max(sc(40)),
+                    true,
+                );
+                put(ctrl.splitter_left, pad + pl_w_calc - 1, hdr_y, split_w, v_div_h, true);
+                pl_col_w = Some(pl_list_w.max(sc(70)));
+                tracks_x = tracks_x_if_pl;
+            } else {
+                put(ctrl.btn_my_music, 0, 0, 4, 4, false);
+                put(ctrl.lv_playlists, 0, 0, 4, 4, false);
+                put(ctrl.splitter_left, 0, 0, 4, 4, false);
+            }
+
+            let tracks_w = (tracks_right - tracks_x).max(sc(160));
+            put(ctrl.hdr_tracks, tracks_x, hdr_y, tracks_w, hdr_h, true);
+
+            let inner_w = (tracks_w - vscroll).max(sc(120));
+            let row_count = unsafe { SendMessageW(ctrl.listview, 0x1004 /* LVM_GETITEMCOUNT */, None, None).0.max(0) };
+            let top_idx = unsafe { SendMessageW(ctrl.listview, 0x1027 /* LVM_GETTOPINDEX */, None, None).0.max(0) };
+            let page = unsafe { SendMessageW(ctrl.listview, 0x1028 /* LVM_GETCOUNTPERPAGE */, None, None).0.max(1) };
+            let max_vis_num = (top_idx + page).min(row_count);
+            let auto_num_w = sc(if max_vis_num >= 1000 { 42 } else { 30 });
+            let col_num = if cfg.show_col_num {
+                let want = if !cfg.two_line_lists && cfg.col_num_custom > 0 {
+                    sc(cfg.col_num_custom)
+                } else {
+                    auto_num_w
+                };
+                want.clamp(sc(24), (inner_w / 4).max(sc(24)))
+            } else {
+                0
+            };
+            let col_time = if cfg.show_col_time {
+                let want = if !cfg.two_line_lists && cfg.col_time_custom > 0 {
+                    sc(cfg.col_time_custom)
+                } else {
+                    sc(38)
+                };
+                want.clamp(sc(24), (inner_w / 3).max(sc(24)))
+            } else {
+                0
+            };
+            let rem = (inner_w - col_num - col_time).max(sc(40));
+            let min_each = (rem / 2).min(sc(56));
+            let col_artist = sc(cfg.col_artist_w).clamp(min_each, (rem - min_each).max(min_each));
+            let col_title = (rem - col_artist).max(0);
+            let cols = [col_num, col_artist, col_title, col_time];
+            tr_cols = Some(cols);
+
+            if search_active && mid_h >= sc(120) {
+                let vk_hdr_h = sc(20);
+                let local_h = (mid_h - vk_hdr_h) / 2;
+                let vk_hdr_y = mid_y + local_h + 2;
+                let vk_y = vk_hdr_y + vk_hdr_h;
+                let vk_h = (mid_y + mid_h - vk_y).max(sc(30));
+
+                put(ctrl.listview, tracks_x, mid_y, tracks_w, local_h, true);
+                put(
+                    ctrl.lbl_vk_hdr,
+                    tracks_x + 2,
+                    vk_hdr_y,
+                    tracks_w - 4,
+                    vk_hdr_h - 2,
+                    true,
+                );
+                put(ctrl.lv_vk_search, tracks_x, vk_y, tracks_w, vk_h, true);
+                vk_cols = Some(cols);
+            } else {
+                put(ctrl.listview, tracks_x, mid_y, tracks_w, mid_h, true);
+                put(ctrl.lbl_vk_hdr, 0, 0, 4, 4, false);
+                put(ctrl.lv_vk_search, 0, 0, 4, 4, false);
+            }
         }
     } else {
         for ctl in [
@@ -643,6 +731,7 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
             ctrl.lbl_vk_hdr,
             ctrl.lv_vk_search,
             ctrl.splitter_right,
+            ctrl.lyrics_panel,
         ] {
             put(ctl, 0, 0, 4, 4, false);
         }
@@ -736,6 +825,13 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         put(ctrl.btn_eq, 0, 0, 4, 4, false);
     }
 
+    if cx + sc(32) <= w - pad {
+        put(ctrl.btn_lyrics, cx, cy, sc(32), bh, true);
+        cx += sc(32) + gap;
+    } else {
+        put(ctrl.btn_lyrics, 0, 0, 4, 4, false);
+    }
+
     let vol_avail = w - pad - cx - sc(4);
     if vol_avail >= sc(60) {
         let vol_w = vol_avail.min(sc(138));
@@ -780,6 +876,8 @@ pub fn compute(ctrl: &Controls, cfg: &AppConfig, search_active: bool) -> LayoutP
         btn_shuffle_all: ctrl.btn_shuffle_all,
         shuffle_all_compact,
         english: cfg.english,
+        wide_mode: show_tracks,
+        lyrics_open,
     }
 }
 

@@ -3,9 +3,9 @@
 
 use super::{
     aa_icons, get_text, relayout_now, to_wide, APP, ID_BTN_ACCOUNT, ID_BTN_CLEAR_QUEUE_SEARCH,
-    ID_BTN_CLEAR_SEARCH, ID_BTN_EQ, ID_BTN_LIB_ACTION, ID_BTN_MY_MUSIC, ID_BTN_NEXT,
-    ID_BTN_PLAY_PAUSE, ID_BTN_PREV, ID_BTN_REPEAT, ID_BTN_SHUFFLE, ID_BTN_SHUFFLE_ALL, INTERACT,
-    THEME,
+    ID_BTN_CLEAR_SEARCH, ID_BTN_EQ, ID_BTN_LIB_ACTION, ID_BTN_LYRICS, ID_BTN_MY_MUSIC,
+    ID_BTN_NEXT, ID_BTN_PLAY_PAUSE, ID_BTN_PREV, ID_BTN_REPEAT, ID_BTN_SHUFFLE,
+    ID_BTN_SHUFFLE_ALL, INTERACT, THEME,
 };
 use crate::config;
 use std::cell::{Cell, RefCell};
@@ -2207,6 +2207,7 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
                             .audio
                             .as_ref()
                             .is_some_and(|e| e.state.eq.is_active()),
+                        ID_BTN_LYRICS => app.lyrics_open,
                         _ => false,
                     };
                 Some((
@@ -2254,6 +2255,7 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
             | ID_BTN_SHUFFLE
             | ID_BTN_REPEAT
             | ID_BTN_EQ
+            | ID_BTN_LYRICS
             | ID_BTN_LIB_ACTION
             | ID_BTN_ACCOUNT
     );
@@ -2401,6 +2403,14 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
                         d = d.min(stem_cut).min(knob);
                     }
                     d
+                });
+            }
+            ID_BTN_LYRICS => {
+                // Crisp analytical SDF vector 'T'
+                cv.blend_sdf(fg_clr, |x, y| {
+                    let top = aa_icons::sd_round_box(x, y, cx, cy - 4.3 * s, 5.2 * s, 1.05 * s, 0.5 * s);
+                    let stem = aa_icons::sd_round_box(x, y, cx, cy + 0.6 * s, 1.08 * s, 5.0 * s, 0.5 * s);
+                    top.min(stem)
                 });
             }
             ID_BTN_LIB_ACTION => {

@@ -111,6 +111,8 @@ pub struct AppConfig {
     pub last_position_ms: u64,
     #[serde(default)]
     pub eq: crate::eq::EqSettings,
+    #[serde(default)]
+    pub lyrics_source: crate::lyrics::LyricsSource,
 }
 
 fn default_volume() -> f32 {
@@ -175,6 +177,7 @@ impl Default for AppConfig {
             last_track_id: 0,
             last_position_ms: 0,
             eq: crate::eq::EqSettings::default(),
+            lyrics_source: crate::lyrics::LyricsSource::Auto,
         }
     }
 }

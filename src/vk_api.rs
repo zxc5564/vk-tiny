@@ -1859,6 +1859,35 @@ impl VkClient {
     }
 
     /// Resolves a single track's streaming URL (caches for 25 min, remembers fastest endpoint).
+    /// Attempts to fetch plain lyrics attached to a VK audio entry (`audio.getById` -> `audio.getLyrics`).
+    /// Requires an authenticated API token; returns a clear error when VK doesn't provide lyrics.
+    pub fn fetch_track_lyrics(&self, owner_id: i64, track_id: i64) -> Result<String, String> {
+        if self.access_token.is_none() {
+            return Err("VK: нет токена API".into());
+        }
+        let pair = format!("{owner_id}_{track_id}");
+        let resp = self.call_api("audio.getById", &[("audios", pair.as_str())])?;
+        let arr = resp
+            .as_array()
+            .or_else(|| resp.get("items").and_then(|v| v.as_array()))
+            .ok_or_else(|| "VK: трек не найден".to_string())?;
+        let item = arr.first().ok_or_else(|| "VK: трек не найден".to_string())?;
+        let lyrics_id = item
+            .get("lyrics_id")
+            .and_then(|v| v.as_i64())
+            .filter(|&id| id > 0)
+            .ok_or_else(|| "VK: нет текста".to_string())?;
+        let lid_s = lyrics_id.to_string();
+        let lresp = self.call_api("audio.getLyrics", &[("lyrics_id", lid_s.as_str())])?;
+        let text = lresp
+            .get("text")
+            .and_then(|v| v.as_str())
+            .map(clean_html_text)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "VK: пустой текст".to_string())?;
+        Ok(text)
+    }
+
     pub fn resolve_track(&self, track: &Track) -> Result<String, String> {
         if !track.is_playable() {
             return Err("Трек недоступен в VK".into());
