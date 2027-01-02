@@ -1,6 +1,7 @@
 //! Direct lock-free VK audio client (`vk.ru` / `m.vk.ru`) with compact `Box<str>` tracks.
 
 use crate::config::SessionData;
+use crate::http::{self, Agent as HttpAgent, Response as HttpResponse};
 use crate::vk_decoder::decode_audio_url;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -8,12 +9,14 @@ use std::io::Read;
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use ureq::tls::{TlsConfig, TlsProvider};
 
 pub const DESKTOP_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Returns true ONLY for HTTPS URLs hosted on VK's own domains (never plaintext HTTP or substring spoofs!).
 pub(crate) fn vk_url_allows_cookie(url: &str) -> bool {
+    if url.bytes().any(|b| b == b'\\' || b <= 0x20 || b == 0x7F) {
+        return false;
+    }
     let Some(rest) = url
         .get(..8)
         .filter(|s| s.eq_ignore_ascii_case("https://"))
@@ -22,13 +25,10 @@ pub(crate) fn vk_url_allows_cookie(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority
-        .split('@')
-        .next_back()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority.split(':').next().unwrap_or("");
     const EXACT: [&str; 4] = ["vk.ru", "vk.com", "vkuseraudio.ru", "vkuseraudio.net"];
     const SUFFIX: [&str; 4] = [".vk.ru", ".vk.com", ".vkuseraudio.ru", ".vkuseraudio.net"];
     EXACT.iter().any(|d| host.eq_ignore_ascii_case(d))
@@ -84,90 +84,63 @@ pub struct Playlist {
     pub access_hash: Box<str>,
     pub title: Box<str>,
     pub is_mix: bool,
+    pub cover_url: Option<Box<str>>,
 }
 
-fn build_tls_config() -> TlsConfig {
-    #[cfg(windows)]
-    {
-        TlsConfig::builder()
-            .provider(TlsProvider::NativeTls)
-            .build()
+fn extract_playlist_cover_url(item: &Value) -> Option<Box<str>> {
+    for ptr in [
+        "/photo/photo_135",
+        "/photo/photo_270",
+        "/photo/photo_68",
+        "/photo/photo_300",
+        "/thumbs/0/photo_135",
+        "/thumbs/0/photo_270",
+        "/thumbs/0/photo_68",
+        "/thumbs/0/photo_300",
+    ] {
+        if let Some(u) = item
+            .pointer(ptr)
+            .and_then(|v| v.as_str())
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        {
+            return Some(u.into());
+        }
     }
-    #[cfg(not(windows))]
-    {
-        static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(|| {
-            let _ = rustls::crypto::ring::default_provider().install_default();
-        });
-        TlsConfig::builder()
-            .provider(TlsProvider::Rustls)
-            .build()
-    }
+    None
 }
 
-pub fn build_http_agent(timeout_secs: u64, follow_redirects: bool) -> ureq::Agent {
-    let tls = build_tls_config();
-    let mut b = ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .max_idle_connections(4)
-        .max_idle_connections_per_host(2)
-        .http_status_as_error(false);
-    if !follow_redirects {
-        b = b.max_redirects(0);
-    }
-    b.build().into()
+pub fn build_http_agent(timeout_secs: u64, follow_redirects: bool) -> HttpAgent {
+    HttpAgent::new(timeout_secs, follow_redirects)
 }
 
-/// Long progressive stream agent: NO global or recv_body deadline (ureq 3.x recv_body is total-body!).
-pub fn build_streaming_http_agent() -> ureq::Agent {
-    let tls = build_tls_config();
-    ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(None)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_send_request(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(12)))
-        .timeout_per_read(Some(Duration::from_secs(15)))
-        .max_idle_connections(2)
-        .max_idle_connections_per_host(2)
-        .http_status_as_error(false)
-        .build()
-        .into()
+/// Shared redirect-following agent for short GETs (covers, GitHub update check).
+pub fn shared_get_agent() -> &'static HttpAgent {
+    http::shared_get_agent()
 }
 
-/// Short-request agent for HLS `.m3u8` / AES keys / ~6s `.ts` segments (15s cap prevents stalled sockets).
-pub fn build_segment_http_agent() -> ureq::Agent {
-    let tls = build_tls_config();
-    ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(15)))
-        .timeout_connect(Some(Duration::from_secs(8)))
-        .max_idle_connections(4)
-        .max_idle_connections_per_host(2)
-        .http_status_as_error(false)
-        .build()
-        .into()
+/// Long progressive stream agent (no global body deadline, 15s per-read timeout, no auto-gzip).
+pub fn build_streaming_http_agent() -> HttpAgent {
+    HttpAgent::new_streaming()
+}
+
+/// Short-request agent for HLS `.m3u8` / AES keys / ~6s `.ts` segments (15s cap, no auto-gzip).
+pub fn build_segment_http_agent() -> HttpAgent {
+    HttpAgent::new_segment()
 }
 
 /// Reads an HTTP body (capped at 16 MB) and decodes UTF-8 or Windows-1251 (`al_audio.php` returns CP1251 JSON).
-fn read_vk_body_text(resp: ureq::http::Response<ureq::Body>) -> Result<String, String> {
+fn read_vk_body_text(resp: HttpResponse) -> Result<String, String> {
     let is_cp1251 = resp
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
+        .header("content-type")
         .is_some_and(|s| s.to_ascii_lowercase().contains("1251"));
     let cap = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
+        .header("content-length")
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0)
-        .min(16 * 1024 * 1024);
+        .min(64 * 1024);
 
     let mut bytes = Vec::with_capacity(cap);
-    resp.into_body()
-        .into_reader()
+    resp.into_reader()
         .take(16 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Read body: {e}"))?;
@@ -209,7 +182,7 @@ fn decode_cp1251(bytes: &[u8]) -> String {
 }
 
 pub struct VkClient {
-    agent: ureq::Agent,
+    agent: HttpAgent,
     access_token: Option<String>,
     cookie_header: String,
     user_agent: String,
@@ -378,23 +351,22 @@ impl VkClient {
             match self
                 .agent
                 .get(probe)
-                .config()
-                .max_redirects(0)
-                .build()
+                .no_redirects()
                 .header("User-Agent", &self.user_agent)
                 .header("Accept-Language", "ru-RU,ru;q=0.9")
                 .header("Cookie", &self.cookie_header)
                 .call()
             {
                 Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+                    let status = resp.status();
+                    if let Some(loc) = resp.header("location")
                     {
                         if let Some(uid) = extract_audios_id_from_str(loc) {
                             self.user_id.store(uid, Ordering::Relaxed);
                             return Ok(uid);
                         }
-                        diag.push(format!("{probe}: HTTP {status} -> {loc}"));
+                        let loc_safe = loc.split(['?', '#']).next().unwrap_or(loc);
+                        diag.push(format!("{probe}: HTTP {status} -> {loc_safe}"));
                     } else if let Ok(body) = read_vk_body_text(resp) {
                         if let Some(uid) = extract_user_id_from_html(&body) {
                             self.user_id.store(uid, Ordering::Relaxed);
@@ -417,7 +389,7 @@ impl VkClient {
                 .call()
             {
                 Ok(resp) => {
-                    let status = resp.status().as_u16();
+                    let status = resp.status();
                     match read_vk_body_text(resp) {
                         Ok(body) => {
                             if let Some(uid) = extract_user_id_from_html(&body) {
@@ -445,8 +417,9 @@ impl VkClient {
             id: -1,
             owner_id: uid,
             access_hash: "".into(),
-            title: "Вся музыка".into(),
+            title: "Моя музыка".into(),
             is_mix: false,
+            cover_url: None,
         }];
         if self.access_token.is_some() {
             let uid_s = uid.to_string();
@@ -501,6 +474,7 @@ impl VkClient {
                                 access_hash: access_key.into(),
                                 title: title.into(),
                                 is_mix: false,
+                                cover_url: extract_playlist_cover_url(it),
                             });
                         }
                     }
@@ -544,6 +518,7 @@ impl VkClient {
                                 access_hash: access_key.into(),
                                 title: title.into(),
                                 is_mix: true,
+                                cover_url: extract_playlist_cover_url(it),
                             });
                         }
                         let mut primary = Vec::with_capacity(4);
@@ -570,6 +545,7 @@ impl VkClient {
                     access_hash: "recoms".into(),
                     title: "Для вас".into(),
                     is_mix: true,
+                    cover_url: None,
                 });
             } else {
                 playlists.extend(mixes);
@@ -758,6 +734,7 @@ impl VkClient {
             access_hash: "".into(),
             title: "Рекомендации".into(),
             is_mix: true,
+            cover_url: None,
         }]
     }
 
@@ -1104,7 +1081,7 @@ impl VkClient {
                 .header("Cookie", &self.cookie_header)
                 .send_form(form)
             {
-                let status = resp.status().as_u16();
+                let status = resp.status();
                 if (200..300).contains(&status) {
                     if let Ok(text) = read_vk_body_text(resp) {
                         if let Ok(val) = parse_vk_json(&text) {
@@ -1319,7 +1296,7 @@ impl VkClient {
                 .header("Cookie", &self.cookie_header)
                 .send_form(form)
             {
-                if (200..300).contains(&resp.status().as_u16()) {
+                if (200..300).contains(&resp.status()) {
                     if let Ok(text) = read_vk_body_text(resp) {
                         if let Ok(val) = parse_vk_json(&text) {
                             if !vk_payload_is_error(&val) {
@@ -1349,7 +1326,7 @@ impl VkClient {
                 .map_err(|e| format!("Не удалось создать файл: {e}"))?;
             let mut file = std::io::BufWriter::with_capacity(64 * 1024, raw_file);
 
-            let get_checked = |agent: &ureq::Agent, u: &str, max_bytes: u64| -> Result<Vec<u8>, String> {
+            let get_checked = |agent: &HttpAgent, u: &str, max_bytes: u64| -> Result<Vec<u8>, String> {
                 let mut req = agent
                     .get(u)
                     .header("User-Agent", &self.user_agent)
@@ -1359,20 +1336,17 @@ impl VkClient {
                     req = req.header("Cookie", &self.cookie_header);
                 }
                 let resp = req.call().map_err(|e| format!("GET: {e}"))?;
-                let st = resp.status().as_u16();
+                let st = resp.status();
                 if !(200..300).contains(&st) {
                     return Err(format!("HTTP {st}"));
                 }
                 let cap = resp
-                    .headers()
-                    .get("content-length")
-                    .and_then(|v| v.to_str().ok())
+                    .header("content-length")
                     .and_then(|s| s.parse::<u64>().ok())
                     .unwrap_or(0)
-                    .min(max_bytes) as usize;
+                    .min(64 * 1024) as usize;
                 let mut buf = Vec::with_capacity(cap);
-                resp.into_body()
-                    .into_reader()
+                resp.into_reader()
                     .take(max_bytes)
                     .read_to_end(&mut buf)
                     .map_err(|e| format!("Read: {e}"))?;
@@ -1450,8 +1424,8 @@ impl VkClient {
                     }
                 }
             } else {
-                let mut req = self
-                    .agent
+                let stream_agent = build_streaming_http_agent();
+                let mut req = stream_agent
                     .get(&url)
                     .header("User-Agent", &self.user_agent)
                     .header("Referer", "https://vk.ru/")
@@ -1460,10 +1434,10 @@ impl VkClient {
                     req = req.header("Cookie", &self.cookie_header);
                 }
                 let resp = req.call().map_err(|e| format!("GET stream: {e}"))?;
-                if !(200..300).contains(&resp.status().as_u16()) {
-                    return Err(format!("HTTP {}", resp.status().as_u16()));
+                if !(200..300).contains(&resp.status()) {
+                    return Err(format!("HTTP {}", resp.status()));
                 }
-                let mut reader = resp.into_body().into_reader().take(256 * 1024 * 1024);
+                let mut reader = resp.into_reader().take(256 * 1024 * 1024);
                 std::io::copy(&mut reader, &mut file)
                     .map_err(|e| format!("Ошибка записи: {e}"))?;
             }
@@ -1498,15 +1472,16 @@ impl VkClient {
             uid
         };
 
+        if playlist.id == -2 {
+            // Fallback recommendations mix is refreshed via `load_playlist_tracks`, not incremental sync.
+            return Ok(SyncResult {
+                tracks: Vec::new(),
+                added_count: 0,
+                changed: false,
+            });
+        }
+
         if self.access_token.is_some() {
-            if playlist.id == -2 {
-                // Fallback recommendations mix is refreshed via `load_playlist_tracks`, not cookie scraper.
-                return Ok(SyncResult {
-                    tracks: Vec::new(),
-                    added_count: 0,
-                    changed: false,
-                });
-            }
             let mut existing_pos: HashMap<(i64, i64), usize> =
                 HashMap::with_capacity(existing.len());
             for (i, t) in existing.iter().enumerate() {
@@ -1744,7 +1719,7 @@ impl VkClient {
             .send_form(form)
             .map_err(|e| format!("Сетевая ошибка ({origin}): {e}"))?;
 
-        let status = resp.status().as_u16();
+        let status = resp.status();
         let text = read_vk_body_text(resp)?;
 
         if !desktop
@@ -2138,6 +2113,7 @@ fn parse_playlists_from_any_html(html: &str) -> Vec<Playlist> {
                 access_hash: access_hash.into_boxed_str(),
                 title: title.into_boxed_str(),
                 is_mix: false,
+                cover_url: None,
             });
         }
     }
@@ -2176,6 +2152,7 @@ fn parse_playlists_from_any_html(html: &str) -> Vec<Playlist> {
             access_hash: access_hash.into_boxed_str(),
             title: title.into_boxed_str(),
             is_mix: false,
+            cover_url: None,
         });
     }
 
@@ -2218,6 +2195,7 @@ fn parse_playlists_from_any_html(html: &str) -> Vec<Playlist> {
                         access_hash: access_hash.into(),
                         title: clean_html_text(&title).into_boxed_str(),
                         is_mix: false,
+                        cover_url: None,
                     });
                 }
             }
@@ -2349,6 +2327,7 @@ fn collect_playlists_from_json(val: &Value, out: &mut Vec<Playlist>) {
                         access_hash: access_hash.into(),
                         title: clean_html_text(title).into_boxed_str(),
                         is_mix: is_generated,
+                        cover_url: extract_playlist_cover_url(val),
                     });
                 }
             }
@@ -2605,33 +2584,36 @@ pub fn clean_html_text(raw: &str) -> String {
     out.trim().to_string()
 }
 
-fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
+fn parse_semver(tag: &str) -> Option<(u32, u32, u32, bool)> {
     let clean = tag.trim().trim_start_matches(['v', 'V']);
-    let core = clean.split(['-', '+']).next().unwrap_or(clean);
+    let (core, is_prerelease) = match clean.split_once('-') {
+        Some((c, _)) => (c, true),
+        None => (clean.split('+').next().unwrap_or(clean), false),
+    };
+    let core = core.split('+').next().unwrap_or(core);
     let mut parts = core.split('.');
     let major = parts.next()?.parse().ok()?;
     let minor = parts.next().unwrap_or("0").parse().ok()?;
     let patch = parts.next().unwrap_or("0").parse().ok()?;
-    Some((major, minor, patch))
+    Some((major, minor, patch, !is_prerelease))
 }
 
 /// On-demand check for a newer release on GitHub. Never sends any VK data or cookies.
 /// Returns `Ok(Some((latest_tag, html_url)))` when a newer version is available.
 pub fn check_github_update(current_ver: &str) -> Result<Option<(String, String)>, String> {
-    let agent = build_http_agent(10, true);
+    let agent = shared_get_agent();
     let resp = agent
         .get("https://api.github.com/repos/zxc5564/vk-tiny/releases/latest")
         .header("User-Agent", "VKTiny")
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("GitHub: {e}"))?;
-    let status = resp.status().as_u16();
+    let status = resp.status();
     if !(200..300).contains(&status) {
         return Err(format!("GitHub HTTP {status}"));
     }
     let mut body = String::new();
-    resp.into_body()
-        .into_reader()
+    resp.into_reader()
         .take(512 * 1024)
         .read_to_string(&mut body)
         .map_err(|e| format!("Read: {e}"))?;
@@ -2640,13 +2622,18 @@ pub fn check_github_update(current_ver: &str) -> Result<Option<(String, String)>
         .get("tag_name")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "Не удалось определить версию релиза.".to_string())?;
+    let default_url = "https://github.com/zxc5564/vk-tiny/releases/latest";
     let html_url = val
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/zxc5564/vk-tiny/releases/latest")
+        .filter(|u| {
+            u.starts_with("https://github.com/")
+                && !u.bytes().any(|b| b == b'\\' || b <= 0x20 || b == 0x7F)
+        })
+        .unwrap_or(default_url)
         .to_string();
-    let cur = parse_semver(current_ver).unwrap_or((0, 0, 0));
-    let remote = parse_semver(tag).unwrap_or((0, 0, 0));
+    let cur = parse_semver(current_ver).unwrap_or((0, 0, 0, true));
+    let remote = parse_semver(tag).unwrap_or((0, 0, 0, false));
     if remote > cur {
         Ok(Some((tag.to_string(), html_url)))
     } else {
@@ -2680,7 +2667,7 @@ mod tests {
             .header("User-Agent", DESKTOP_UA)
             .call()
             .expect("NativeTls HTTPS request to m.vk.ru must succeed");
-        let status = resp.status().as_u16();
+        let status = resp.status();
         assert!(status == 200 || status == 302, "Unexpected HTTP status: {status}");
         let body = read_vk_body_text(resp).expect("Body must decode cleanly");
         assert!(!body.is_empty());

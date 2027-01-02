@@ -16,9 +16,29 @@ use windows::Win32::Graphics::Gdi::{
     HPEN, TRANSPARENT,
 };
 
-/// On-screen size drawn inside 40px list/queue rows.
-pub const THUMB_SIZE: i32 = 32;
+/// On-screen size drawn inside 48px list/queue rows (matches VK's 40x40 covers).
+pub const THUMB_SIZE: i32 = 40;
+/// On-screen playlist cover/icon size inside 28px sidebar rows.
+pub const PLAYLIST_THUMB_SIZE: i32 = 22;
 pub const SRC_THUMB_SIZE: i32 = cover::THUMB_PX as i32;
+const PLAYLIST_KEY_OWNER_XOR: i64 = 1_i64 << 62;
+
+/// Disjoint cache key namespace for playlist covers so playlist IDs never collide with track IDs.
+/// For any sign-extended 32-bit/50-bit VK `owner_id`, bits 63 and 62 are equal; XORing bit 62 flips them.
+#[inline]
+pub fn playlist_thumb_key(owner_id: i64, playlist_id: i64) -> (i64, i64) {
+    (owner_id ^ PLAYLIST_KEY_OWNER_XOR, playlist_id)
+}
+
+#[inline]
+pub fn is_playlist_thumb_key(key: (i64, i64)) -> bool {
+    (((key.0 >> 62) ^ (key.0 >> 63)) & 1) != 0
+}
+
+#[inline]
+pub fn unpack_playlist_thumb_key(key: (i64, i64)) -> (i64, i64) {
+    (key.0 ^ PLAYLIST_KEY_OWNER_XOR, key.1)
+}
 const MAX_RAM_THUMBS: usize = 192; // default LRU cap (~1.7 MB max in RAM)
 pub const MAX_ALL_RAM_BITMAPS: usize = 4_000; // hard safety cap well under Windows 10,000 GDI limit
 const MAX_MISSING: usize = 512;
@@ -47,8 +67,13 @@ pub fn canonical_cover_url(url: &str) -> &str {
         .or_else(|| base.strip_prefix("http://"))
     {
         if let Some((host, _)) = after_scheme.split_once('/') {
-            let host_lower = host.to_ascii_lowercase();
-            if host_lower.ends_with(".userapi.com") || host_lower == "userapi.com" {
+            let hb = host.as_bytes();
+            let is_userapi = hb.eq_ignore_ascii_case(b"userapi.com")
+                || hb
+                    .len()
+                    .checked_sub(12)
+                    .is_some_and(|off| hb[off..].eq_ignore_ascii_case(b".userapi.com"));
+            if is_userapi {
                 let path_start = base.len() - after_scheme.len() + host.len();
                 let path = &base[path_start..];
                 if path.starts_with("/impg/") || path.starts_with("/s/v1/") {
@@ -209,6 +234,10 @@ impl ThumbRamCache {
 
     fn insert_raw_bgra(&mut self, key: (i64, i64), bytes: &[u8]) -> bool {
         let hash = cover::fnv1a64(bytes);
+        self.insert_raw_bgra_with_hash(key, hash, bytes)
+    }
+
+    fn insert_raw_bgra_with_hash(&mut self, key: (i64, i64), hash: u64, bytes: &[u8]) -> bool {
         if self.bitmaps.contains_key(&hash) {
             self.insert_hash_entry(key, hash);
             self.evict_if_needed();
@@ -217,9 +246,9 @@ impl ThumbRamCache {
         if self.ram_mode_all && self.bitmaps.len() >= MAX_ALL_RAM_BITMAPS {
             return false;
         }
-        // Store 32x32 in "all covers in RAM" mode (2.25× smaller!), 48x48 in LRU mode (supersampled).
+        // Store 40x40 in "all covers in RAM" mode (crisp native list size), 48x48 in LRU mode (supersampled).
         let (hbmp, src_px) = if self.ram_mode_all {
-            let Some(small) = cover::downscale_48_to_32(bytes) else {
+            let Some(small) = cover::downscale_48_to_40(bytes) else {
                 return false;
             };
             let Some(raw) = cover::create_dib_hbitmap(&small, cover::LIST_RAM_PX) else {
@@ -341,7 +370,7 @@ pub fn retain_keys(keep: &HashSet<(i64, i64)>) {
             .entries
             .keys()
             .copied()
-            .filter(|k| !keep.contains(k))
+            .filter(|k| !is_playlist_thumb_key(*k) && !keep.contains(k))
             .collect();
         for k in drop_keys {
             if let Some((old_h, _)) = st.entries.remove(&k) {
@@ -484,19 +513,21 @@ pub fn clear_ram_cache() {
     });
 }
 
-/// Draws a smooth anti-aliased rounded `32x32` cover at `(x, y)` or a subtle placeholder tile.
-/// On a RAM miss, synchronously reads already-cached `.raw` files from disk (OS page cache)
-/// so scrolling through cached playlists never flashes `♪` placeholders!
-pub unsafe fn draw_thumb(
+/// Draws a smooth anti-aliased rounded cover at `(x, y)` scaled to `dst_px`, or a subtle placeholder tile.
+/// Returns `true` if a real cover bitmap was drawn, `false` if a placeholder should be shown.
+pub unsafe fn draw_thumb_sized(
     hdc: HDC,
     key: (i64, i64),
     x: i32,
     y: i32,
+    dst_px: i32,
+    allow_disk: bool,
+    draw_placeholder: bool,
     br_placeholder: HBRUSH,
     pen_border: HPEN,
     font_note: HFONT,
     clr_muted: u32,
-) {
+) -> bool {
     let hit = RAM_CACHE.with(|c| {
         let mut st = c.borrow_mut();
         if st.mem_dc.is_invalid() {
@@ -513,12 +544,23 @@ pub unsafe fn draw_thumb(
             }
         }
         // Instant zero-flash hit from local disk cache (no network, no WIC decode!).
-        // Fast path: if `covers.idx` maps this track to a hash already in `RAM_CACHE.bitmaps`,
-        // bind immediately with ZERO disk I/O!
-        if !(st.ram_mode_all && st.bitmaps.len() >= MAX_ALL_RAM_BITMAPS)
-            && !st.disk_miss.contains(&key)
-            && !st.missing.contains(&key)
-        {
+        if is_playlist_thumb_key(key) && !st.disk_miss.contains(&key) && !st.missing.contains(&key) {
+            let (oid, pid) = unpack_playlist_thumb_key(key);
+            if let Some(cached) = cache::load_playlist_cover(oid, pid) {
+                st.in_flight.remove(&key);
+                if st.insert_raw_bgra(key, &cached) {
+                    if let Some(&(h, _)) = st.entries.get(&key) {
+                        if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&h) {
+                            return Some((mem_dc, bmp, src_px));
+                        }
+                    }
+                } else {
+                    st.mark_disk_miss(key);
+                }
+            } else {
+                st.mark_disk_miss(key);
+            }
+        } else if allow_disk && !st.disk_miss.contains(&key) && !st.missing.contains(&key) {
             if let Some(hash) = cache::cover_thumb_hash(key.0, key.1) {
                 if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&hash) {
                     st.in_flight.remove(&key);
@@ -526,22 +568,26 @@ pub unsafe fn draw_thumb(
                     st.evict_if_needed();
                     return Some((mem_dc, bmp, src_px));
                 }
-                if let Some(cached) = cache::load_cover_thumb_by_hash(hash) {
-                    st.in_flight.remove(&key);
-                    if st.insert_raw_bgra(key, &cached) {
-                        if let Some(&(h, _)) = st.entries.get(&key) {
-                            if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&h) {
-                                return Some((mem_dc, bmp, src_px));
+                if !(st.ram_mode_all && st.bitmaps.len() >= MAX_ALL_RAM_BITMAPS) {
+                    if let Some(cached) = cache::load_cover_thumb_by_hash(hash) {
+                        st.in_flight.remove(&key);
+                        if st.insert_raw_bgra_with_hash(key, hash, &cached) {
+                            if let Some(&(h, _)) = st.entries.get(&key) {
+                                if let Some(&(bmp, src_px, _)) = st.bitmaps.get(&h) {
+                                    return Some((mem_dc, bmp, src_px));
+                                }
                             }
+                        } else {
+                            st.mark_disk_miss(key);
                         }
                     } else {
+                        cache::prune_stale_cover_key(key.0, key.1, hash);
                         st.mark_disk_miss(key);
                     }
-                } else {
-                    cache::prune_stale_cover_key(key.0, key.1, hash);
-                    st.mark_disk_miss(key);
                 }
-            } else if cache::is_cover_migrating() {
+            } else if cache::is_cover_migrating()
+                && !(st.ram_mode_all && st.bitmaps.len() >= MAX_ALL_RAM_BITMAPS)
+            {
                 if let Some(cached) = cache::load_cover_thumb(key.0, key.1) {
                     st.in_flight.remove(&key);
                     if st.insert_raw_bgra(key, &cached) {
@@ -576,8 +622,8 @@ pub unsafe fn draw_thumb(
                 hdc,
                 x,
                 y,
-                THUMB_SIZE,
-                THUMB_SIZE,
+                dst_px,
+                dst_px,
                 mem_dc,
                 0,
                 0,
@@ -586,14 +632,19 @@ pub unsafe fn draw_thumb(
                 bf,
             );
             SelectObject(mem_dc, old_bmp);
-            return;
+            return true;
         }
     }
 
+    if !draw_placeholder {
+        return false;
+    }
+
     // Subtle dark rounded placeholder while loading or when track has no cover
+    let r = (dst_px / 4).clamp(6, 12);
     let op = SelectObject(hdc, pen_border.into());
     let ob = SelectObject(hdc, br_placeholder.into());
-    let _ = RoundRect(hdc, x, y, x + THUMB_SIZE, y + THUMB_SIZE, 8, 8);
+    let _ = RoundRect(hdc, x, y, x + dst_px, y + dst_px, r, r);
     SelectObject(hdc, op);
     SelectObject(hdc, ob);
 
@@ -604,8 +655,8 @@ pub unsafe fn draw_thumb(
     let mut grc = RECT {
         left: x,
         top: y,
-        right: x + THUMB_SIZE,
-        bottom: y + THUMB_SIZE,
+        right: x + dst_px,
+        bottom: y + dst_px,
     };
     DrawTextW(
         hdc,
@@ -614,6 +665,34 @@ pub unsafe fn draw_thumb(
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
     SelectObject(hdc, of);
+    false
+}
+
+/// Draws a smooth anti-aliased rounded `40x40` (DPI-scaled) cover at `(x, y)` or a subtle placeholder tile.
+pub unsafe fn draw_thumb(
+    hdc: HDC,
+    key: (i64, i64),
+    x: i32,
+    y: i32,
+    dst_px: i32,
+    br_placeholder: HBRUSH,
+    pen_border: HPEN,
+    font_note: HFONT,
+    clr_muted: u32,
+) {
+    let _ = draw_thumb_sized(
+        hdc,
+        key,
+        x,
+        y,
+        dst_px,
+        true,
+        true,
+        br_placeholder,
+        pen_border,
+        font_note,
+        clr_muted,
+    );
 }
 
 #[derive(Clone)]
@@ -640,6 +719,7 @@ pub struct ThumbScheduler {
     cache_epoch: Arc<AtomicU64>,
     precache_lock: Arc<Mutex<()>>,
     ram_preload_lock: Arc<Mutex<()>>,
+    in_flight_urls: Arc<Mutex<HashSet<u64>>>,
 }
 
 impl ThumbScheduler {
@@ -660,6 +740,7 @@ impl ThumbScheduler {
             cache_epoch: Arc::new(AtomicU64::new(0)),
             precache_lock: Arc::new(Mutex::new(())),
             ram_preload_lock: Arc::new(Mutex::new(())),
+            in_flight_urls: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -693,9 +774,10 @@ impl ThumbScheduler {
             let inner = self.inner.clone();
             let q = ui_queue.clone();
             let ep = self.cache_epoch.clone();
+            let inflight_urls = self.in_flight_urls.clone();
             if thread::Builder::new()
                 .name(format!("vk-thumb-{i}"))
-                .spawn(move || worker_loop(inner, hwnd_raw, q, ep))
+                .spawn(move || worker_loop(inner, hwnd_raw, q, ep, inflight_urls))
                 .is_ok()
             {
                 spawned += 1;
@@ -857,7 +939,7 @@ impl ThumbScheduler {
                             cache::prune_stale_cover_key(key.0, key.1, hash);
                             continue;
                         };
-                        let Some(small) = cover::downscale_48_to_32(&bgra48) else {
+                        let Some(small) = cover::downscale_48_to_40(&bgra48) else {
                             continue;
                         };
                         sent_hashes.insert(hash);
@@ -915,10 +997,17 @@ impl ThumbScheduler {
                 let Ok(_guard) = precache_lock.lock() else {
                     return;
                 };
-                if gen_atom.load(Ordering::Relaxed) != gen {
+                if gen_atom.load(Ordering::Relaxed) != gen
+                    || cache_epoch.load(Ordering::SeqCst) != start_epoch
+                {
                     return;
                 }
                 cache::wait_cover_maintenance();
+                if gen_atom.load(Ordering::Relaxed) != gen
+                    || cache_epoch.load(Ordering::SeqCst) != start_epoch
+                {
+                    return;
+                }
                 let hash_map = cache::snapshot_cover_hashes();
                 let mut seen_todo: HashSet<(i64, i64)> = HashSet::new();
                 let mut todo: Vec<((i64, i64), &str)> = Vec::new();
@@ -963,11 +1052,17 @@ impl ThumbScheduler {
                 let mut done = 0usize;
                 let mut saved = 0usize;
                 let mut posted_finished = false;
+                let mut failed_urls: HashSet<u64> = HashSet::new();
                 for (key, url) in todo {
                     if gen_atom.load(Ordering::Relaxed) != gen
                         || cache_epoch.load(Ordering::SeqCst) != start_epoch
                     {
                         return;
+                    }
+                    let uhash = url_hash(url);
+                    if uhash.is_some_and(|h| failed_urls.contains(&h)) {
+                        done += 1;
+                        continue;
                     }
                     // Zero-copy alias in disk index when another track/album/library entry already has this cover!
                     let mut copied = false;
@@ -996,6 +1091,10 @@ impl ThumbScheduler {
                             cache::save_cover_thumb(key.0, key.1, &bgra);
                             register_cached_url(url, key);
                             saved += 1;
+                        } else if let Some(h) = uhash {
+                            if failed_urls.len() < 2048 {
+                                failed_urls.insert(h);
+                            }
                         }
                     }
                     done += 1;
@@ -1037,25 +1136,39 @@ impl ThumbScheduler {
     }
 }
 
+struct UrlFlightGuard {
+    set: Arc<Mutex<HashSet<u64>>>,
+    hash: u64,
+}
+
+impl Drop for UrlFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.lock() {
+            g.remove(&self.hash);
+        }
+    }
+}
+
 fn worker_loop(
     inner: Arc<(Mutex<SchedState>, Condvar)>,
     hwnd_raw: isize,
     ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
     cache_epoch: Arc<AtomicU64>,
+    in_flight_urls: Arc<Mutex<HashSet<u64>>>,
 ) {
-    let mut dirty_idx = false;
+    let mut dirty_count: usize = 0;
     loop {
         let job = {
             let (lock, cv) = &*inner;
             let Ok(mut st) = lock.lock() else {
-                if dirty_idx {
+                if dirty_count > 0 {
                     cache::flush_cover_index();
                 }
                 return;
             };
             while st.urgent.is_empty() && st.lookahead.is_empty() && !st.stopped {
-                if dirty_idx {
-                    dirty_idx = false;
+                if dirty_count > 0 {
+                    dirty_count = 0;
                     drop(st);
                     cache::flush_cover_index();
                     st = match lock.lock() {
@@ -1073,7 +1186,7 @@ fn worker_loop(
             }
             if st.stopped {
                 drop(st);
-                if dirty_idx {
+                if dirty_count > 0 {
                     cache::flush_cover_index();
                 }
                 return;
@@ -1092,9 +1205,23 @@ fn worker_loop(
         };
 
         let ep = cache_epoch.load(Ordering::SeqCst);
-        let bgra = if let Some(cached) = cache::load_cover_thumb(job.key.0, job.key.1) {
-            register_cached_url(&job.url, job.key);
-            Some(cached)
+        let is_pl = is_playlist_thumb_key(job.key);
+        let bgra = if is_pl {
+            let (oid, pid) = unpack_playlist_thumb_key(job.key);
+            cache::load_playlist_cover(oid, pid).inspect(|_| {
+                if cache_epoch.load(Ordering::SeqCst) == ep {
+                    register_cached_url(&job.url, job.key);
+                }
+            })
+        } else {
+            cache::load_cover_thumb(job.key.0, job.key.1).inspect(|_| {
+                if cache_epoch.load(Ordering::SeqCst) == ep {
+                    register_cached_url(&job.url, job.key);
+                }
+            })
+        };
+        let bgra = if bgra.is_some() {
+            bgra
         } else {
             let mut from_url = None;
             if let Some(src_key) = lookup_url_key(&job.url) {
@@ -1103,7 +1230,7 @@ fn worker_loop(
                         if job.save_to_disk && cache_epoch.load(Ordering::SeqCst) == ep {
                             if cache::alias_cover_thumb(src_key.0, src_key.1, job.key.0, job.key.1)
                             {
-                                dirty_idx = true;
+                                dirty_count += 1;
                             }
                         }
                         from_url = Some(cached);
@@ -1115,17 +1242,58 @@ fn worker_loop(
             if from_url.is_some() {
                 from_url
             } else {
+                // Deduplicate concurrent HTTP downloads of the same album cover across workers.
+                let uhash = url_hash(&job.url);
+                let mut deferred = false;
+                let _url_guard = if let Some(h) = uhash {
+                    match in_flight_urls.lock() {
+                        Ok(mut g) => {
+                            if g.insert(h) {
+                                Some(UrlFlightGuard {
+                                    set: in_flight_urls.clone(),
+                                    hash: h,
+                                })
+                            } else {
+                                deferred = true;
+                                None
+                            }
+                        }
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                if deferred {
+                    let (lock, _) = &*inner;
+                    if let Ok(mut st) = lock.lock() {
+                        if !st.stopped && st.queued.insert(job.key) {
+                            st.lookahead.push_back(job);
+                        }
+                    }
+                    thread::sleep(std::time::Duration::from_millis(25));
+                    continue;
+                }
                 let fetched = cover::fetch_and_decode_thumb(&job.url, "");
                 if let Some(ref bytes) = fetched {
                     if job.save_to_disk && cache_epoch.load(Ordering::SeqCst) == ep {
-                        cache::save_cover_thumb(job.key.0, job.key.1, bytes);
-                        dirty_idx = true;
-                        register_cached_url(&job.url, job.key);
+                        if is_pl {
+                            let (oid, pid) = unpack_playlist_thumb_key(job.key);
+                            cache::save_playlist_cover(oid, pid, bytes);
+                        } else {
+                            cache::save_cover_thumb(job.key.0, job.key.1, bytes);
+                            dirty_count += 1;
+                            register_cached_url(&job.url, job.key);
+                        }
                     }
                 }
                 fetched
             }
         };
+
+        if dirty_count >= 25 {
+            dirty_count = 0;
+            cache::flush_cover_index();
+        }
 
         if cache_epoch.load(Ordering::SeqCst) != ep {
             continue;

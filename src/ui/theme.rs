@@ -2,9 +2,10 @@
 //! zero-alloc text drawing, crisp GDI vector icons, custom dark resizable header, splitters, and sliders.
 
 use super::{
-    get_text, relayout_now, to_wide, APP, ID_BTN_ACCOUNT, ID_BTN_CLEAR_QUEUE_SEARCH,
-    ID_BTN_CLEAR_SEARCH, ID_BTN_LIB_ACTION, ID_BTN_NEXT, ID_BTN_PLAY_PAUSE, ID_BTN_PREV,
-    ID_BTN_REPEAT, ID_BTN_SHUFFLE, ID_BTN_SHUFFLE_ALL, INTERACT, THEME,
+    aa_icons, get_text, relayout_now, to_wide, APP, ID_BTN_ACCOUNT, ID_BTN_CLEAR_QUEUE_SEARCH,
+    ID_BTN_CLEAR_SEARCH, ID_BTN_EQ, ID_BTN_LIB_ACTION, ID_BTN_MY_MUSIC, ID_BTN_NEXT,
+    ID_BTN_PLAY_PAUSE, ID_BTN_PREV, ID_BTN_REPEAT, ID_BTN_SHUFFLE, ID_BTN_SHUFFLE_ALL, INTERACT,
+    THEME,
 };
 use crate::config;
 use std::cell::{Cell, RefCell};
@@ -14,8 +15,8 @@ use std::sync::atomic::Ordering;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, LineTo, MoveToEx, Polygon,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect,
+    GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, LineTo, MoveToEx,
     RestoreDC, RoundRect, SaveDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     HBITMAP, HBRUSH, HDC, HPEN, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
@@ -138,11 +139,14 @@ impl Default for MarqueeState {
     }
 }
 
-const MARQUEE_STACKED_MIN_H: i32 = 40;
+#[inline]
+fn marquee_stacked_min_h() -> i32 {
+    super::dpi_scale(40, super::current_dpi())
+}
 
 #[inline]
 fn marquee_overflow(st: &MarqueeState, cw: i32, ch: i32) -> i32 {
-    if ch >= MARQUEE_STACKED_MIN_H && st.has_split {
+    if ch >= marquee_stacked_min_h() && st.has_split {
         st.title_w.max(st.artist_w) - cw
     } else {
         st.text_w - cw
@@ -554,7 +558,159 @@ pub unsafe fn paint_rounded_single_row(
     SelectObject(hdc, old_font);
 }
 
-/// Paints a smooth two-line single-column row (e.g. Queue: optional 32x32 cover + Title bold / Artist muted).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistIconKind {
+    AllMusic,
+    Playlist,
+    Mix,
+}
+
+/// Paints a sidebar playlist row with a crisp rounded cover (if loaded) or an analytical SDF vector icon.
+pub unsafe fn paint_rounded_playlist_row(
+    hdc: HDC,
+    rc: &RECT,
+    pill: RowPill,
+    fg_clr: u32,
+    icon_kind: PlaylistIconKind,
+    thumb_key: Option<(i64, i64)>,
+    text: &str,
+) {
+    let g = GDI.with(|c| c.get());
+    if !g.initialized {
+        return;
+    }
+    let saved_dc = SaveDC(hdc);
+    let _ = IntersectClipRect(hdc, rc.left, rc.top, rc.right, rc.bottom);
+    FillRect(hdc, rc, g.br_bg);
+
+    let bg_clr = match pill {
+        RowPill::AccentRow => {
+            if rc.right > rc.left + 4 {
+                let op = SelectObject(hdc, g.pen_accent_row.into());
+                let ob = SelectObject(hdc, g.br_accent_row.into());
+                let _ = RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 10, 10);
+                SelectObject(hdc, op);
+                SelectObject(hdc, ob);
+            }
+            THEME.with(|t| t.get().palette.accent_row)
+        }
+        RowPill::DragActive => {
+            if rc.right > rc.left + 4 {
+                let op = SelectObject(hdc, g.pen_btn_active.into());
+                let ob = SelectObject(hdc, g.br_btn_active.into());
+                let _ = RoundRect(hdc, rc.left + 1, rc.top + 1, rc.right - 1, rc.bottom - 1, 10, 10);
+                SelectObject(hdc, op);
+                SelectObject(hdc, ob);
+            }
+            THEME.with(|t| t.get().palette.btn_active)
+        }
+        RowPill::None => CLR_BG,
+    };
+
+    let th = THEME.with(|t| t.get());
+    let dpi = super::current_dpi();
+    let s = (dpi as f32 / 96.0).clamp(1.0, 3.0);
+    let icon_px = super::dpi_scale(super::thumbs::PLAYLIST_THUMB_SIZE, dpi)
+        .min((rc.bottom - rc.top - 4).max(12));
+    let ix = rc.left + super::dpi_scale(7, dpi);
+    let iy = rc.top + ((rc.bottom - rc.top) - icon_px) / 2;
+
+    let drew_cover = if let Some(key) = thumb_key {
+        super::thumbs::draw_thumb_sized(
+            hdc,
+            key,
+            ix,
+            iy,
+            icon_px,
+            false,
+            false,
+            g.br_btn,
+            g.pen_btn_border,
+            th.font_normal,
+            CLR_MUTED,
+        )
+    } else {
+        false
+    };
+
+    if !drew_cover {
+        let icon_clr = if pill == RowPill::AccentRow {
+            fg_clr
+        } else if icon_kind == PlaylistIconKind::Mix {
+            CLR_MANUAL_Q_TXT
+        } else {
+            CLR_MUTED
+        };
+        let cx = icon_px as f32 * 0.5;
+        let cy = icon_px as f32 * 0.5;
+        aa_icons::render_to_dc(hdc, ix, iy, icon_px, icon_px, |cv| {
+            cv.clear(bg_clr);
+            match icon_kind {
+                PlaylistIconKind::AllMusic => {
+                    // Crisp music note (stem + flag + tilted head)
+                    cv.blend_sdf(icon_clr, |x, y| {
+                        let head = aa_icons::sd_circle(x, y, cx - 2.2 * s, cy + 3.2 * s, 2.35 * s);
+                        let stem = aa_icons::sd_round_box(x, y, cx - 0.5 * s, cy - 1.0 * s, 0.72 * s, 4.4 * s, 0.4 * s);
+                        let beam = aa_icons::sd_segment(x, y, cx - 0.5 * s, cy - 5.1 * s, cx + 3.6 * s, cy - 3.6 * s) - 0.88 * s;
+                        let tail = aa_icons::sd_segment(x, y, cx + 3.6 * s, cy - 3.6 * s, cx + 3.6 * s, cy + 1.8 * s) - 0.72 * s;
+                        let head2 = aa_icons::sd_circle(x, y, cx + 2.0 * s, cy + 2.1 * s, 2.0 * s);
+                        head.min(stem).min(beam).min(tail).min(head2)
+                    });
+                }
+                PlaylistIconKind::Mix => {
+                    // Crisp 4-point sparkle star
+                    let rad = 6.2 * s;
+                    cv.blend_sdf(icon_clr, |x, y| {
+                        let ax = (x - cx).abs();
+                        let ay = (y - cy).abs();
+                        let rx = (ax / rad).max(0.0);
+                        let ry = (ay / rad).max(0.0);
+                        // Astroid-like smooth 4-point star
+                        let d = rx.sqrt() + ry.sqrt() - 1.0;
+                        d * rad * 0.45
+                    });
+                }
+                PlaylistIconKind::Playlist => {
+                    // Clean 3-bar playlist icon with tiny play wedge on bottom right
+                    cv.blend_sdf(icon_clr, |x, y| {
+                        let b1 = aa_icons::sd_round_box(x, y, cx - 0.2 * s, cy - 3.6 * s, 5.2 * s, 0.82 * s, 0.45 * s);
+                        let b2 = aa_icons::sd_round_box(x, y, cx - 0.2 * s, cy - 0.4 * s, 5.2 * s, 0.82 * s, 0.45 * s);
+                        let b3 = aa_icons::sd_round_box(x, y, cx - 1.9 * s, cy + 2.8 * s, 3.5 * s, 0.82 * s, 0.45 * s);
+                        let tri = aa_icons::sd_triangle(
+                            x,
+                            y,
+                            (cx + 2.6 * s, cy + 1.3 * s),
+                            (cx + 5.6 * s, cy + 3.0 * s),
+                            (cx + 2.6 * s, cy + 4.7 * s),
+                        );
+                        b1.min(b2).min(b3).min(tri)
+                    });
+                }
+            }
+        });
+    }
+
+    let text_left = ix + icon_px + super::dpi_scale(7, dpi);
+    let old_font = SelectObject(hdc, th.font_normal.into());
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, COLORREF(fg_clr));
+    let mut cell = RECT {
+        left: text_left,
+        top: rc.top,
+        right: (rc.right - 8).max(text_left),
+        bottom: rc.bottom,
+    };
+    draw_text_cached(
+        hdc,
+        text,
+        &mut cell,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+    );
+    SelectObject(hdc, old_font);
+    let _ = RestoreDC(hdc, saved_dc);
+}
+
+/// Paints a smooth two-line single-column row (e.g. Queue: optional 40x40 cover + Title bold / Artist muted).
 pub unsafe fn paint_rounded_two_line_single_row(
     hdc: HDC,
     rc: &RECT,
@@ -587,18 +743,20 @@ pub unsafe fn paint_rounded_two_line_single_row(
 
     let th = THEME.with(|t| t.get());
     let text_left = if let Some(key) = thumb_key {
-        let ty = rc.top + ((rc.bottom - rc.top) - super::thumbs::THUMB_SIZE) / 2;
+        let tsz = super::dpi_scale(super::thumbs::THUMB_SIZE, super::current_dpi());
+        let ty = rc.top + ((rc.bottom - rc.top) - tsz) / 2;
         super::thumbs::draw_thumb(
             hdc,
             key,
             rc.left + 6,
             ty,
+            tsz,
             g.br_btn,
             g.pen_btn_border,
             th.font_normal,
             CLR_MUTED,
         );
-        rc.left + 6 + super::thumbs::THUMB_SIZE + 8
+        rc.left + 6 + tsz + 8
     } else {
         rc.left + 8
     };
@@ -610,9 +768,9 @@ pub unsafe fn paint_rounded_two_line_single_row(
     SetTextColor(hdc, COLORREF(title_fg));
     let mut top_rc = RECT {
         left: text_left,
-        top: rc.top + 2,
+        top: rc.top + 4,
         right,
-        bottom: (mid + 1).max(rc.top + 4),
+        bottom: (mid + 1).max(rc.top + 6),
     };
     draw_text_cached(
         hdc,
@@ -627,7 +785,7 @@ pub unsafe fn paint_rounded_two_line_single_row(
         left: text_left,
         top: mid,
         right,
-        bottom: (rc.bottom - 2).max(mid + 2),
+        bottom: (rc.bottom - 4).max(mid + 2),
     };
     draw_text_cached(
         hdc,
@@ -640,7 +798,7 @@ pub unsafe fn paint_rounded_two_line_single_row(
 }
 
 /// Paints a smooth two-line track row:
-/// `[# (centered)] | [optional 32x32 cover + Title bold / Artist muted] | [Time (right)]`.
+/// `[# (centered)] | [optional 40x40 cover + Title bold / Artist muted] | [Time (right)]`.
 pub unsafe fn paint_rounded_two_line_track_row(
     hdc: HDC,
     rc: &RECT,
@@ -716,18 +874,20 @@ pub unsafe fn paint_rounded_two_line_track_row(
 
     if col_mid > 0 {
         let text_left = if let Some(key) = thumb_key {
-            let ty = rc.top + ((rc.bottom - rc.top) - super::thumbs::THUMB_SIZE) / 2;
+            let tsz = super::dpi_scale(super::thumbs::THUMB_SIZE, super::current_dpi());
+            let ty = rc.top + ((rc.bottom - rc.top) - tsz) / 2;
             super::thumbs::draw_thumb(
                 hdc,
                 key,
                 x + 6,
                 ty,
+                tsz,
                 g.br_btn,
                 g.pen_btn_border,
                 th.font_normal,
                 CLR_MUTED,
             );
-            x + 6 + super::thumbs::THUMB_SIZE + 8
+            x + 6 + tsz + 8
         } else {
             x + 6
         };
@@ -738,9 +898,9 @@ pub unsafe fn paint_rounded_two_line_track_row(
         SetTextColor(hdc, COLORREF(fg_clr));
         let mut top_rc = RECT {
             left: text_left,
-            top: rc.top + 2,
+            top: rc.top + 4,
             right,
-            bottom: (mid_y + 1).max(rc.top + 4),
+            bottom: (mid_y + 1).max(rc.top + 6),
         };
         draw_text_cached(
             hdc,
@@ -755,7 +915,7 @@ pub unsafe fn paint_rounded_two_line_track_row(
             left: text_left,
             top: mid_y,
             right,
-            bottom: (rc.bottom - 2).max(mid_y + 2),
+            bottom: (rc.bottom - 4).max(mid_y + 2),
         };
         draw_text_cached(
             hdc,
@@ -1024,27 +1184,29 @@ pub unsafe extern "system" fn header_wnd_proc(
                 (st.hdr_drag_div, st.hdr_drag_start_x, st.hdr_drag_start_w)
             });
             if div >= 0 && !is_two_line_lists() {
+                let dpi = super::current_dpi() as i32;
+                let to_logical = |px: i32| (px * 96 + dpi / 2) / dpi.max(96);
                 let dx = ((lparam.0 & 0xFFFF) as i16 as i32) - start_x;
                 let changed = APP.with(|a| {
                     if let Ok(mut b) = a.try_borrow_mut() {
                         if let Some(app) = b.as_mut() {
                             match div {
                                 0 => {
-                                    let nw = (start_w + dx).clamp(24, 96);
+                                    let nw = to_logical(start_w + dx).clamp(24, 96);
                                     if app.cfg.col_num_custom != nw {
                                         app.cfg.col_num_custom = nw;
                                         return true;
                                     }
                                 }
                                 1 => {
-                                    let nw = (start_w + dx).clamp(56, 480);
+                                    let nw = to_logical(start_w + dx).clamp(56, 480);
                                     if app.cfg.col_artist_w != nw {
                                         app.cfg.col_artist_w = nw;
                                         return true;
                                     }
                                 }
                                 2 => {
-                                    let nw = (start_w - dx).clamp(32, 120);
+                                    let nw = to_logical(start_w - dx).clamp(32, 120);
                                     if app.cfg.col_time_custom != nw {
                                         app.cfg.col_time_custom = nw;
                                         return true;
@@ -1261,24 +1423,27 @@ pub unsafe extern "system" fn splitter_wnd_proc(
                 let mut rc = RECT::default();
                 let _ = GetClientRect(theme.main_hwnd, &mut rc);
                 let win_w = rc.right - rc.left;
+                let dpi = super::current_dpi();
+                let win_w_l = (win_w * 96 + dpi as i32 / 2) / dpi.max(96) as i32;
+                let pt_x_l = (pt.x * 96 + dpi as i32 / 2) / dpi.max(96) as i32;
 
                 let changed = APP.with(|a| {
                     if let Ok(mut b) = a.try_borrow_mut() {
                         if let Some(app) = b.as_mut() {
                             if is_left {
-                                let new_w = (pt.x - 8).clamp(100, (win_w - 280).max(110));
+                                let new_w = (pt_x_l - 8).clamp(100, (win_w_l - 280).max(110));
                                 if (app.cfg.playlist_width - new_w).abs() >= 2 {
                                     app.cfg.playlist_width = new_w;
                                     return true;
                                 }
                             } else if is_right {
-                                let left_used = if win_w >= 680 {
+                                let left_used = if win_w_l >= 680 {
                                     app.cfg.playlist_width + 240
                                 } else {
                                     210
                                 };
-                                let max_q = (win_w - left_used).max(110);
-                                let new_w = (win_w - 8 - pt.x).clamp(110, max_q);
+                                let max_q = (win_w_l - left_used).max(110);
+                                let new_w = (win_w_l - 8 - pt_x_l).clamp(110, max_q);
                                 if (app.cfg.queue_width - new_w).abs() >= 2 {
                                     app.cfg.queue_width = new_w;
                                     return true;
@@ -1452,61 +1617,71 @@ pub unsafe extern "system" fn slider_wnd_proc(
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let g = GDI.with(|c| c.get());
-            if g.initialized {
-                FillRect(hdc, &rc, g.br_bg);
-
+            let w = (rc.right - rc.left).max(0);
+            let h = (rc.bottom - rc.top).max(0);
+            if w > 0 && h > 0 {
                 let ratio = INTERACT.with(|s| {
                     let st = s.get();
                     if is_seek { st.seek_ratio } else { st.vol_ratio }
                 });
-                let cy = (rc.top + rc.bottom) / 2;
+                let accent = THEME.with(|t| t.get().palette.accent);
+                let cy = h as f32 * 0.5;
+                let left = (if is_vol { 24 } else { 7 }) as f32;
+                let right = ((w - 7) as f32).max(left + 4.0);
+                let knob_x = left + (right - left) * ratio.clamp(0.0, 1.0) as f32;
+                let track_cx = (left + right) * 0.5;
+                let track_hw = (right - left) * 0.5;
 
-                let old_p = SelectObject(hdc, g.pen_muted_1.into());
-                let old_b = SelectObject(hdc, g.br_muted.into());
+                aa_icons::render_to_dc(hdc, rc.left, rc.top, w, h, |cv| {
+                    cv.clear(CLR_BG);
 
-                if is_vol {
-                    let pts = [
-                        POINT { x: 2, y: cy - 2 },
-                        POINT { x: 6, y: cy - 2 },
-                        POINT { x: 10, y: cy - 6 },
-                        POINT { x: 10, y: cy + 6 },
-                        POINT { x: 6, y: cy + 2 },
-                        POINT { x: 2, y: cy + 2 },
-                    ];
-                    let _ = Polygon(hdc, &pts);
-                    if ratio > 0.02 {
-                        let _ = MoveToEx(hdc, 13, cy - 3, None);
-                        let _ = LineTo(hdc, 14, cy);
-                        let _ = LineTo(hdc, 13, cy + 3);
+                    if is_vol {
+                        // Crisp AA speaker body + cone + curved sound waves
+                        let cone_clr = if ratio <= 0.005 { CLR_MUTED } else { CLR_TEXT };
+                        cv.blend_sdf(cone_clr, |x, y| {
+                            let body = aa_icons::sd_round_box(x, y, 4.4, cy, 2.3, 2.2, 0.5);
+                            let cone = aa_icons::sd_triangle(
+                                x,
+                                y,
+                                (4.5, cy),
+                                (9.8, cy - 5.4),
+                                (9.8, cy + 5.4),
+                            );
+                            body.min(cone)
+                        });
+                        if ratio > 0.02 {
+                            cv.blend_sdf(CLR_TEXT, |x, y| {
+                                let d = aa_icons::sd_circle(x, y, 9.2, cy, 3.8).abs() - 0.72;
+                                if x >= 11.2 && (y - cy).abs() <= (x - 8.6) * 1.15 {
+                                    d
+                                } else {
+                                    10.0
+                                }
+                            });
+                        }
+                        if ratio > 0.45 {
+                            cv.blend_sdf(CLR_TEXT, |x, y| {
+                                let d = aa_icons::sd_circle(x, y, 9.2, cy, 6.8).abs() - 0.72;
+                                if x >= 13.0 && (y - cy).abs() <= (x - 8.6) * 1.15 {
+                                    d
+                                } else {
+                                    10.0
+                                }
+                            });
+                        }
                     }
-                    if ratio > 0.45 {
-                        let _ = MoveToEx(hdc, 16, cy - 5, None);
-                        let _ = LineTo(hdc, 17, cy);
-                        let _ = LineTo(hdc, 16, cy + 5);
+
+                    // Smooth pill track
+                    cv.round_box_filled(track_cx, cy, track_hw, 2.8, 2.8, CLR_TRACK_BG);
+                    // Smooth accent fill pill
+                    let fill_w = (knob_x - left).max(0.0);
+                    if fill_w > 1.0 {
+                        cv.round_box_filled(left + fill_w * 0.5, cy, fill_w * 0.5, 2.8, 2.8, accent);
                     }
-                }
-
-                let left = rc.left + if is_vol { 24 } else { 7 };
-                let right = (rc.right - 7).max(left + 4);
-                let knob_x = left + ((right - left) as f64 * ratio.clamp(0.0, 1.0)).round() as i32;
-
-                SelectObject(hdc, g.pen_track.into());
-                SelectObject(hdc, g.br_track.into());
-                let _ = RoundRect(hdc, left, cy - 3, right, cy + 3, 6, 6);
-
-                SelectObject(hdc, g.pen_accent.into());
-                SelectObject(hdc, g.br_accent.into());
-                if knob_x > left + 1 {
-                    let _ = RoundRect(hdc, left, cy - 3, knob_x, cy + 3, 6, 6);
-                }
-
-                SelectObject(hdc, g.pen_text_1.into());
-                SelectObject(hdc, g.br_text.into());
-                let _ = Ellipse(hdc, knob_x - 6, cy - 6, knob_x + 6, cy + 6);
-
-                SelectObject(hdc, old_p);
-                SelectObject(hdc, old_b);
+                    // Razor-sharp circular thumb with subtle dark outline so it pops cleanly
+                    cv.circle_filled(knob_x, cy, 6.0, CLR_BG);
+                    cv.circle_filled(knob_x, cy, 5.4, CLR_TEXT);
+                });
             }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -1541,6 +1716,8 @@ pub unsafe fn sync_marquee_timer(hwnd: HWND) {
             st.pause_ticks = pause;
             SetTimer(Some(hwnd), MARQUEE_TIMER_ID, MARQUEE_INTERVAL_MS, None);
             st.timer_active = true;
+        } else if should_run && st.offset_px == 0 && st.pause_ticks == MARQUEE_PAUSE_SHORT_OFF {
+            st.pause_ticks = pause;
         } else if !should_run {
             let was = st.timer_active;
             if was {
@@ -1569,7 +1746,7 @@ pub unsafe extern "system" fn marquee_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        WM_SETTEXT => {
+        WM_SETTEXT | 0x0030 /* WM_SETFONT */ => {
             let res = DefWindowProcW(hwnd, msg, wparam, lparam);
             let txt = get_text(hwnd);
             let (font_bold, font_normal) = THEME.with(|t| {
@@ -1578,20 +1755,22 @@ pub unsafe extern "system" fn marquee_wnd_proc(
             });
             MARQUEE.with(|m| {
                 let mut st = m.borrow_mut();
-                st.text_w16.clear();
-                st.text_w16.extend(OsStr::new(&txt).encode_wide());
-                st.title_w16.clear();
-                st.artist_w16.clear();
-                if let Some((artist, title)) = txt.split_once(" — ") {
-                    st.has_split = true;
-                    st.title_w16.extend(OsStr::new(title).encode_wide());
-                    st.artist_w16.extend(OsStr::new(artist).encode_wide());
-                } else {
-                    st.has_split = false;
+                if msg == WM_SETTEXT {
+                    st.text_w16.clear();
+                    st.text_w16.extend(OsStr::new(&txt).encode_wide());
+                    st.title_w16.clear();
+                    st.artist_w16.clear();
+                    if let Some((artist, title)) = txt.split_once(" — ") {
+                        st.has_split = true;
+                        st.title_w16.extend(OsStr::new(title).encode_wide());
+                        st.artist_w16.extend(OsStr::new(artist).encode_wide());
+                    } else {
+                        st.has_split = false;
+                    }
+                    st.offset_px = 0;
+                    st.dir = 1;
+                    st.pause_ticks = MARQUEE_PAUSE_SHORT_OFF;
                 }
-                st.offset_px = 0;
-                st.dir = 1;
-                st.pause_ticks = MARQUEE_PAUSE_SHORT_OFF;
                 if st.text_w16.is_empty() {
                     st.text_w = 0;
                     st.title_w = 0;
@@ -1714,7 +1893,7 @@ pub unsafe extern "system" fn marquee_wnd_proc(
                     let old_font = SelectObject(st.mem_dc, font_bold.into());
                     SetBkMode(st.mem_dc, TRANSPARENT);
 
-                    if ch >= MARQUEE_STACKED_MIN_H && st.has_split {
+                    if ch >= marquee_stacked_min_h() && st.has_split {
                         let draw_line = |dc: HDC,
                                          buf: &mut Vec<u16>,
                                          line_w: i32,
@@ -1886,32 +2065,125 @@ pub unsafe extern "system" fn cover_wnd_proc(
     }
 }
 
-/// Draws dark rounded buttons using cached GDI handles (0 per-draw kernel GDI allocations!).
+/// Draws dark rounded buttons and razor-sharp analytical SDF vector icons (0 blurry scaling,
+/// 0 per-draw kernel GDI handle allocations!).
 pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
-    let g = GDI.with(|c| c.get());
-    if !g.initialized {
+    let w = dis.rcItem.right - dis.rcItem.left;
+    let h = dis.rcItem.bottom - dis.rcItem.top;
+    if w <= 0 || h <= 0 {
         return;
     }
     let id = dis.CtlID as usize;
     let is_pressed = (dis.itemState.0 & ODS_SELECTED.0) != 0;
     let is_disabled = (dis.itemState.0 & ODS_DISABLED.0) != 0;
+    let s = (super::current_dpi() as f32 / 96.0).clamp(1.0, 3.0);
 
-    if id == ID_BTN_CLEAR_SEARCH || id == ID_BTN_CLEAR_QUEUE_SEARCH {
-        FillRect(dis.hDC, &dis.rcItem, g.br_edit);
-        let cx = (dis.rcItem.left + dis.rcItem.right) / 2;
-        let cy = (dis.rcItem.top + dis.rcItem.bottom) / 2;
-        let r = if id == ID_BTN_CLEAR_SEARCH { 4 } else { 3 };
-        let pen = if is_pressed { g.pen_text_2 } else { g.pen_muted_2 };
-        let op = SelectObject(dis.hDC, pen.into());
-        let _ = MoveToEx(dis.hDC, cx - r, cy - r, None);
-        let _ = LineTo(dis.hDC, cx + r + 1, cy + r + 1);
-        let _ = MoveToEx(dis.hDC, cx + r, cy - r, None);
-        let _ = LineTo(dis.hDC, cx - r - 1, cy + r + 1);
-        SelectObject(dis.hDC, op);
+    if id == ID_BTN_MY_MUSIC {
+        let (is_active, label) = APP.with(|a| {
+            a.try_borrow()
+                .ok()
+                .and_then(|b| {
+                    let app = b.as_ref()?;
+                    let active = app
+                        .playlists
+                        .get(app.active_playlist_idx)
+                        .is_some_and(|p| p.id == -1);
+                    Some((active, super::i18n::tr(app.cfg.english).all_music))
+                })
+                .unwrap_or((false, "Моя музыка"))
+        });
+        let g = GDI.with(|c| c.get());
+        let th = THEME.with(|t| t.get());
+        if g.initialized {
+            let saved_dc = SaveDC(dis.hDC);
+            let _ = IntersectClipRect(
+                dis.hDC,
+                dis.rcItem.left,
+                dis.rcItem.top,
+                dis.rcItem.right,
+                dis.rcItem.bottom,
+            );
+            FillRect(dis.hDC, &dis.rcItem, g.br_bg);
+            let (bg_clr, fg_clr) = if is_pressed {
+                let pal = th.palette;
+                let op = SelectObject(dis.hDC, g.pen_btn_active.into());
+                let ob = SelectObject(dis.hDC, g.br_btn_active.into());
+                let _ = RoundRect(dis.hDC, dis.rcItem.left + 1, dis.rcItem.top + 1, dis.rcItem.right - 1, dis.rcItem.bottom - 1, 10, 10);
+                SelectObject(dis.hDC, op);
+                SelectObject(dis.hDC, ob);
+                (pal.btn_active, pal.accent_txt)
+            } else if is_active {
+                let pal = th.palette;
+                let op = SelectObject(dis.hDC, g.pen_accent_row.into());
+                let ob = SelectObject(dis.hDC, g.br_accent_row.into());
+                let _ = RoundRect(dis.hDC, dis.rcItem.left + 1, dis.rcItem.top + 1, dis.rcItem.right - 1, dis.rcItem.bottom - 1, 10, 10);
+                SelectObject(dis.hDC, op);
+                SelectObject(dis.hDC, ob);
+                (pal.accent_row, pal.accent_txt)
+            } else {
+                let op = SelectObject(dis.hDC, g.pen_btn_border.into());
+                let ob = SelectObject(dis.hDC, g.br_btn.into());
+                let _ = RoundRect(dis.hDC, dis.rcItem.left + 1, dis.rcItem.top + 1, dis.rcItem.right - 1, dis.rcItem.bottom - 1, 10, 10);
+                SelectObject(dis.hDC, op);
+                SelectObject(dis.hDC, ob);
+                (CLR_BTN_BG, CLR_TEXT)
+            };
+            let icon_px = (24.0 * s).round() as i32;
+            let ix = dis.rcItem.left + (10.0 * s).round() as i32;
+            let iy = dis.rcItem.top + ((h - icon_px) / 2).max(0);
+            let cx = icon_px as f32 * 0.5;
+            let cy = icon_px as f32 * 0.5;
+            aa_icons::render_to_dc(dis.hDC, ix, iy, icon_px, icon_px, |cv| {
+                cv.clear(bg_clr);
+                cv.blend_sdf(fg_clr, |x, y| {
+                    let head = aa_icons::sd_circle(x, y, cx - 2.6 * s, cy + 3.6 * s, 2.65 * s);
+                    let stem = aa_icons::sd_round_box(x, y, cx - 0.6 * s, cy - 1.1 * s, 0.85 * s, 5.0 * s, 0.45 * s);
+                    let beam = aa_icons::sd_segment(x, y, cx - 0.6 * s, cy - 5.7 * s, cx + 4.1 * s, cy - 4.0 * s) - 1.0 * s;
+                    let tail = aa_icons::sd_segment(x, y, cx + 4.1 * s, cy - 4.0 * s, cx + 4.1 * s, cy + 2.1 * s) - 0.85 * s;
+                    let head2 = aa_icons::sd_circle(x, y, cx + 2.2 * s, cy + 2.4 * s, 2.25 * s);
+                    head.min(stem).min(beam).min(tail).min(head2)
+                });
+            });
+            let text_left = ix + icon_px + (8.0 * s).round() as i32;
+            let old_font = SelectObject(dis.hDC, th.font_bold.into());
+            SetBkMode(dis.hDC, TRANSPARENT);
+            SetTextColor(dis.hDC, COLORREF(fg_clr));
+            let mut trc = RECT {
+                left: text_left,
+                top: dis.rcItem.top,
+                right: (dis.rcItem.right - 8).max(text_left),
+                bottom: dis.rcItem.bottom,
+            };
+            draw_text_cached(
+                dis.hDC,
+                label,
+                &mut trc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(dis.hDC, old_font);
+            let _ = RestoreDC(dis.hDC, saved_dc);
+        }
         return;
     }
 
-    let (is_playing_now, is_accent, cur_in_lib) = APP.with(|a| {
+    if id == ID_BTN_CLEAR_SEARCH || id == ID_BTN_CLEAR_QUEUE_SEARCH {
+        let fg = if is_pressed { CLR_TEXT } else { CLR_MUTED };
+        let r = if id == ID_BTN_CLEAR_SEARCH { 3.6 * s } else { 2.9 * s };
+        let stroke = 0.8 * s;
+        let cx = w as f32 * 0.5;
+        let cy = h as f32 * 0.5;
+        aa_icons::render_to_dc(dis.hDC, dis.rcItem.left, dis.rcItem.top, w, h, |cv| {
+            cv.clear(CLR_EDIT_BG);
+            cv.blend_sdf(fg, |x, y| {
+                let d1 = aa_icons::sd_segment(x, y, cx - r, cy - r, cx + r, cy + r);
+                let d2 = aa_icons::sd_segment(x, y, cx + r, cy - r, cx - r, cy + r);
+                d1.min(d2) - stroke
+            });
+        });
+        return;
+    }
+
+    let (is_playing_now, is_accent, cur_in_lib, repeat_mode) = APP.with(|a| {
         a.try_borrow()
             .ok()
             .and_then(|b| {
@@ -1923,313 +2195,254 @@ pub unsafe fn draw_dark_button(dis: &DRAWITEMSTRUCT) {
                 let accent = id == ID_BTN_SHUFFLE_ALL
                     || match id {
                         ID_BTN_SHUFFLE => app.cfg.shuffle,
-                        ID_BTN_REPEAT => app.cfg.repeat_one,
+                        ID_BTN_REPEAT => app.cfg.repeat_mode != crate::config::RepeatMode::Off,
                         ID_BTN_PLAY_PAUSE => playing,
+                        ID_BTN_EQ => app
+                            .audio
+                            .as_ref()
+                            .is_some_and(|e| e.state.eq.is_active()),
                         _ => false,
                     };
-                Some((playing, accent, app.is_current_in_library()))
+                Some((
+                    playing,
+                    accent,
+                    app.is_current_in_library(),
+                    app.cfg.repeat_mode,
+                ))
             })
-            .unwrap_or((false, id == ID_BTN_SHUFFLE_ALL, false))
+            .unwrap_or((
+                false,
+                id == ID_BTN_SHUFFLE_ALL,
+                false,
+                crate::config::RepeatMode::Off,
+            ))
     });
 
-    let fill_br = if is_disabled {
-        g.br_bg
+    let pal = THEME.with(|t| t.get().palette);
+    let fill_clr = if is_disabled {
+        CLR_BG
     } else if is_pressed {
-        g.br_btn_press
+        CLR_BTN_PRESS
     } else if is_accent {
-        g.br_btn_active
+        pal.btn_active
     } else {
-        g.br_btn
+        CLR_BTN_BG
     };
-    let border_pen = if is_accent {
-        g.pen_accent
+    let border_clr = if is_accent {
+        pal.accent
     } else {
-        g.pen_btn_border
+        CLR_BTN_BORDER
     };
     let fg_clr = if is_disabled { CLR_MUTED } else { CLR_TEXT };
-    let ipen = if is_disabled { g.pen_muted_2 } else { g.pen_text_2 };
-    let ipen1 = if is_disabled { g.pen_muted_1 } else { g.pen_text_1 };
-    let ibrush = if is_disabled { g.br_muted } else { g.br_text };
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+    let hw = (w as f32 * 0.5) - 0.5;
+    let hh = (h as f32 * 0.5) - 0.5;
+    let btn_r = 5.0 * s;
 
-    FillRect(dis.hDC, &dis.rcItem, g.br_bg);
-    let old_p = SelectObject(dis.hDC, border_pen.into());
-    let old_b = SelectObject(dis.hDC, fill_br.into());
-    let _ = RoundRect(
-        dis.hDC,
-        dis.rcItem.left,
-        dis.rcItem.top,
-        dis.rcItem.right,
-        dis.rcItem.bottom,
-        8,
-        8,
-    );
-    SelectObject(dis.hDC, old_p);
-    SelectObject(dis.hDC, old_b);
-
-    let cx = (dis.rcItem.left + dis.rcItem.right) / 2;
-    let cy = (dis.rcItem.top + dis.rcItem.bottom) / 2;
-
-    match id {
+    let is_icon_btn = matches!(
+        id,
         ID_BTN_PREV
-        | ID_BTN_PLAY_PAUSE
-        | ID_BTN_NEXT
-        | ID_BTN_SHUFFLE
-        | ID_BTN_REPEAT
-        | ID_BTN_LIB_ACTION
-        | ID_BTN_ACCOUNT => {
-            let op = SelectObject(dis.hDC, ipen1.into());
-            let ob = SelectObject(dis.hDC, ibrush.into());
+            | ID_BTN_PLAY_PAUSE
+            | ID_BTN_NEXT
+            | ID_BTN_SHUFFLE
+            | ID_BTN_REPEAT
+            | ID_BTN_EQ
+            | ID_BTN_LIB_ACTION
+            | ID_BTN_ACCOUNT
+    );
 
-            match id {
-                ID_BTN_PREV => {
-                    FillRect(
-                        dis.hDC,
-                        &RECT {
-                            left: cx - 7,
-                            top: cy - 5,
-                            right: cx - 4,
-                            bottom: cy + 6,
-                        },
-                        ibrush,
+    aa_icons::render_to_dc(dis.hDC, dis.rcItem.left, dis.rcItem.top, w, h, |cv| {
+        cv.clear(CLR_BG);
+        cv.round_rect_filled_bordered(cx, cy, hw, hh, btn_r, 1.0, fill_clr, border_clr);
+        if !is_icon_btn {
+            return;
+        }
+        let st = 0.85 * s;
+        match id {
+            ID_BTN_PREV => {
+                cv.blend_sdf(fg_clr, |x, y| {
+                    let bar = aa_icons::sd_round_box(x, y, cx - 4.7 * s, cy, 1.05 * s, 5.1 * s, 0.45 * s);
+                    let tri = aa_icons::sd_triangle(
+                        x,
+                        y,
+                        (cx - 2.6 * s, cy),
+                        (cx + 5.2 * s, cy - 5.1 * s),
+                        (cx + 5.2 * s, cy + 5.1 * s),
                     );
-                    let tri = [
-                        POINT { x: cx - 3, y: cy },
-                        POINT { x: cx + 6, y: cy - 5 },
-                        POINT { x: cx + 6, y: cy + 5 },
-                    ];
-                    let _ = Polygon(dis.hDC, &tri);
-                }
-                ID_BTN_NEXT => {
-                    let tri = [
-                        POINT { x: cx - 6, y: cy - 5 },
-                        POINT { x: cx + 3, y: cy },
-                        POINT { x: cx - 6, y: cy + 5 },
-                    ];
-                    let _ = Polygon(dis.hDC, &tri);
-                    FillRect(
-                        dis.hDC,
-                        &RECT {
-                            left: cx + 4,
-                            top: cy - 5,
-                            right: cx + 7,
-                            bottom: cy + 6,
-                        },
-                        ibrush,
-                    );
-                }
-                ID_BTN_PLAY_PAUSE => {
-                    if is_playing_now {
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx - 5,
-                                top: cy - 6,
-                                right: cx - 1,
-                                bottom: cy + 6,
-                            },
-                            ibrush,
-                        );
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx + 2,
-                                top: cy - 6,
-                                right: cx + 6,
-                                bottom: cy + 6,
-                            },
-                            ibrush,
-                        );
-                    } else {
-                        let tri = [
-                            POINT { x: cx - 4, y: cy - 6 },
-                            POINT { x: cx + 7, y: cy },
-                            POINT { x: cx - 4, y: cy + 6 },
-                        ];
-                        let _ = Polygon(dis.hDC, &tri);
-                    }
-                }
-                ID_BTN_SHUFFLE => {
-                    SelectObject(dis.hDC, ipen.into());
-                    let _ = MoveToEx(dis.hDC, cx - 7, cy - 4, None);
-                    let _ = LineTo(dis.hDC, cx - 2, cy - 4);
-                    let _ = LineTo(dis.hDC, cx + 3, cy + 4);
-                    let _ = LineTo(dis.hDC, cx + 7, cy + 4);
-                    let _ = MoveToEx(dis.hDC, cx - 7, cy + 4, None);
-                    let _ = LineTo(dis.hDC, cx - 2, cy + 4);
-                    let _ = LineTo(dis.hDC, cx + 3, cy - 4);
-                    let _ = LineTo(dis.hDC, cx + 7, cy - 4);
-                    SelectObject(dis.hDC, ipen1.into());
-                    let _ = Polygon(
-                        dis.hDC,
-                        &[
-                            POINT { x: cx + 5, y: cy - 7 },
-                            POINT { x: cx + 9, y: cy - 4 },
-                            POINT { x: cx + 5, y: cy - 1 },
-                        ],
-                    );
-                    let _ = Polygon(
-                        dis.hDC,
-                        &[
-                            POINT { x: cx + 5, y: cy + 1 },
-                            POINT { x: cx + 9, y: cy + 4 },
-                            POINT { x: cx + 5, y: cy + 7 },
-                        ],
-                    );
-                }
-                ID_BTN_REPEAT => {
-                    SelectObject(dis.hDC, ipen.into());
-                    let _ = MoveToEx(dis.hDC, cx - 6, cy + 1, None);
-                    let _ = LineTo(dis.hDC, cx - 6, cy - 4);
-                    let _ = LineTo(dis.hDC, cx + 5, cy - 4);
-                    let _ = MoveToEx(dis.hDC, cx + 6, cy - 1, None);
-                    let _ = LineTo(dis.hDC, cx + 6, cy + 4);
-                    let _ = LineTo(dis.hDC, cx - 5, cy + 4);
-                    SelectObject(dis.hDC, ipen1.into());
-                    let _ = Polygon(
-                        dis.hDC,
-                        &[
-                            POINT { x: cx + 4, y: cy - 7 },
-                            POINT { x: cx + 8, y: cy - 4 },
-                            POINT { x: cx + 4, y: cy - 1 },
-                        ],
-                    );
-                    let _ = Polygon(
-                        dis.hDC,
-                        &[
-                            POINT { x: cx - 4, y: cy + 1 },
-                            POINT { x: cx - 8, y: cy + 4 },
-                            POINT { x: cx - 4, y: cy + 7 },
-                        ],
-                    );
-                    let _ = MoveToEx(dis.hDC, cx, cy - 2, None);
-                    let _ = LineTo(dis.hDC, cx, cy + 3);
-                    let _ = MoveToEx(dis.hDC, cx - 1, cy - 1, None);
-                    let _ = LineTo(dis.hDC, cx, cy - 2);
-                }
-                ID_BTN_ACCOUNT => {
-                    let tooth_r = 7.0f32;
-                    let ir = 5;
-                    for i in 0..8 {
-                        let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
-                        let tx = cx + (ang.cos() * tooth_r).round() as i32;
-                        let ty = cy + (ang.sin() * tooth_r).round() as i32;
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: tx - 1,
-                                top: ty - 1,
-                                right: tx + 2,
-                                bottom: ty + 2,
-                            },
-                            ibrush,
-                        );
-                    }
-                    SelectObject(dis.hDC, ipen.into());
-                    SelectObject(dis.hDC, fill_br.into());
-                    let _ = Ellipse(dis.hDC, cx - ir, cy - ir, cx + ir + 1, cy + ir + 1);
-                }
-                ID_BTN_LIB_ACTION => {
-                    if cur_in_lib {
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx - 6,
-                                top: cy - 4,
-                                right: cx + 6,
-                                bottom: cy - 2,
-                            },
-                            ibrush,
-                        );
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx - 2,
-                                top: cy - 6,
-                                right: cx + 2,
-                                bottom: cy - 4,
-                            },
-                            ibrush,
-                        );
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx - 4,
-                                top: cy - 1,
-                                right: cx - 3,
-                                bottom: cy + 5,
-                            },
-                            ibrush,
-                        );
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx + 3,
-                                top: cy - 1,
-                                right: cx + 4,
-                                bottom: cy + 5,
-                            },
-                            ibrush,
-                        );
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx - 4,
-                                top: cy + 5,
-                                right: cx + 4,
-                                bottom: cy + 6,
-                            },
-                            ibrush,
-                        );
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx - 1,
-                                top: cy,
-                                right: cx + 1,
-                                bottom: cy + 4,
-                            },
-                            ibrush,
-                        );
-                    } else {
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx - 5,
-                                top: cy - 1,
-                                right: cx + 5,
-                                bottom: cy + 1,
-                            },
-                            ibrush,
-                        );
-                        FillRect(
-                            dis.hDC,
-                            &RECT {
-                                left: cx - 1,
-                                top: cy - 5,
-                                right: cx + 1,
-                                bottom: cy + 5,
-                            },
-                            ibrush,
-                        );
-                    }
-                }
-                _ => {}
+                    bar.min(tri)
+                });
             }
+            ID_BTN_NEXT => {
+                cv.blend_sdf(fg_clr, |x, y| {
+                    let tri = aa_icons::sd_triangle(
+                        x,
+                        y,
+                        (cx - 5.2 * s, cy - 5.1 * s),
+                        (cx + 2.6 * s, cy),
+                        (cx - 5.2 * s, cy + 5.1 * s),
+                    );
+                    let bar = aa_icons::sd_round_box(x, y, cx + 4.7 * s, cy, 1.05 * s, 5.1 * s, 0.45 * s);
+                    bar.min(tri)
+                });
+            }
+            ID_BTN_PLAY_PAUSE => {
+                if is_playing_now {
+                    cv.blend_sdf(fg_clr, |x, y| {
+                        let b1 = aa_icons::sd_round_box(x, y, cx - 3.1 * s, cy, 1.45 * s, 5.4 * s, 0.65 * s);
+                        let b2 = aa_icons::sd_round_box(x, y, cx + 3.1 * s, cy, 1.45 * s, 5.4 * s, 0.65 * s);
+                        b1.min(b2)
+                    });
+                } else {
+                    cv.blend_sdf(fg_clr, |x, y| {
+                        aa_icons::sd_triangle(
+                            x,
+                            y,
+                            (cx - 4.0 * s, cy - 5.7 * s),
+                            (cx + 6.0 * s, cy),
+                            (cx - 4.0 * s, cy + 5.7 * s),
+                        )
+                    });
+                }
+            }
+            ID_BTN_SHUFFLE => {
+                cv.blend_sdf(fg_clr, |x, y| {
+                    // Clean crossing S-paths
+                    let a1 = aa_icons::sd_segment(x, y, cx - 6.8 * s, cy - 3.6 * s, cx - 2.4 * s, cy - 3.6 * s);
+                    let a2 = aa_icons::sd_segment(x, y, cx - 2.4 * s, cy - 3.6 * s, cx + 2.4 * s, cy + 3.6 * s);
+                    let a3 = aa_icons::sd_segment(x, y, cx + 2.4 * s, cy + 3.6 * s, cx + 5.6 * s, cy + 3.6 * s);
+                    let b1 = aa_icons::sd_segment(x, y, cx - 6.8 * s, cy + 3.6 * s, cx - 2.4 * s, cy + 3.6 * s);
+                    let b2 = aa_icons::sd_segment(x, y, cx - 2.4 * s, cy + 3.6 * s, cx + 2.4 * s, cy - 3.6 * s);
+                    let b3 = aa_icons::sd_segment(x, y, cx + 2.4 * s, cy - 3.6 * s, cx + 5.6 * s, cy - 3.6 * s);
+                    let line_d = a1.min(a2).min(a3).min(b1).min(b2).min(b3) - st;
+                    let h1 = aa_icons::sd_triangle(
+                        x,
+                        y,
+                        (cx + 4.4 * s, cy - 6.2 * s),
+                        (cx + 8.0 * s, cy - 3.6 * s),
+                        (cx + 4.4 * s, cy - 1.0 * s),
+                    );
+                    let h2 = aa_icons::sd_triangle(
+                        x,
+                        y,
+                        (cx + 4.4 * s, cy + 1.0 * s),
+                        (cx + 8.0 * s, cy + 3.6 * s),
+                        (cx + 4.4 * s, cy + 6.2 * s),
+                    );
+                    line_d.min(h1).min(h2)
+                });
+            }
+            ID_BTN_REPEAT => {
+                let show_one = repeat_mode == crate::config::RepeatMode::One;
+                cv.blend_sdf(fg_clr, |x, y| {
+                    // Clean rounded loop with opposing arrowheads (+ tiny '1' only in RepeatMode::One)
+                    let loop_d = aa_icons::sd_round_box(x, y, cx, cy, 5.8 * s, 3.8 * s, 2.2 * s).abs() - st;
+                    // Open subtle notches behind arrowheads so the heads read razor-sharp
+                    let top_gap = x > cx + 2.8 * s && y < cy - 1.8 * s;
+                    let bot_gap = x < cx - 2.8 * s && y > cy + 1.8 * s;
+                    let ring = if top_gap || bot_gap { 10.0 } else { loop_d };
+                    let h1 = aa_icons::sd_triangle(
+                        x,
+                        y,
+                        (cx + 2.3 * s, cy - 6.4 * s),
+                        (cx + 6.0 * s, cy - 3.8 * s),
+                        (cx + 2.3 * s, cy - 1.2 * s),
+                    );
+                    let h2 = aa_icons::sd_triangle(
+                        x,
+                        y,
+                        (cx - 2.3 * s, cy + 1.2 * s),
+                        (cx - 6.0 * s, cy + 3.8 * s),
+                        (cx - 2.3 * s, cy + 6.4 * s),
+                    );
+                    let base = ring.min(h1).min(h2);
+                    if show_one {
+                        let one_v = aa_icons::sd_segment(x, y, cx + 0.2 * s, cy - 1.8 * s, cx + 0.2 * s, cy + 2.0 * s) - 0.62 * s;
+                        let one_t = aa_icons::sd_segment(x, y, cx - 1.0 * s, cy - 0.9 * s, cx + 0.2 * s, cy - 1.8 * s) - 0.55 * s;
+                        base.min(one_v).min(one_t)
+                    } else {
+                        base
+                    }
+                });
+            }
+            ID_BTN_ACCOUNT => {
+                // Crisp vector 8-tooth gear
+                cv.blend_sdf(fg_clr, |x, y| {
+                    let ring = aa_icons::sd_circle(x, y, cx, cy, 4.3 * s).abs() - 1.15 * s;
+                    let mut teeth = 10.0f32;
+                    for i in 0..8 {
+                        let ang = i as f32 * std::f32::consts::FRAC_PI_4;
+                        let ax = cx + ang.cos() * 4.7 * s;
+                        let ay = cy + ang.sin() * 4.7 * s;
+                        let bx = cx + ang.cos() * 6.5 * s;
+                        let by = cy + ang.sin() * 6.5 * s;
+                        teeth = teeth.min(aa_icons::sd_segment(x, y, ax, ay, bx, by) - 1.15 * s);
+                    }
+                    ring.min(teeth)
+                });
+            }
+            ID_BTN_EQ => {
+                // Crisp 3-band vector equalizer with clean cutout gap around each knob
+                let xs = [cx - 4.8 * s, cx, cx + 4.8 * s];
+                let knobs = [cy - 1.8 * s, cy + 2.0 * s, cy - 2.6 * s];
+                cv.blend_sdf(fg_clr, |x, y| {
+                    let mut d = 10.0f32;
+                    for i in 0..3 {
+                        let stem = aa_icons::sd_round_box(x, y, xs[i], cy, 0.72 * s, 5.5 * s, 0.5 * s);
+                        let cut = aa_icons::sd_circle(x, y, xs[i], knobs[i], 2.9 * s);
+                        let stem_cut = stem.max(-cut);
+                        let knob = aa_icons::sd_circle(x, y, xs[i], knobs[i], 1.75 * s);
+                        d = d.min(stem_cut).min(knob);
+                    }
+                    d
+                });
+            }
+            ID_BTN_LIB_ACTION => {
+                if cur_in_lib {
+                    // Crisp vector trash can (handle + lid + rounded bin outline + inner ribs)
+                    cv.blend_sdf(fg_clr, |x, y| {
+                        let handle = aa_icons::sd_round_box(x, y, cx, cy - 5.1 * s, 1.9 * s, 0.9 * s, 0.45 * s).abs() - 0.55 * s;
+                        let handle_top = if y < cy - 3.6 * s { handle } else { 10.0 };
+                        let lid = aa_icons::sd_round_box(x, y, cx, cy - 3.6 * s, 5.2 * s, 0.72 * s, 0.5 * s);
+                        let body = aa_icons::sd_round_box(x, y, cx, cy + 1.4 * s, 3.8 * s, 4.1 * s, 1.0 * s).abs() - 0.68 * s;
+                        let body_clip = if y >= cy - 2.6 * s { body } else { 10.0 };
+                        let rib1 = aa_icons::sd_segment(x, y, cx - 1.4 * s, cy - 0.8 * s, cx - 1.4 * s, cy + 3.4 * s) - 0.58 * s;
+                        let rib2 = aa_icons::sd_segment(x, y, cx + 1.4 * s, cy - 0.8 * s, cx + 1.4 * s, cy + 3.4 * s) - 0.58 * s;
+                        handle_top.min(lid).min(body_clip).min(rib1).min(rib2)
+                    });
+                } else {
+                    // Crisp rounded vector '+'
+                    cv.blend_sdf(fg_clr, |x, y| {
+                        let hbar = aa_icons::sd_round_box(x, y, cx, cy, 5.2 * s, 0.92 * s, 0.5 * s);
+                        let vbar = aa_icons::sd_round_box(x, y, cx, cy, 0.92 * s, 5.2 * s, 0.5 * s);
+                        hbar.min(vbar)
+                    });
+                }
+            }
+            _ => {}
+        }
+    });
 
-            SelectObject(dis.hDC, op);
-            SelectObject(dis.hDC, ob);
-        }
-        _ => {
-            let txt = get_text(dis.hwndItem);
-            SetBkMode(dis.hDC, TRANSPARENT);
-            SetTextColor(dis.hDC, COLORREF(fg_clr));
-            let mut rc = dis.rcItem;
-            draw_text_cached(
-                dis.hDC,
-                &txt,
-                &mut rc,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-            );
-        }
+    if !is_icon_btn {
+        SetBkMode(dis.hDC, TRANSPARENT);
+        SetTextColor(dis.hDC, COLORREF(fg_clr));
+        let mut rc = dis.rcItem;
+        PAINT_WBUF.with(|buf| {
+            let mut wbuf = buf.borrow_mut();
+            let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextLengthW(dis.hwndItem);
+            if len <= 0 {
+                return;
+            }
+            wbuf.resize(len as usize + 1, 0);
+            let got = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(dis.hwndItem, &mut wbuf);
+            if got > 0 {
+                let _ = DrawTextW(
+                    dis.hDC,
+                    &mut wbuf[..got as usize],
+                    &mut rc,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        });
     }
 }

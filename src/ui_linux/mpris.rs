@@ -82,7 +82,7 @@ struct MprisSnapshot {
     position_us: i64,
     volume: f64,
     shuffle: bool,
-    repeat_one: bool,
+    repeat_mode: crate::config::RepeatMode,
 }
 
 pub struct MprisController {
@@ -94,7 +94,24 @@ pub struct MprisController {
     last_meta_key: (i64, i64),
     last_status: &'static str,
     last_shuffle: bool,
-    last_repeat: bool,
+    last_repeat: crate::config::RepeatMode,
+    last_volume: f64,
+}
+
+impl Drop for MprisController {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if let Some(id) = self._reg_root.take() {
+                let _ = conn.unregister_object(id);
+            }
+            if let Some(id) = self._reg_player.take() {
+                let _ = conn.unregister_object(id);
+            }
+        }
+        if let Some(oid) = self._owner_id.take() {
+            gio::bus_unown_name(oid);
+        }
+    }
 }
 
 impl MprisController {
@@ -181,7 +198,7 @@ impl MprisController {
                 let s = snap_p.borrow();
                 match prop {
                     "PlaybackStatus" => s.status.to_variant(),
-                    "LoopStatus" => if s.repeat_one { "Track" } else { "None" }.to_variant(),
+                    "LoopStatus" => s.repeat_mode.mpris_loop_status().to_variant(),
                     "Rate" | "MinimumRate" | "MaximumRate" => 1.0f64.to_variant(),
                     "Shuffle" => s.shuffle.to_variant(),
                     "Volume" => s.volume.clamp(0.0, 1.0).to_variant(),
@@ -195,6 +212,9 @@ impl MprisController {
             .set_property(move |_, _, _, _, prop, val| {
                 if prop == "Volume" {
                     if let Some(v) = val.get::<f64>() {
+                        if !v.is_finite() {
+                            return false;
+                        }
                         let c = v.clamp(0.0, 1.0);
                         snap_s.borrow_mut().volume = c;
                         cb_s(MprisCommand::SetVolume(c));
@@ -215,7 +235,8 @@ impl MprisController {
             last_meta_key: (0, 0),
             last_status: "Stopped",
             last_shuffle: false,
-            last_repeat: false,
+            last_repeat: crate::config::RepeatMode::Off,
+            last_volume: 0.8,
         }
     }
 
@@ -229,7 +250,14 @@ impl MprisController {
             last_meta_key: (0, 0),
             last_status: "Stopped",
             last_shuffle: false,
-            last_repeat: false,
+            last_repeat: crate::config::RepeatMode::Off,
+            last_volume: 0.8,
+        }
+    }
+
+    pub fn set_position_us(&self, pos_ms: u64) {
+        if let Ok(mut s) = self.snap.try_borrow_mut() {
+            s.position_us = pos_ms.saturating_mul(1000).min(i64::MAX as u64) as i64;
         }
     }
 
@@ -242,7 +270,7 @@ impl MprisController {
         dur_ms: u64,
         volume: f64,
         shuffle: bool,
-        repeat_one: bool,
+        repeat_mode: crate::config::RepeatMode,
     ) {
         let status = if !active {
             "Stopped"
@@ -252,26 +280,36 @@ impl MprisController {
             "Paused"
         };
         let key = track.map_or((0, 0), |t| (t.owner_id, t.id));
+        let vol_clean = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            self.last_volume
+        };
         let meta_changed = key != self.last_meta_key;
         let status_changed = status != self.last_status;
-        let flags_changed = shuffle != self.last_shuffle || repeat_one != self.last_repeat;
+        let flags_changed = shuffle != self.last_shuffle || repeat_mode != self.last_repeat;
+        let vol_changed = (vol_clean - self.last_volume).abs() > 0.005;
 
         {
             let mut s = self.snap.borrow_mut();
             s.status = status;
-            s.volume = volume.clamp(0.0, 1.0);
+            s.volume = vol_clean;
             s.shuffle = shuffle;
-            s.repeat_one = repeat_one;
-            s.position_us = (pos_ms.saturating_mul(1000)) as i64;
-            s.length_us = (dur_ms.saturating_mul(1000)) as i64;
+            s.repeat_mode = repeat_mode;
+            s.position_us = pos_ms.saturating_mul(1000).min(i64::MAX as u64) as i64;
+            s.length_us = dur_ms.saturating_mul(1000).min(i64::MAX as u64) as i64;
             if meta_changed {
                 if let Some(t) = track {
                     s.title = t.title.to_string();
                     s.artist = t.artist.to_string();
                     s.art_url = t.cover_url.as_ref().map(|u| u.to_string());
+                    let oid_part = if t.owner_id < 0 {
+                        format!("n{}", t.owner_id.unsigned_abs())
+                    } else {
+                        t.owner_id.to_string()
+                    };
                     s.track_id = format!(
-                        "/com/zxc5564/vktiny/track/{}_{}",
-                        t.owner_id.unsigned_abs(),
+                        "/com/zxc5564/vktiny/track/{oid_part}_{}",
                         t.id.unsigned_abs()
                     );
                 } else {
@@ -283,13 +321,14 @@ impl MprisController {
             }
         }
 
-        if !meta_changed && !status_changed && !flags_changed {
+        if !meta_changed && !status_changed && !flags_changed && !vol_changed {
             return;
         }
         self.last_meta_key = key;
         self.last_status = status;
         self.last_shuffle = shuffle;
-        self.last_repeat = repeat_one;
+        self.last_repeat = repeat_mode;
+        self.last_volume = vol_clean;
 
         let Some(ref conn) = self.conn else {
             return;
@@ -307,8 +346,11 @@ impl MprisController {
                 changed.insert("Shuffle", shuffle.to_variant());
                 changed.insert(
                     "LoopStatus",
-                    if repeat_one { "Track" } else { "None" }.to_variant(),
+                    repeat_mode.mpris_loop_status().to_variant(),
                 );
+            }
+            if vol_changed {
+                changed.insert("Volume", vol_clean.to_variant());
             }
         }
         let invalidated: Vec<&str> = Vec::new();

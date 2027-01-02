@@ -1,18 +1,18 @@
 //! Tiny album cover loader using built-in Windows WIC (`Win32_Graphics_Imaging`).
 //! Zero external image crates (~15 KB binary impact), exactly one 48x48 BGRA bitmap in RAM (~9 KB).
 
-use crate::vk_api::{build_http_agent, DESKTOP_UA};
+use crate::http;
+use crate::vk_api::DESKTOP_UA;
 use std::io::Read;
 #[cfg(windows)]
 use std::ptr;
-use std::sync::OnceLock;
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HDC,
 };
 #[cfg(windows)]
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
     WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
@@ -26,7 +26,7 @@ pub const COVER_PX: u32 = 48;
 /// One download & cache file serves Track List, Queue, VK Search, AND the bottom player!
 pub const THUMB_PX: u32 = COVER_PX;
 pub const THUMB_BYTES: usize = (THUMB_PX * THUMB_PX * 4) as usize;
-pub const LIST_RAM_PX: u32 = 32;
+pub const LIST_RAM_PX: u32 = 40;
 pub const LIST_RAM_BYTES: usize = (LIST_RAM_PX * LIST_RAM_PX * 4) as usize;
 
 /// Fast 64-bit FNV-1a content hash for deduplicating identical album covers in RAM.
@@ -40,30 +40,32 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Smooth area-average downscale `48x48 -> 32x32` premultiplied BGRA (cuts RAM 2.25×, zero WIC!).
-pub fn downscale_48_to_32(src: &[u8]) -> Option<Box<[u8]>> {
+/// Exact integer area-average downscale `48x48 -> 40x40` premultiplied BGRA (zero WIC, crisp!).
+pub fn downscale_48_to_40(src: &[u8]) -> Option<Box<[u8]>> {
     if src.len() != THUMB_BYTES {
         return None;
     }
     let mut dst = vec![0u8; LIST_RAM_BYTES].into_boxed_slice();
-    // Exact 3:2 ratio: each 2x2 output block maps to a 3x3 input block.
-    for dy in 0..32usize {
-        let sy0 = (dy * 3) / 2;
-        let even_y = dy % 2 == 0;
-        for dx in 0..32usize {
-            let sx0 = (dx * 3) / 2;
-            let even_x = dx % 2 == 0;
-            // Weights for 2-pixel span covering 1.5 input pixels:
-            // even: [1.0, 0.5] (weights [2, 1]), odd: [0.5, 1.0] (weights [1, 2])
-            let wx = if even_x { [2u32, 1u32] } else { [1u32, 2u32] };
-            let wy = if even_y { [2u32, 1u32] } else { [1u32, 2u32] };
+    // Exact 6:5 ratio in sub-pixel units (domain 0..240):
+    // each output pixel spans 6 units, each input pixel spans 5 units -> total weight 6*6 = 36.
+    for dy in 0..40usize {
+        let oy0 = dy * 6;
+        let oy1 = oy0 + 6;
+        let sy_start = oy0 / 5;
+        let sy_end = (oy1 + 4) / 5;
+        for dx in 0..40usize {
+            let ox0 = dx * 6;
+            let ox1 = ox0 + 6;
+            let sx_start = ox0 / 5;
+            let sx_end = (ox1 + 4) / 5;
             let mut acc = [0u32; 4];
-            for oy in 0..2usize {
-                let sy = (sy0 + oy).min(47);
-                let ry = wy[oy];
-                for ox in 0..2usize {
-                    let sx = (sx0 + ox).min(47);
-                    let w = ry * wx[ox];
+            for sy in sy_start..sy_end.min(48) {
+                let iy0 = sy * 5;
+                let wy = (oy1.min(iy0 + 5) - oy0.max(iy0)) as u32;
+                for sx in sx_start..sx_end.min(48) {
+                    let ix0 = sx * 5;
+                    let wx = (ox1.min(ix0 + 5) - ox0.max(ix0)) as u32;
+                    let w = wy * wx;
                     let si = (sy * 48 + sx) * 4;
                     acc[0] += src[si] as u32 * w;
                     acc[1] += src[si + 1] as u32 * w;
@@ -71,26 +73,21 @@ pub fn downscale_48_to_32(src: &[u8]) -> Option<Box<[u8]>> {
                     acc[3] += src[si + 3] as u32 * w;
                 }
             }
-            let di = (dy * 32 + dx) * 4;
-            dst[di] = ((acc[0] + 4) / 9) as u8;
-            dst[di + 1] = ((acc[1] + 4) / 9) as u8;
-            dst[di + 2] = ((acc[2] + 4) / 9) as u8;
-            dst[di + 3] = ((acc[3] + 4) / 9) as u8;
+            let di = (dy * 40 + dx) * 4;
+            dst[di] = ((acc[0] + 18) / 36) as u8;
+            dst[di + 1] = ((acc[1] + 18) / 36) as u8;
+            dst[di + 2] = ((acc[2] + 18) / 36) as u8;
+            dst[di + 3] = ((acc[3] + 18) / 36) as u8;
         }
     }
     Some(dst)
-}
-
-fn cover_agent() -> &'static ureq::Agent {
-    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
-    AGENT.get_or_init(|| build_http_agent(8, true))
 }
 
 fn fetch_cover_bytes(url: &str, user_agent: &str, max_bytes: u64) -> Option<Vec<u8>> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return None;
     }
-    let agent = cover_agent();
+    let agent = http::shared_get_agent();
     let ua = if user_agent.is_empty() {
         DESKTOP_UA
     } else {
@@ -102,12 +99,18 @@ fn fetch_cover_bytes(url: &str, user_agent: &str, max_bytes: u64) -> Option<Vec<
         .header("Referer", "https://vk.ru/")
         .call()
         .ok()?;
-    if !(200..300).contains(&resp.status().as_u16()) {
+    if !(200..300).contains(&resp.status()) {
+        return None;
+    }
+    if resp
+        .header("content-length")
+        .and_then(|s| s.parse::<u64>().ok())
+        .is_some_and(|n| n > max_bytes)
+    {
         return None;
     }
     let mut bytes = Vec::with_capacity(24 * 1024);
-    resp.into_body()
-        .into_reader()
+    resp.into_reader()
         .take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .ok()?;
@@ -125,6 +128,11 @@ pub fn fetch_and_decode_thumb(url: &str, user_agent: &str) -> Option<Box<[u8]>> 
     let mut bgra = decode_with_wic_to_bgra(&bytes, THUMB_PX, THUMB_PX)?;
     #[cfg(target_os = "linux")]
     let mut bgra = decode_with_image_to_bgra(&bytes, THUMB_PX, THUMB_PX)?;
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let mut bgra: Box<[u8]> = {
+        let _ = bytes;
+        return None;
+    };
     apply_rounded_corner_alpha(&mut bgra, THUMB_PX as usize, 7.0);
     Some(bgra)
 }
@@ -184,10 +192,7 @@ pub fn apply_rounded_corner_alpha(buf: &mut [u8], size: usize, radius: f32) {
     let r_lim = r.ceil() as usize;
     for y in 0..size {
         if y >= r_lim && y + r_lim < size {
-            // Fast path: interior rows are 100% opaque
-            for x in 0..size {
-                buf[(y * size + x) * 4 + 3] = 255;
-            }
+            // Interior rows keep original alpha untouched (preserves transparent PNGs).
             continue;
         }
         for x in 0..size {
@@ -196,7 +201,6 @@ pub fn apply_rounded_corner_alpha(buf: &mut [u8], size: usize, radius: f32) {
             } else if (x as f32) > last - r {
                 last - r + 0.5
             } else {
-                buf[(y * size + x) * 4 + 3] = 255;
                 continue;
             };
             let cy = if (y as f32) < r {
@@ -210,7 +214,7 @@ pub fn apply_rounded_corner_alpha(buf: &mut [u8], size: usize, radius: f32) {
             let cov = (r + 0.5 - dist).clamp(0.0, 1.0);
             let idx = (y * size + x) * 4;
             if cov >= 0.999 {
-                buf[idx + 3] = 255;
+                continue;
             } else if cov <= 0.001 {
                 buf[idx] = 0;
                 buf[idx + 1] = 0;
@@ -220,7 +224,7 @@ pub fn apply_rounded_corner_alpha(buf: &mut [u8], size: usize, radius: f32) {
                 buf[idx] = ((buf[idx] as f32) * cov).round() as u8;
                 buf[idx + 1] = ((buf[idx + 1] as f32) * cov).round() as u8;
                 buf[idx + 2] = ((buf[idx + 2] as f32) * cov).round() as u8;
-                buf[idx + 3] = (255.0 * cov).round() as u8;
+                buf[idx + 3] = ((buf[idx + 3] as f32) * cov).round() as u8;
             }
         }
     }
@@ -292,7 +296,7 @@ fn decode_with_wic_to_bgra(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<Box
         let frame = decoder.GetFrame(0).ok()?;
         let (mut img_w, mut img_h) = (0u32, 0u32);
         frame.GetSize(&mut img_w, &mut img_h).ok()?;
-        if img_w == 0 || img_h == 0 || img_w > 4096 || img_h > 4096 {
+        if img_w == 0 || img_h == 0 || img_w > 2560 || img_h > 2560 {
             return None;
         }
 
@@ -300,7 +304,7 @@ fn decode_with_wic_to_bgra(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<Box
         converter
             .Initialize(
                 &frame,
-                &GUID_WICPixelFormat32bppBGRA,
+                &GUID_WICPixelFormat32bppPBGRA,
                 WICBitmapDitherTypeNone,
                 None,
                 0.0,
@@ -323,11 +327,28 @@ fn decode_with_wic_to_bgra(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<Box
 #[cfg(target_os = "linux")]
 fn decode_with_image_to_bgra(encoded: &[u8], dst_w: u32, dst_h: u32) -> Option<Box<[u8]>> {
     use image::imageops::FilterType;
-    let img = image::load_from_memory(encoded).ok()?;
-    let (iw, ih) = (img.width(), img.height());
-    if iw == 0 || ih == 0 || iw > 4096 || ih > 4096 {
+    use image::{ImageReader, Limits};
+    use std::io::Cursor;
+
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(2560);
+    limits.max_image_height = Some(2560);
+    limits.max_alloc = Some(32 * 1024 * 1024);
+
+    let mut reader = ImageReader::new(Cursor::new(encoded))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits.clone());
+    let (iw, ih) = reader.into_dimensions().ok()?;
+    if iw == 0 || ih == 0 || iw > 2560 || ih > 2560 {
         return None;
     }
+
+    let mut reader = ImageReader::new(Cursor::new(encoded))
+        .with_guessed_format()
+        .ok()?;
+    reader.limits(limits);
+    let img = reader.decode().ok()?;
     let resized = img.resize_exact(dst_w, dst_h, FilterType::CatmullRom).to_rgba8();
     let mut bgra = vec![0u8; (dst_w * dst_h * 4) as usize].into_boxed_slice();
     for (dst, src) in bgra.chunks_exact_mut(4).zip(resized.as_raw().chunks_exact(4)) {
@@ -351,19 +372,19 @@ mod tests {
         // Far corners must be transparent
         assert_eq!(buf[3], 0);
         assert_eq!(buf[((THUMB_PX - 1) * 4 + 3) as usize], 0);
-        // Center pixel must be fully opaque
+        // Center pixel preserves its original alpha and color
         let mid = ((THUMB_PX / 2) * THUMB_PX + (THUMB_PX / 2)) as usize * 4;
-        assert_eq!(buf[mid + 3], 255);
+        assert_eq!(buf[mid + 3], 200);
         assert_eq!(buf[mid], 200);
     }
 
     #[test]
-    fn downscale_48_to_32_preserves_solid_color_and_size() {
+    fn downscale_48_to_40_preserves_solid_color_and_size() {
         let mut src = vec![0u8; THUMB_BYTES];
         for px in src.chunks_exact_mut(4) {
             px.copy_from_slice(&[30, 120, 210, 255]);
         }
-        let dst = downscale_48_to_32(&src).unwrap();
+        let dst = downscale_48_to_40(&src).unwrap();
         assert_eq!(dst.len(), LIST_RAM_BYTES);
         assert_eq!(&dst[..4], &[30, 120, 210, 255]);
         assert_eq!(&dst[dst.len() - 4..], &[30, 120, 210, 255]);

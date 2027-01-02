@@ -344,7 +344,13 @@ pub fn show_qr_login_dialog(
         let st = status_lbl.clone();
         let cr = code_row.clone();
         let vb = verify_btn.clone();
+        let pc = pending_code.clone();
+        let ce = code_entry.clone();
         refresh_btn.connect_clicked(move |_| {
+            if let Ok(mut g) = pc.lock() {
+                *g = None;
+            }
+            ce.set_text("");
             cr.set_visible(false);
             vb.set_visible(false);
             st.set_text(if english {
@@ -584,12 +590,23 @@ pub fn show_listenbrainz_dialog(
     open_btn.connect_clicked(|_| open_uri("https://listenbrainz.org/settings/"));
     row.append(&open_btn);
 
+    let cancelled = Rc::new(Cell::new(false));
+    {
+        let c = cancelled.clone();
+        dlg.connect_close_request(move |_| {
+            c.set(true);
+            glib::Propagation::Proceed
+        });
+    }
+
     if has_existing {
         let rm_btn = Button::with_label(s.lb_dlg_remove);
         rm_btn.add_css_class("vk-btn");
         let dlg_cl = dlg.clone();
         let cb = on_done.clone();
+        let c = cancelled.clone();
         rm_btn.connect_clicked(move |_| {
+            c.set(true);
             cb(LbAction::Remove);
             dlg_cl.close();
         });
@@ -615,17 +632,29 @@ pub fn show_listenbrainz_dialog(
 
     {
         let dlg_cl = dlg.clone();
-        cancel_btn.connect_clicked(move |_| dlg_cl.close());
+        let c = cancelled.clone();
+        cancel_btn.connect_clicked(move |_| {
+            c.set(true);
+            dlg_cl.close();
+        });
     }
 
+    let validating = Rc::new(Cell::new(false));
     let submit = {
         let dlg_cl = dlg.clone();
         let en_cl = entry.clone();
         let ok_cl = ok_btn.clone();
         let cb = on_done;
+        let c = cancelled;
+        let v = validating;
         Rc::new(move || {
+            if v.get() || c.get() {
+                return;
+            }
             let raw = en_cl.text().to_string();
+            v.set(true);
             ok_cl.set_sensitive(false);
+            en_cl.set_sensitive(false);
             let res_slot: Arc<Mutex<Option<Result<(String, String), String>>>> =
                 Arc::new(Mutex::new(None));
             let res_bg = res_slot.clone();
@@ -639,15 +668,23 @@ pub fn show_listenbrainz_dialog(
             let en_t = en_cl.clone();
             let ok_t = ok_cl.clone();
             let cb_t = cb.clone();
+            let c_t = c.clone();
+            let v_t = v.clone();
             glib::timeout_add_local(Duration::from_millis(80), move || {
+                if c_t.get() {
+                    return glib::ControlFlow::Break;
+                }
                 let opt = res_slot.lock().ok().and_then(|mut g| g.take());
                 let Some(res) = opt else {
                     return glib::ControlFlow::Continue;
                 };
+                v_t.set(false);
                 ok_t.set_sensitive(true);
+                en_t.set_sensitive(true);
                 match res {
                     Ok((tok, user)) => {
                         en_t.set_text("");
+                        c_t.set(true);
                         cb_t(LbAction::Save(tok, user));
                         dlg_t.close();
                     }

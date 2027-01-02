@@ -26,7 +26,7 @@ use gtk4::{
 };
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -54,6 +54,8 @@ enum UiMsg {
         user_agent: String,
         duration_sec: u32,
         request_id: u64,
+        track_key: (i64, i64),
+        title: String,
     },
     VkSearchDone {
         gen: u64,
@@ -63,6 +65,7 @@ enum UiMsg {
         key: (i64, i64),
         bgra: Option<Box<[u8]>>,
         for_player: bool,
+        epoch: u64,
     },
     LibraryActionDone {
         added: bool,
@@ -134,6 +137,7 @@ struct LinuxApp {
     user_library_ids: HashSet<(i64, i64)>,
     all_tracks: Arc<[Track]>,
     filtered_indices: Vec<usize>,
+    filtered_cover_rows: HashMap<(i64, i64), Vec<usize>>,
     vk_search_tracks: Vec<Track>,
     vk_search_gen: u64,
     vk_search_debounce_ticks: u8,
@@ -169,6 +173,17 @@ struct LinuxApp {
     cover_cache: HashMap<(i64, i64), gdk::MemoryTexture>,
     cover_inflight: HashSet<(i64, i64)>,
     cover_missing: HashSet<(i64, i64)>,
+    cover_pending: VecDeque<((i64, i64), String)>,
+    cover_pending_set: HashSet<(i64, i64)>,
+    cache_epoch: Arc<AtomicU64>,
+    self_weak: Weak<RefCell<LinuxApp>>,
+    dirty_pl_model: bool,
+    dirty_tr_model: bool,
+    dirty_vk_model: bool,
+    dirty_q_model: bool,
+    dirty_tr_rows: HashSet<usize>,
+    dirty_q_rows: HashSet<usize>,
+    dirty_flush_scheduled: bool,
     is_mini: bool,
     saved_size: (i32, i32),
     mpris: Option<mpris::MprisController>,
@@ -181,12 +196,12 @@ fn push_msg(q: &Arc<Mutex<VecDeque<UiMsg>>>, msg: UiMsg) {
     }
 }
 
-fn make_texture_from_bgra(bgra: &[u8], px: i32) -> Option<gdk::MemoryTexture> {
+fn make_texture_from_bgra(bgra: Box<[u8]>, px: i32) -> Option<gdk::MemoryTexture> {
     let need = (px as usize).checked_mul(px as usize)?.checked_mul(4)?;
     if bgra.len() != need {
         return None;
     }
-    let bytes = glib::Bytes::from_owned(bgra.to_vec());
+    let bytes = glib::Bytes::from_owned(bgra.into_vec());
     Some(gdk::MemoryTexture::new(
         px,
         px,
@@ -202,7 +217,132 @@ fn replace_model_indices(model: &StringList, len: usize) {
     model.splice(0, model.n_items(), &refs);
 }
 
+fn flush_pending_models(st: &Rc<RefCell<LinuxApp>>) {
+    let (
+        pl_model,
+        pl_len,
+        tr_model,
+        tr_len,
+        tr_rows,
+        vk_model,
+        vk_len,
+        q_model,
+        q_len,
+        q_rows,
+    ) = {
+        let Ok(mut b) = st.try_borrow_mut() else {
+            let st2 = st.clone();
+            glib::idle_add_local_once(move || flush_pending_models(&st2));
+            return;
+        };
+        b.dirty_flush_scheduled = false;
+        let pl = if b.dirty_pl_model {
+            b.dirty_pl_model = false;
+            Some((b.w.pl_model.clone(), b.sidebar_rows.len()))
+        } else {
+            None
+        };
+        let (tr, tr_rows) = if b.dirty_tr_model {
+            b.dirty_tr_model = false;
+            b.dirty_tr_rows.clear();
+            (
+                Some((b.w.tr_model.clone(), b.filtered_indices.len())),
+                Vec::new(),
+            )
+        } else {
+            let rows: Vec<usize> = b.dirty_tr_rows.drain().collect();
+            ((!rows.is_empty()).then(|| (b.w.tr_model.clone(), 0)), rows)
+        };
+        let vk = if b.dirty_vk_model {
+            b.dirty_vk_model = false;
+            Some((b.w.vk_model.clone(), b.vk_search_tracks.len()))
+        } else {
+            None
+        };
+        let q_total = b
+            .queue_filter_rows
+            .as_ref()
+            .map_or_else(|| b.queue.display_len(), Vec::len);
+        let (q, q_rows) = if b.dirty_q_model {
+            b.dirty_q_model = false;
+            b.dirty_q_rows.clear();
+            (Some((b.w.q_model.clone(), q_total)), Vec::new())
+        } else {
+            let rows: Vec<usize> = b.dirty_q_rows.drain().collect();
+            ((!rows.is_empty()).then(|| (b.w.q_model.clone(), 0)), rows)
+        };
+        (
+            pl.as_ref().map(|x| x.0.clone()),
+            pl.map_or(0, |x| x.1),
+            tr.as_ref().map(|x| x.0.clone()),
+            tr.map_or(0, |x| x.1),
+            tr_rows,
+            vk.as_ref().map(|x| x.0.clone()),
+            vk.map_or(0, |x| x.1),
+            q.as_ref().map(|x| x.0.clone()),
+            q.map_or(0, |x| x.1),
+            q_rows,
+        )
+    };
+
+    // All borrows are dropped before any `StringList::splice` emits `items-changed`.
+    if let Some(m) = pl_model {
+        replace_model_indices(&m, pl_len);
+    }
+    if let Some(m) = tr_model {
+        if tr_rows.is_empty() {
+            replace_model_indices(&m, tr_len);
+        } else {
+            let n = m.n_items();
+            for vrow in tr_rows {
+                if let Ok(pos) = u32::try_from(vrow) {
+                    if pos < n {
+                        let s = vrow.to_string();
+                        m.splice(pos, 1, &[s.as_str()]);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(m) = vk_model {
+        replace_model_indices(&m, vk_len);
+    }
+    if let Some(m) = q_model {
+        if q_rows.is_empty() {
+            replace_model_indices(&m, q_len);
+        } else {
+            let n = m.n_items();
+            for vrow in q_rows {
+                if let Ok(pos) = u32::try_from(vrow) {
+                    if pos < n {
+                        let s = vrow.to_string();
+                        m.splice(pos, 1, &[s.as_str()]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl LinuxApp {
+    fn schedule_model_flush(&mut self) {
+        if self.dirty_flush_scheduled {
+            return;
+        }
+        let Some(st) = self.self_weak.upgrade() else {
+            return;
+        };
+        self.dirty_flush_scheduled = true;
+        glib::idle_add_local_once(move || flush_pending_models(&st));
+    }
+
+    fn format_err(&self, e: String) -> String {
+        if e == vk_api::AUTH_EXPIRED_ERR {
+            i18n::tr(self.cfg.english).session_expired.to_string()
+        } else {
+            e
+        }
+    }
     fn active_track(&self) -> Option<&Track> {
         if let Some(ref ext) = self.current_external_track {
             return Some(ext);
@@ -277,16 +417,20 @@ impl LinuxApp {
             }
         }
         self.sidebar_rows = rows;
-        replace_model_indices(&self.w.pl_model, self.sidebar_rows.len());
+        self.dirty_pl_model = true;
+        self.schedule_model_flush();
     }
 
     fn rebuild_filter(&mut self) {
         let q = self.w.edit_search.text().trim().to_lowercase();
         if q.is_empty() {
+            self.vk_search_debounce_ticks = 0;
+            self.vk_search_pending_query.clear();
+            self.vk_search_gen = self.vk_search_gen.wrapping_add(1);
             self.filtered_indices = (0..self.all_tracks.len()).collect();
             self.w.vk_box.set_visible(false);
             self.vk_search_tracks.clear();
-            replace_model_indices(&self.w.vk_model, 0);
+            self.dirty_vk_model = true;
         } else {
             self.filtered_indices = self
                 .all_tracks
@@ -299,7 +443,19 @@ impl LinuxApp {
                 .collect();
             self.w.vk_box.set_visible(true);
         }
-        replace_model_indices(&self.w.tr_model, self.filtered_indices.len());
+        self.filtered_cover_rows.clear();
+        for (vrow, &tidx) in self.filtered_indices.iter().enumerate() {
+            if let Some(t) = self.all_tracks.get(tidx) {
+                if t.cover_url.as_deref().is_some_and(|u| !u.is_empty()) {
+                    self.filtered_cover_rows
+                        .entry((t.owner_id, t.id))
+                        .or_default()
+                        .push(vrow);
+                }
+            }
+        }
+        self.dirty_tr_model = true;
+        self.schedule_model_flush();
     }
 
     fn rebuild_queue_filter(&mut self) {
@@ -307,7 +463,6 @@ impl LinuxApp {
         let total = self.queue.display_len();
         if q.is_empty() {
             self.queue_filter_rows = None;
-            replace_model_indices(&self.w.q_model, total);
         } else {
             let mut rows = Vec::new();
             for row in 0..total {
@@ -321,11 +476,32 @@ impl LinuxApp {
                     }
                 }
             }
-            let len = rows.len();
             self.queue_filter_rows = Some(rows);
-            replace_model_indices(&self.w.q_model, len);
         }
+        self.dirty_q_model = true;
+        self.schedule_model_flush();
         self.refresh_queue_header();
+    }
+
+    fn drain_pending_covers(&mut self) {
+        if !self.cfg.two_line_lists || !self.cfg.show_list_covers {
+            self.cover_pending.clear();
+            self.cover_pending_set.clear();
+            return;
+        }
+        while self.cover_inflight.len() < 6 {
+            let Some((key, url)) = self.cover_pending.pop_front() else {
+                break;
+            };
+            self.cover_pending_set.remove(&key);
+            if self.cover_cache.contains_key(&key)
+                || self.cover_inflight.contains(&key)
+                || self.cover_missing.contains(&key)
+            {
+                continue;
+            }
+            self.request_cover(key, Some(&url), false);
+        }
     }
 
     fn request_cover(&mut self, key: (i64, i64), url: Option<&str>, for_player: bool) {
@@ -340,16 +516,24 @@ impl LinuxApp {
             }
             return;
         }
-        if self.cover_inflight.contains(&key)
-            || self.cover_missing.contains(&key)
-            || (!for_player && self.cover_inflight.len() >= 6)
-        {
+        if self.cover_inflight.contains(&key) || self.cover_missing.contains(&key) {
             return;
         }
         let Some(url_str) = url.filter(|u| u.starts_with("http://") || u.starts_with("https://"))
         else {
             return;
         };
+        if !for_player && self.cover_inflight.len() >= 6 {
+            if self.cover_pending_set.insert(key) {
+                if self.cover_pending.len() >= 128 {
+                    if let Some((old_key, _)) = self.cover_pending.pop_front() {
+                        self.cover_pending_set.remove(&old_key);
+                    }
+                }
+                self.cover_pending.push_back((key, url_str.to_string()));
+            }
+            return;
+        }
         self.cover_inflight.insert(key);
         let url_owned = url_str.to_string();
         let ua = self
@@ -358,19 +542,23 @@ impl LinuxApp {
             .map(|c| c.user_agent().to_string())
             .unwrap_or_default();
         let q = self.ui_queue.clone();
+        let cache_epoch = self.cache_epoch.clone();
+        let start_epoch = cache_epoch.load(Ordering::SeqCst);
         thread::spawn(move || {
-            let bgra = cache::load_cover_thumb(key.0, key.1)
-                .or_else(|| {
-                    let dec = cover::fetch_and_decode_thumb(&url_owned, &ua)?;
+            let bgra = cache::load_cover_thumb(key.0, key.1).or_else(|| {
+                let dec = cover::fetch_and_decode_thumb(&url_owned, &ua)?;
+                if cache_epoch.load(Ordering::SeqCst) == start_epoch {
                     cache::save_cover_thumb(key.0, key.1, &dec);
-                    Some(dec)
-                });
+                }
+                Some(dec)
+            });
             push_msg(
                 &q,
                 UiMsg::CoverLoaded {
                     key,
                     bgra,
                     for_player,
+                    epoch: start_epoch,
                 },
             );
         });
@@ -424,11 +612,18 @@ impl LinuxApp {
         if !force_refresh {
             if let Some(cached) = cache::load_tracks(pl.owner_id, pl.id) {
                 let len = cached.len();
+                if self.current_external_track.is_none() && self.audio_track_key.is_some() {
+                    if let Some(cur_t) = self.active_track().cloned() {
+                        self.current_external_track = Some(cur_t);
+                    }
+                }
+                self.queue.clear_all();
                 self.all_tracks = Arc::from(cached.into_boxed_slice());
                 if pl.id == -1 {
                     self.user_library_ids = self.all_tracks.iter().map(|t| (t.owner_id, t.id)).collect();
                 }
                 self.rebuild_filter();
+                self.rebuild_queue_filter();
                 self.try_restore_session();
                 self.show_toast(format!("{} ({len})", pl.title));
                 let recently = self
@@ -481,6 +676,11 @@ impl LinuxApp {
     }
 
     fn play_track_index(&mut self, idx: usize) {
+        self.retried_current_track = false;
+        self.play_track_index_inner(idx);
+    }
+
+    fn play_track_index_inner(&mut self, idx: usize) {
         let Some(track) = self.all_tracks.get(idx).cloned() else {
             return;
         };
@@ -489,13 +689,20 @@ impl LinuxApp {
             self.consecutive_errors += 1;
             if self.consecutive_errors < 5 {
                 self.play_next(false);
+            } else {
+                self.audio_track_key = None;
+                self.refresh_play_button();
             }
             return;
         }
         let Some(client) = self.vk_client.clone() else {
             return;
         };
-        self.retried_current_track = false;
+        if self.cfg.last_track_owner_id != track.owner_id
+            || self.cfg.last_track_id != track.id
+        {
+            self.pending_resume_ms = None;
+        }
         self.current_external_track = None;
         self.queue.select_from_list(idx, &self.filtered_indices, self.cfg.shuffle);
         self.rebuild_queue_filter();
@@ -503,6 +710,7 @@ impl LinuxApp {
         let req_id = self.play_request_id;
         self.active_req_atomic.store(req_id, Ordering::Relaxed);
         self.prefetched_for_gen = 0;
+        self.last_time_text.clear();
 
         self.w.lbl_now_title.set_text(&track.title);
         self.w.lbl_status.set_text(&track.artist);
@@ -520,7 +728,12 @@ impl LinuxApp {
                     track.duration,
                 );
                 if let Some(resume) = self.pending_resume_ms.take() {
-                    audio.seek(resume as f64 / 1000.0);
+                    let matches_saved = self.cfg.last_track_owner_id == track.owner_id
+                        && self.cfg.last_track_id == track.id;
+                    if matches_saved && resume > 1500 && resume + 3000 < track.duration as u64 * 1000
+                    {
+                        audio.seek(resume as f64 / 1000.0);
+                    }
                 }
                 self.audio_track_key = Some((track.owner_id, track.id));
                 self.refresh_play_button();
@@ -530,6 +743,8 @@ impl LinuxApp {
         }
         let q = self.ui_queue.clone();
         let dur = track.duration;
+        let track_key = (track.owner_id, track.id);
+        let title = track.title.to_string();
         thread::spawn(move || {
             let url = client.resolve_track(&track);
             push_msg(
@@ -540,6 +755,8 @@ impl LinuxApp {
                     user_agent: client.user_agent().to_string(),
                     duration_sec: dur,
                     request_id: req_id,
+                    track_key,
+                    title,
                 },
             );
         });
@@ -549,6 +766,12 @@ impl LinuxApp {
         let Some(client) = self.vk_client.clone() else {
             return;
         };
+        self.pending_resume_ms = None;
+        self.retried_current_track = false;
+        self.consecutive_errors = 0;
+        self.prefetched_for_gen = 0;
+        self.last_time_text.clear();
+        self.w.lbl_time.set_text("0:00 / 0:00");
         self.current_external_track = Some(track.clone());
         self.play_request_id = self.play_request_id.wrapping_add(1);
         let req_id = self.play_request_id;
@@ -561,6 +784,8 @@ impl LinuxApp {
         }
         let q = self.ui_queue.clone();
         let dur = track.duration;
+        let track_key = (track.owner_id, track.id);
+        let title = track.title.to_string();
         thread::spawn(move || {
             let url = client.resolve_track(&track);
             push_msg(
@@ -571,6 +796,8 @@ impl LinuxApp {
                     user_agent: client.user_agent().to_string(),
                     duration_sec: dur,
                     request_id: req_id,
+                    track_key,
+                    title,
                 },
             );
         });
@@ -578,6 +805,7 @@ impl LinuxApp {
 
     fn play_from_queue_row(&mut self, row: usize) {
         if let Some(idx) = self.queue.jump_to_display_row(row) {
+            self.consecutive_errors = 0;
             self.rebuild_queue_filter();
             self.play_track_index(idx);
         }
@@ -587,8 +815,9 @@ impl LinuxApp {
         let Some(ref audio) = self.audio else {
             return;
         };
-        if self.audio_track_key.is_none() {
+        if !audio.state.is_playing.load(Ordering::Relaxed) {
             if let Some(idx) = self.queue.current().or_else(|| self.filtered_indices.first().copied()) {
+                self.consecutive_errors = 0;
                 self.play_track_index(idx);
             }
             return;
@@ -599,18 +828,25 @@ impl LinuxApp {
     }
 
     fn play_next(&mut self, user_initiated: bool) {
+        if user_initiated {
+            self.consecutive_errors = 0;
+        }
         if let Some(idx) = self.queue.advance_next(
             &self.filtered_indices,
             self.cfg.shuffle,
-            self.cfg.repeat_one,
+            self.cfg.repeat_mode,
             !user_initiated,
         ) {
             self.rebuild_queue_filter();
             self.play_track_index(idx);
+        } else if !user_initiated {
+            self.refresh_play_button();
+            self.sync_integrations(false);
         }
     }
 
     fn play_prev(&mut self) {
+        self.consecutive_errors = 0;
         if let Some(idx) = self.queue.step_prev(&self.filtered_indices, self.cfg.shuffle) {
             self.rebuild_queue_filter();
             self.play_track_index(idx);
@@ -621,6 +857,7 @@ impl LinuxApp {
         if self.filtered_indices.is_empty() {
             return;
         }
+        self.consecutive_errors = 0;
         self.cfg.shuffle = true;
         self.w.btn_shuffle.add_css_class("vk-btn-accent");
         config::save_config(&self.cfg);
@@ -678,7 +915,7 @@ impl LinuxApp {
                 eff_dur,
                 self.cfg.volume as f64,
                 self.cfg.shuffle,
-                self.cfg.repeat_one,
+                self.cfg.repeat_mode,
             );
         }
 
@@ -842,21 +1079,27 @@ impl LinuxApp {
         if !self.is_mini {
             let ww = self.w.win.width();
             let wh = self.w.win.height();
-            let show_top = wh >= 260;
-            self.w.top_bar.set_visible(show_top);
-            self.w.paned_main.set_visible(wh >= 196);
-            if ww > 0 && ww < 640 {
-                if let Some(sc) = self.w.paned_main.start_child() {
-                    sc.set_visible(false);
+            if ww > 0 && wh > 0 {
+                let show_top = wh >= 260;
+                if self.w.top_bar.is_visible() != show_top {
+                    self.w.top_bar.set_visible(show_top);
                 }
-            } else if let Some(sc) = self.w.paned_main.start_child() {
-                sc.set_visible(true);
-            }
-            let s = i18n::tr(self.cfg.english);
-            let want_mix = ww > 0 && ww < 760;
-            let want_lbl = if want_mix { s.mix_short } else { s.shuffle_all };
-            if self.w.btn_shuffle_all.label().as_deref() != Some(want_lbl) {
-                self.w.btn_shuffle_all.set_label(want_lbl);
+                let show_main = wh >= 196;
+                if self.w.paned_main.is_visible() != show_main {
+                    self.w.paned_main.set_visible(show_main);
+                }
+                let show_sidebar = ww >= 640;
+                if let Some(sc) = self.w.paned_main.start_child() {
+                    if sc.is_visible() != show_sidebar {
+                        sc.set_visible(show_sidebar);
+                    }
+                }
+                let s = i18n::tr(self.cfg.english);
+                let want_mix = ww < 760;
+                let want_lbl = if want_mix { s.mix_short } else { s.shuffle_all };
+                if self.w.btn_shuffle_all.label().as_deref() != Some(want_lbl) {
+                    self.w.btn_shuffle_all.set_label(want_lbl);
+                }
             }
         }
 
@@ -874,6 +1117,9 @@ impl LinuxApp {
             if let Some(ref audio) = self.audio {
                 let pos_ms = audio.state.position_ms.load(Ordering::Relaxed);
                 let dur_ms = audio.state.duration_ms.load(Ordering::Relaxed).max(1);
+                if let Some(ref mp) = self.mpris {
+                    mp.set_position_us(pos_ms);
+                }
                 if pos_ms >= 3000 && self.consecutive_errors > 0 {
                     self.consecutive_errors = 0;
                 }
@@ -946,7 +1192,11 @@ impl LinuxApp {
                     }
                 }
                 // Prefetch next track once we're past 3s
-                if self.prefetched_for_gen != self.current_generation && pos_ms >= 3000 {
+                if self.prefetched_for_gen != self.current_generation
+                    && pos_ms >= 3000
+                    && self.current_external_track.is_none()
+                    && self.cfg.repeat_mode != config::RepeatMode::One
+                {
                     if let (Some(next_idx), Some(client), Some(ref audio)) = (
                         self.queue.peek_next(),
                         self.vk_client.clone(),
@@ -974,15 +1224,42 @@ impl LinuxApp {
 
     fn handle_msg(&mut self, msg: UiMsg) {
         match msg {
-            UiMsg::PlaylistsLoaded(Ok(pls), _uid) => {
+            UiMsg::PlaylistsLoaded(Ok(pls), uid) => {
+                if uid != 0 {
+                    if let Some(ref mut sess) = self.session {
+                        if sess.user_id != uid {
+                            sess.user_id = uid;
+                            let _ = config::save_session(sess);
+                        }
+                    }
+                }
                 if !pls.is_empty() {
+                    let prev_key = self
+                        .playlists
+                        .get(self.active_playlist_idx)
+                        .map(|p| (p.owner_id, p.id));
                     let _ = cache::save_playlists(&pls);
                     self.playlists = pls;
                     self.rebuild_sidebar();
-                    self.select_playlist(0, false);
+                    let keep_idx = prev_key.and_then(|(oid, pid)| {
+                        self.playlists
+                            .iter()
+                            .position(|p| p.owner_id == oid && p.id == pid)
+                    });
+                    if let Some(ki) = keep_idx {
+                        self.active_playlist_idx = ki;
+                        if self.all_tracks.is_empty() {
+                            self.select_playlist(ki, false);
+                        }
+                    } else {
+                        self.select_playlist(0, false);
+                    }
                 }
             }
-            UiMsg::PlaylistsLoaded(Err(e), _) => self.show_toast(e),
+            UiMsg::PlaylistsLoaded(Err(e), _) => {
+                let m = self.format_err(e);
+                self.show_toast(m);
+            }
             UiMsg::TracksLoaded {
                 gen,
                 owner_id,
@@ -999,8 +1276,15 @@ impl LinuxApp {
                             self.user_library_ids =
                                 tracks.iter().map(|t| (t.owner_id, t.id)).collect();
                         }
+                        if self.current_external_track.is_none() && self.audio_track_key.is_some() {
+                            if let Some(cur_t) = self.active_track().cloned() {
+                                self.current_external_track = Some(cur_t);
+                            }
+                        }
+                        self.queue.clear_all();
                         self.all_tracks = Arc::from(tracks.into_boxed_slice());
                         self.rebuild_filter();
+                        self.rebuild_queue_filter();
                         self.try_restore_session();
                         self.show_toast(format!(
                             "{}: {}",
@@ -1008,7 +1292,10 @@ impl LinuxApp {
                             self.all_tracks.len()
                         ));
                     }
-                    Err(e) => self.show_toast(e),
+                    Err(e) => {
+                        let m = self.format_err(e);
+                        self.show_toast(m);
+                    }
                 }
             }
             UiMsg::TracksSynced {
@@ -1024,18 +1311,62 @@ impl LinuxApp {
                             sync.tracks.iter().map(|t| (t.owner_id, t.id)).collect();
                     }
                     let added = sync.added_count;
+                    let old_tracks = self.all_tracks.clone();
+                    let prev_keys: Vec<(bool, (i64, i64), bool)> = if added == 0 {
+                        let (prev_entries, prev_cur) = self.queue.export_entries();
+                        prev_entries
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(pos, e)| {
+                                let t = old_tracks.get(e.track_idx())?;
+                                Some((prev_cur == Some(pos), (t.owner_id, t.id), e.is_manual()))
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     self.all_tracks = Arc::from(sync.tracks.into_boxed_slice());
-                    self.rebuild_filter();
                     if added > 0 {
-                        self.queue.prepend_new_auto(added);
+                        let empty_search = self.w.edit_search.text().trim().is_empty();
+                        if empty_search {
+                            self.queue.prepend_synced_auto(added);
+                        } else {
+                            self.queue.shift_indices(added);
+                        }
+                        self.rebuild_filter();
                         self.show_toast(if self.cfg.english {
                             format!("+{added} new tracks")
                         } else {
                             format!("+{added} новых треков")
                         });
                     } else {
-                        self.queue.retain_in_bounds(self.all_tracks.len());
+                        self.rebuild_filter();
+                        let mut by_id: HashMap<(i64, i64), usize> =
+                            HashMap::with_capacity(self.all_tracks.len());
+                        for (i, t) in self.all_tracks.iter().enumerate() {
+                            by_id.insert((t.owner_id, t.id), i);
+                        }
+                        let mut new_entries = Vec::with_capacity(prev_keys.len());
+                        let mut new_cur = None;
+                        for (is_cur, key, manual) in prev_keys {
+                            if let Some(&ni) = by_id.get(&key) {
+                                if is_cur {
+                                    new_cur = Some(new_entries.len());
+                                }
+                                new_entries.push(crate::queue::QueueEntry::new(ni, manual));
+                            } else if is_cur && self.current_external_track.is_none() {
+                                if let Some(t) = old_tracks
+                                    .iter()
+                                    .find(|t| (t.owner_id, t.id) == key)
+                                    .cloned()
+                                {
+                                    self.current_external_track = Some(t);
+                                }
+                            }
+                        }
+                        self.queue.restore_entries(new_entries, new_cur);
                     }
+                    self.prefetched_for_gen = 0;
                     self.rebuild_queue_filter();
                 }
             }
@@ -1046,6 +1377,8 @@ impl LinuxApp {
                 user_agent,
                 duration_sec,
                 request_id,
+                track_key,
+                title,
             } => {
                 if request_id != self.play_request_id {
                     return;
@@ -1055,20 +1388,43 @@ impl LinuxApp {
                         if let Some(ref audio) = self.audio {
                             self.current_generation =
                                 audio.play(u, cookie_header, user_agent, duration_sec);
-                            if let Some(resume) = self.pending_resume_ms.take() {
-                                audio.seek(resume as f64 / 1000.0);
+                            self.audio_track_key = Some(track_key);
+                            if self
+                                .active_track()
+                                .is_some_and(|t| (t.owner_id, t.id) == track_key)
+                            {
+                                self.w.lbl_now_title.set_text(&title);
                             }
-                            self.audio_track_key =
-                                self.active_track().map(|t| (t.owner_id, t.id));
+                            if let Some(resume) = self.pending_resume_ms.take() {
+                                let matches_saved = track_key.0 == self.cfg.last_track_owner_id
+                                    && track_key.1 == self.cfg.last_track_id;
+                                if matches_saved
+                                    && resume > 1500
+                                    && resume + 3000 < duration_sec as u64 * 1000
+                                {
+                                    audio.seek(resume as f64 / 1000.0);
+                                }
+                            }
                             self.refresh_play_button();
                             self.sync_integrations(true);
                         }
                     }
                     Err(e) => {
+                        if e == vk_api::AUTH_EXPIRED_ERR {
+                            self.audio_track_key = None;
+                            self.refresh_play_button();
+                            self.show_toast(
+                                i18n::tr(self.cfg.english).session_expired.to_string(),
+                            );
+                            return;
+                        }
                         self.show_toast(e);
                         self.consecutive_errors += 1;
                         if self.consecutive_errors < 5 {
                             self.play_next(false);
+                        } else {
+                            self.audio_track_key = None;
+                            self.refresh_play_button();
                         }
                     }
                 }
@@ -1078,42 +1434,61 @@ impl LinuxApp {
                     return;
                 }
                 self.w.vk_hdr.set_text(i18n::tr(self.cfg.english).vk_search_hdr);
-                if let Ok(list) = res {
-                    self.vk_search_tracks = list;
-                    replace_model_indices(&self.w.vk_model, self.vk_search_tracks.len());
+                match res {
+                    Ok(list) => {
+                        self.vk_search_tracks = list;
+                        self.dirty_vk_model = true;
+                        self.schedule_model_flush();
+                    }
+                    Err(e) => {
+                        self.vk_search_tracks.clear();
+                        self.dirty_vk_model = true;
+                        self.schedule_model_flush();
+                        let m = self.format_err(e);
+                        self.show_toast(m);
+                    }
                 }
             }
             UiMsg::CoverLoaded {
                 key,
                 bgra,
                 for_player,
+                epoch,
             } => {
+                if epoch != self.cache_epoch.load(Ordering::SeqCst) {
+                    return;
+                }
                 self.cover_inflight.remove(&key);
+                self.drain_pending_covers();
+                if self.session.is_none() {
+                    return;
+                }
                 if let Some(bytes) = bgra {
-                    if let Some(tex) = make_texture_from_bgra(&bytes, cover::THUMB_PX as i32) {
+                    if let Some(tex) = make_texture_from_bgra(bytes, cover::THUMB_PX as i32) {
                         if for_player && self.active_track().is_some_and(|t| (t.owner_id, t.id) == key)
                         {
                             self.w.player_cover.set_paintable(Some(&tex));
                         }
                         if self.cover_cache.len() > 512 && !self.cfg.all_covers_in_ram {
-                            self.cover_cache.clear();
+                            let drop_keys: Vec<(i64, i64)> =
+                                self.cover_cache.keys().copied().take(128).collect();
+                            for dk in drop_keys {
+                                self.cover_cache.remove(&dk);
+                            }
                         }
                         self.cover_cache.insert(key, tex);
-                        // Re-bind ONLY the specific matching row(s) instead of splicing the whole 3,000+ list!
-                        for (vrow, &tidx) in self.filtered_indices.iter().enumerate() {
-                            if self
-                                .all_tracks
-                                .get(tidx)
-                                .is_some_and(|t| (t.owner_id, t.id) == key)
-                            {
-                                let s = vrow.to_string();
-                                self.w.tr_model.splice(vrow as u32, 1, &[s.as_str()]);
+                        // O(1) lookup via reverse cover index; deferred outside RefMut!
+                        if let Some(rows) = self.filtered_cover_rows.get(&key) {
+                            for &vrow in rows {
+                                self.dirty_tr_rows.insert(vrow);
                             }
+                            self.schedule_model_flush();
                         }
                         let q_len = self
                             .queue_filter_rows
                             .as_ref()
                             .map_or_else(|| self.queue.display_len(), |v| v.len());
+                        let mut q_dirty = false;
                         for vrow in 0..q_len {
                             let actual = self
                                 .queue_filter_rows
@@ -1126,10 +1501,13 @@ impl LinuxApp {
                                     .get(tidx)
                                     .is_some_and(|t| (t.owner_id, t.id) == key)
                                 {
-                                    let s = vrow.to_string();
-                                    self.w.q_model.splice(vrow as u32, 1, &[s.as_str()]);
+                                    self.dirty_q_rows.insert(vrow);
+                                    q_dirty = true;
                                 }
                             }
+                        }
+                        if q_dirty {
+                            self.schedule_model_flush();
                         }
                     }
                 } else {
@@ -1191,9 +1569,16 @@ impl LinuxApp {
             UiMsg::ListenBrainzStatus(Err(e)) => self.show_toast(format!("ListenBrainz: {e}")),
             UiMsg::Player(ev) => match ev {
                 PlayerEvent::TrackEnded(gen) if gen == self.current_generation => {
+                    self.consecutive_errors = 0;
                     self.play_next(false);
                 }
                 PlayerEvent::TrackError(gen, message) if gen == self.current_generation => {
+                    if message == vk_api::AUTH_EXPIRED_ERR {
+                        self.audio_track_key = None;
+                        self.refresh_play_button();
+                        self.show_toast(i18n::tr(self.cfg.english).session_expired.to_string());
+                        return;
+                    }
                     if !self.retried_current_track {
                         if let (Some(t), Some(c)) =
                             (self.active_track().cloned(), self.vk_client.clone())
@@ -1202,7 +1587,7 @@ impl LinuxApp {
                             c.invalidate_cached_url(t.owner_id, t.id);
                             if let Some(idx) = self.queue.current() {
                                 if self.current_external_track.is_none() {
-                                    self.play_track_index(idx);
+                                    self.play_track_index_inner(idx);
                                     return;
                                 }
                             }
@@ -1212,6 +1597,9 @@ impl LinuxApp {
                     self.consecutive_errors += 1;
                     if self.consecutive_errors < 5 {
                         self.play_next(false);
+                    } else {
+                        self.audio_track_key = None;
+                        self.refresh_play_button();
                     }
                 }
                 _ => {}
@@ -1224,25 +1612,31 @@ impl LinuxApp {
             return;
         }
         let mut restored_queue = false;
+        let active_pl_key = self
+            .playlists
+            .get(self.active_playlist_idx)
+            .map(|p| (p.owner_id, p.id));
         if let Some(sq) = cache::load_queue() {
-            let mut by_id: HashMap<(i64, i64), usize> =
-                HashMap::with_capacity(self.all_tracks.len());
-            for (i, t) in self.all_tracks.iter().enumerate() {
-                by_id.insert((t.owner_id, t.id), i);
-            }
-            let mut entries = Vec::with_capacity(sq.entries.len());
-            let mut mapped_cur = None;
-            for (raw_pos, (oid, tid, manual)) in sq.entries.into_iter().enumerate() {
-                if let Some(&idx) = by_id.get(&(oid, tid)) {
-                    if sq.current_pos == Some(raw_pos) {
-                        mapped_cur = Some(entries.len());
-                    }
-                    entries.push(crate::queue::QueueEntry::new(idx, manual));
+            if active_pl_key == Some((sq.playlist_owner_id, sq.playlist_id)) {
+                let mut by_id: HashMap<(i64, i64), usize> =
+                    HashMap::with_capacity(self.all_tracks.len());
+                for (i, t) in self.all_tracks.iter().enumerate() {
+                    by_id.insert((t.owner_id, t.id), i);
                 }
-            }
-            if !entries.is_empty() {
-                self.queue.restore_entries(entries, mapped_cur);
-                restored_queue = true;
+                let mut entries = Vec::with_capacity(sq.entries.len());
+                let mut mapped_cur = None;
+                for (raw_pos, (oid, tid, manual)) in sq.entries.into_iter().enumerate() {
+                    if let Some(&idx) = by_id.get(&(oid, tid)) {
+                        if sq.current_pos == Some(raw_pos) {
+                            mapped_cur = Some(entries.len());
+                        }
+                        entries.push(crate::queue::QueueEntry::new(idx, manual));
+                    }
+                }
+                if !entries.is_empty() {
+                    self.queue.restore_entries(entries, mapped_cur);
+                    restored_queue = true;
+                }
             }
         }
         if !restored_queue {
@@ -1338,9 +1732,11 @@ fn add_menu_item(menu_box: &GtkBox, popover: &Popover, label: &str, cb: impl Fn(
     if let Some(lbl) = b.child().and_downcast::<Label>() {
         lbl.set_xalign(0.0);
     }
-    let pop = popover.clone();
+    let pop = popover.downgrade();
     b.connect_clicked(move |_| {
-        pop.popdown();
+        if let Some(p) = pop.upgrade() {
+            p.popdown();
+        }
         cb();
     });
     menu_box.append(&b);
@@ -1361,6 +1757,10 @@ pub fn run_main_player() {
 }
 
 fn build_ui(app: &Application) {
+    if let Some(existing) = app.active_window() {
+        existing.present();
+        return;
+    }
     // Load VK Tiny dark stylesheet
     if let Some(display) = gdk::Display::default() {
         let provider = gtk4::CssProvider::new();
@@ -1611,8 +2011,11 @@ fn build_ui(app: &Application) {
     if cfg.shuffle {
         btn_shuffle.add_css_class("vk-btn-accent");
     }
-    if cfg.repeat_one {
+    if cfg.repeat_mode != config::RepeatMode::Off {
         btn_repeat.add_css_class("vk-btn-accent");
+    }
+    if cfg.repeat_mode == config::RepeatMode::One {
+        btn_repeat.set_label("🔂");
     }
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
@@ -1693,6 +2096,7 @@ fn build_ui(app: &Application) {
         user_library_ids: HashSet::new(),
         all_tracks: Arc::from([]),
         filtered_indices: Vec::new(),
+        filtered_cover_rows: HashMap::new(),
         vk_search_tracks: Vec::new(),
         vk_search_gen: 0,
         vk_search_debounce_ticks: 0,
@@ -1728,11 +2132,23 @@ fn build_ui(app: &Application) {
         cover_cache: HashMap::new(),
         cover_inflight: HashSet::new(),
         cover_missing: HashSet::new(),
+        cover_pending: VecDeque::new(),
+        cover_pending_set: HashSet::new(),
+        cache_epoch: Arc::new(AtomicU64::new(0)),
+        self_weak: Weak::new(),
+        dirty_pl_model: false,
+        dirty_tr_model: false,
+        dirty_vk_model: false,
+        dirty_q_model: false,
+        dirty_tr_rows: HashSet::new(),
+        dirty_q_rows: HashSet::new(),
+        dirty_flush_scheduled: false,
         is_mini: false,
         saved_size: (init_w, init_h),
         mpris: None,
         ui_queue,
     }));
+    state.borrow_mut().self_weak = Rc::downgrade(&state);
 
     // Install native MPRIS2 D-Bus controller (0 extra crates!)
     {
@@ -1741,48 +2157,106 @@ fn build_ui(app: &Application) {
             let Some(st) = weak.upgrade() else {
                 return;
             };
-            let mut b = st.borrow_mut();
-            match cmd {
-                mpris::MprisCommand::Play => {
-                    if !b.is_playing() {
+            // Handle widgets whose signals synchronously re-enter `st.borrow_mut()` AFTER dropping `b`!
+            enum PostAct {
+                None,
+                SetVol(f64),
+                Raise,
+                Quit,
+            }
+            let post = {
+                let Ok(mut b) = st.try_borrow_mut() else {
+                    return;
+                };
+                match cmd {
+                    mpris::MprisCommand::Play => {
+                        if !b.is_playing() {
+                            b.toggle_play_pause();
+                        }
+                        PostAct::None
+                    }
+                    mpris::MprisCommand::Pause => {
+                        if b.is_playing() {
+                            b.toggle_play_pause();
+                        }
+                        PostAct::None
+                    }
+                    mpris::MprisCommand::PlayPause => {
                         b.toggle_play_pause();
+                        PostAct::None
                     }
-                }
-                mpris::MprisCommand::Pause => {
-                    if b.is_playing() {
-                        b.toggle_play_pause();
+                    mpris::MprisCommand::Stop => {
+                        if let Some(ref a) = b.audio {
+                            a.stop();
+                        }
+                        b.audio_track_key = None;
+                        b.pending_resume_ms = None;
+                        b.last_time_text.clear();
+                        b.refresh_play_button();
+                        b.sync_integrations(false);
+                        PostAct::None
                     }
-                }
-                mpris::MprisCommand::PlayPause => b.toggle_play_pause(),
-                mpris::MprisCommand::Stop => {
-                    if let Some(ref a) = b.audio {
-                        a.stop();
+                    mpris::MprisCommand::Next => {
+                        b.play_next(true);
+                        PostAct::None
                     }
-                    b.refresh_play_button();
-                    b.sync_integrations(false);
-                }
-                mpris::MprisCommand::Next => b.play_next(true),
-                mpris::MprisCommand::Previous => b.play_prev(),
-                mpris::MprisCommand::SeekRelativeUs(off_us) => {
-                    if let Some(ref a) = b.audio {
-                        let dur = a.state.duration_ms.load(Ordering::Relaxed);
-                        if dur > 0 {
-                            let cur = a.state.position_ms.load(Ordering::Relaxed) as i64;
-                            let target = (cur + off_us / 1000).clamp(0, dur as i64) as f64 / 1000.0;
-                            a.seek(target);
+                    mpris::MprisCommand::Previous => {
+                        b.play_prev();
+                        PostAct::None
+                    }
+                    mpris::MprisCommand::SeekRelativeUs(off_us) => {
+                        if let Some(ref a) = b.audio {
+                            let dur = a.state.duration_ms.load(Ordering::Relaxed);
+                            if dur > 0 {
+                                let cur = a.state.position_ms.load(Ordering::Relaxed) as i64;
+                                let max_dur = dur.min(i64::MAX as u64) as i64;
+                                let target =
+                                    cur.saturating_add(off_us / 1000).clamp(0, max_dur) as f64
+                                        / 1000.0;
+                                a.seek(target);
+                                if let Some(ref mp) = b.mpris {
+                                    mp.set_position_us((target * 1000.0).max(0.0) as u64);
+                                }
+                            }
+                        }
+                        PostAct::None
+                    }
+                    mpris::MprisCommand::SetVolume(v) => {
+                        if v.is_finite() {
+                            let vc = v.clamp(0.0, 1.0);
+                            b.cfg.volume = vc as f32;
+                            if let Some(ref a) = b.audio {
+                                a.set_volume(vc as f32);
+                            }
+                            PostAct::SetVol(vc)
+                        } else {
+                            PostAct::None
                         }
                     }
+                    mpris::MprisCommand::Raise => PostAct::Raise,
+                    mpris::MprisCommand::Quit => PostAct::Quit,
                 }
-                mpris::MprisCommand::SetVolume(v) => {
-                    let vf = v.clamp(0.0, 1.0) as f32;
-                    b.cfg.volume = vf;
-                    if let Some(ref a) = b.audio {
-                        a.set_volume(vf);
+            };
+            match post {
+                PostAct::None => {}
+                PostAct::SetVol(vc) => {
+                    let vs = st.try_borrow().ok().map(|b| b.w.vol_scale.clone());
+                    if let Some(vs) = vs {
+                        vs.set_value(vc);
                     }
-                    b.w.vol_scale.set_value(v.clamp(0.0, 1.0));
                 }
-                mpris::MprisCommand::Raise => b.w.win.present(),
-                mpris::MprisCommand::Quit => b.w.win.close(),
+                PostAct::Raise => {
+                    let win = st.try_borrow().ok().map(|b| b.w.win.clone());
+                    if let Some(win) = win {
+                        win.present();
+                    }
+                }
+                PostAct::Quit => {
+                    let win = st.try_borrow().ok().map(|b| b.w.win.clone());
+                    if let Some(win) = win {
+                        win.close();
+                    }
+                }
             }
         });
         state.borrow_mut().mpris = Some(mp);
@@ -1809,7 +2283,9 @@ fn build_ui(app: &Application) {
             let Some(lbl) = item.child().and_downcast::<Label>() else {
                 return;
             };
-            let b = st.borrow();
+            let Ok(b) = st.try_borrow() else {
+                return;
+            };
             lbl.remove_css_class("vk-section-hdr");
             lbl.remove_css_class("vk-mix-label");
             match b.sidebar_rows.get(ridx).copied() {
@@ -1879,9 +2355,12 @@ fn build_ui(app: &Application) {
             let Ok(vrow) = row_cl.widget_name().parse::<usize>() else {
                 return;
             };
-            let mut b = st_rc.borrow_mut();
+            let Ok(mut b) = st_rc.try_borrow_mut() else {
+                return;
+            };
             if let Some(&tidx) = b.filtered_indices.get(vrow) {
                 b.queue.add_manual(tidx);
+                b.prefetched_for_gen = 0;
                 let name = b
                     .all_tracks
                     .get(tidx)
@@ -1921,7 +2400,9 @@ fn build_ui(app: &Application) {
 
             let mut need_cover = None;
             {
-                let b = st.borrow();
+                let Ok(b) = st.try_borrow() else {
+                    return;
+                };
                 let Some(&tidx) = b.filtered_indices.get(vrow) else {
                     return;
                 };
@@ -1968,7 +2449,9 @@ fn build_ui(app: &Application) {
                 }
             }
             if let Some((key, url)) = need_cover {
-                st.borrow_mut().request_cover(key, Some(&url), false);
+                if let Ok(mut b) = st.try_borrow_mut() {
+                    b.request_cover(key, Some(&url), false);
+                }
             }
         });
     }
@@ -1992,7 +2475,9 @@ fn build_ui(app: &Application) {
                 return;
             };
             if let Some(lbl) = item.child().and_downcast::<Label>() {
-                let b = st.borrow();
+                let Ok(b) = st.try_borrow() else {
+                    return;
+                };
                 if let Some(t) = b.vk_search_tracks.get(r) {
                     lbl.set_text(&format!("{} — {}  ({})", t.artist, t.title, t.duration_str()));
                 }
@@ -2032,13 +2517,17 @@ fn build_ui(app: &Application) {
                 let Ok(vrow) = row_rc.widget_name().parse::<usize>() else {
                     return;
                 };
-                let mut b = st_rc.borrow_mut();
+                let Ok(mut b) = st_rc.try_borrow_mut() else {
+                    return;
+                };
                 let actual = b
                     .queue_filter_rows
                     .as_ref()
                     .and_then(|v| v.get(vrow).copied())
                     .unwrap_or(vrow);
-                b.queue.remove_display_row(actual);
+                if b.queue.remove_display_row(actual) == Some(true) {
+                    b.prefetched_for_gen = 0;
+                }
                 b.rebuild_queue_filter();
             });
             row.add_controller(g);
@@ -2064,18 +2553,26 @@ fn build_ui(app: &Application) {
                 ) else {
                     return false;
                 };
-                let mut b = st_dp.borrow_mut();
-                let from_actual = b
-                    .queue_filter_rows
-                    .as_ref()
-                    .and_then(|v| v.get(from_v.max(0) as usize).copied())
-                    .unwrap_or(from_v.max(0) as usize);
-                let to_actual = b
-                    .queue_filter_rows
-                    .as_ref()
-                    .and_then(|v| v.get(to_v).copied())
-                    .unwrap_or(to_v);
-                if b.queue.move_upcoming_row(from_actual, to_actual).is_some() {
+                let Ok(mut b) = st_dp.try_borrow_mut() else {
+                    return false;
+                };
+                let from_idx = usize::try_from(from_v).ok();
+                let (Some(from_actual), Some(to_actual)) = (
+                    match &b.queue_filter_rows {
+                        Some(v) => from_idx.and_then(|i| v.get(i).copied()),
+                        None => from_idx,
+                    },
+                    match &b.queue_filter_rows {
+                        Some(v) => v.get(to_v).copied(),
+                        None => Some(to_v),
+                    },
+                ) else {
+                    return false;
+                };
+                if let Some(next_changed) = b.queue.move_upcoming_row(from_actual, to_actual) {
+                    if next_changed {
+                        b.prefetched_for_gen = 0;
+                    }
                     b.rebuild_queue_filter();
                     true
                 } else {
@@ -2108,7 +2605,9 @@ fn build_ui(app: &Application) {
 
             let mut need_cover = None;
             {
-                let b = st.borrow();
+                let Ok(b) = st.try_borrow() else {
+                    return;
+                };
                 let actual_row = b
                     .queue_filter_rows
                     .as_ref()
@@ -2156,7 +2655,9 @@ fn build_ui(app: &Application) {
                 }
             }
             if let Some((key, url)) = need_cover {
-                st.borrow_mut().request_cover(key, Some(&url), false);
+                if let Ok(mut b) = st.try_borrow_mut() {
+                    b.request_cover(key, Some(&url), false);
+                }
             }
         });
     }
@@ -2182,7 +2683,9 @@ fn build_ui(app: &Application) {
         tr_lv.connect_activate(move |_, pos| {
             let idx = st.borrow().filtered_indices.get(pos as usize).copied();
             if let Some(i) = idx {
-                st.borrow_mut().play_track_index(i);
+                let mut b = st.borrow_mut();
+                b.consecutive_errors = 0;
+                b.play_track_index(i);
             }
         });
     }
@@ -2235,7 +2738,8 @@ fn build_ui(app: &Application) {
                     let mut b = st1.borrow_mut();
                     b.cfg.show_col_num = !b.cfg.show_col_num;
                     config::save_config(&b.cfg);
-                    replace_model_indices(&b.w.tr_model, b.filtered_indices.len());
+                    b.dirty_tr_model = true;
+                    b.schedule_model_flush();
                 },
             );
             let st2 = st.clone();
@@ -2248,7 +2752,8 @@ fn build_ui(app: &Application) {
                 let mut b = st2.borrow_mut();
                 b.cfg.show_col_time = !b.cfg.show_col_time;
                 config::save_config(&b.cfg);
-                replace_model_indices(&b.w.tr_model, b.filtered_indices.len());
+                b.dirty_tr_model = true;
+                b.schedule_model_flush();
             });
             pop.set_child(Some(&bx));
             pop.popup();
@@ -2303,7 +2808,9 @@ fn build_ui(app: &Application) {
     {
         let st = state.clone();
         edit_search.connect_changed(move |e| {
-            let mut b = st.borrow_mut();
+            let Ok(mut b) = st.try_borrow_mut() else {
+                return;
+            };
             b.rebuild_filter();
             let txt = e.text().to_string();
             if !txt.trim().is_empty() {
@@ -2323,7 +2830,11 @@ fn build_ui(app: &Application) {
     }
     {
         let st = state.clone();
-        edit_q_search.connect_changed(move |_| st.borrow_mut().rebuild_queue_filter());
+        edit_q_search.connect_changed(move |_| {
+            if let Ok(mut b) = st.try_borrow_mut() {
+                b.rebuild_queue_filter();
+            }
+        });
     }
 
     // Bottom controls
@@ -2354,6 +2865,7 @@ fn build_ui(app: &Application) {
                 let app = &mut *b;
                 app.queue
                     .rebuild_auto(&app.filtered_indices, app.cfg.shuffle, Some(cur));
+                app.prefetched_for_gen = 0;
                 app.rebuild_queue_filter();
             }
             let pl = b.is_playing();
@@ -2364,12 +2876,22 @@ fn build_ui(app: &Application) {
         let st = state.clone();
         btn_repeat.connect_clicked(move |btn| {
             let mut b = st.borrow_mut();
-            b.cfg.repeat_one = !b.cfg.repeat_one;
+            b.cfg.repeat_mode = b.cfg.repeat_mode.cycle();
+            b.prefetched_for_gen = 0;
             config::save_config(&b.cfg);
-            if b.cfg.repeat_one {
-                btn.add_css_class("vk-btn-accent");
-            } else {
-                btn.remove_css_class("vk-btn-accent");
+            match b.cfg.repeat_mode {
+                config::RepeatMode::Off => {
+                    btn.set_label("🔁");
+                    btn.remove_css_class("vk-btn-accent");
+                }
+                config::RepeatMode::All => {
+                    btn.set_label("🔁");
+                    btn.add_css_class("vk-btn-accent");
+                }
+                config::RepeatMode::One => {
+                    btn.set_label("🔂");
+                    btn.add_css_class("vk-btn-accent");
+                }
             }
             let pl = b.is_playing();
             b.sync_integrations(pl);
@@ -2446,6 +2968,9 @@ fn build_ui(app: &Application) {
                 if dur_ms > 0 {
                     let target = val.clamp(0.0, 1.0) * dur_ms as f64 / 1000.0;
                     audio.seek(target);
+                    if let Some(ref mp) = b.mpris {
+                        mp.set_position_us((target * 1000.0).max(0.0) as u64);
+                    }
                 }
             }
             b.seek_dragging = false;
@@ -2543,7 +3068,7 @@ fn build_ui(app: &Application) {
                 }
             });
 
-            if lb_tok {
+            if lb_on && lb_tok {
                 let st2b = st.clone();
                 add_menu_item(&bx, &pop, s.menu_listenbrainz_token, move || {
                     let (win_cl, en_cl, has_t) = {
@@ -2575,7 +3100,7 @@ fn build_ui(app: &Application) {
                 b.cfg.two_line_lists = !b.cfg.two_line_lists;
                 config::save_config(&b.cfg);
                 b.apply_language();
-                replace_model_indices(&b.w.tr_model, b.filtered_indices.len());
+                b.dirty_tr_model = true;
                 b.rebuild_queue_filter();
             });
 
@@ -2588,7 +3113,7 @@ fn build_ui(app: &Application) {
                 }
                 config::save_config(&b.cfg);
                 b.apply_language();
-                replace_model_indices(&b.w.tr_model, b.filtered_indices.len());
+                b.dirty_tr_model = true;
                 b.rebuild_queue_filter();
             });
 
@@ -2620,9 +3145,16 @@ fn build_ui(app: &Application) {
                 if b.cfg.all_covers_in_ram {
                     b.cfg.two_line_lists = true;
                     b.cfg.show_list_covers = true;
+                } else if b.cover_cache.len() > 512 {
+                    let drop_n = b.cover_cache.len() - 512;
+                    let drop_keys: Vec<(i64, i64)> =
+                        b.cover_cache.keys().copied().take(drop_n).collect();
+                    for dk in drop_keys {
+                        b.cover_cache.remove(&dk);
+                    }
                 }
                 config::save_config(&b.cfg);
-                replace_model_indices(&b.w.tr_model, b.filtered_indices.len());
+                b.dirty_tr_model = true;
                 b.rebuild_queue_filter();
             });
 
@@ -2660,22 +3192,87 @@ fn build_ui(app: &Application) {
 
             let st9 = st.clone();
             add_menu_item(&bx, &pop, s.menu_logout, move || {
-                let mut b = st9.borrow_mut();
-                if b.last_broadcast_key.2 {
-                    b.last_broadcast_key = (0, 0, false);
-                    if let Some(c) = b.vk_client.clone() {
-                        thread::spawn(move || c.clear_broadcast_once());
+                let (ed_s, ed_q) = {
+                    let mut b = st9.borrow_mut();
+                    if let Some(ref a) = b.audio {
+                        a.stop();
                     }
-                }
-                config::clear_session();
-                b.session = None;
-                b.vk_client = None;
-                b.playlists.clear();
-                b.all_tracks = Arc::from([]);
-                b.filtered_indices.clear();
-                b.rebuild_sidebar();
-                replace_model_indices(&b.w.tr_model, 0);
-                b.rebuild_queue_filter();
+                    if b.last_broadcast_key.2 {
+                        b.last_broadcast_key = (0, 0, false);
+                        if let Some(c) = b.vk_client.clone() {
+                            thread::spawn(move || c.clear_broadcast_once());
+                        }
+                    }
+                    // Bump cache_epoch BEFORE wiping disk cache so in-flight cover workers cannot recreate files.
+                    b.cache_epoch.fetch_add(1, Ordering::SeqCst);
+                    b.discord.disconnect();
+                    b.listenbrainz.reset();
+                    b.playlist_load_gen = b.playlist_load_gen.wrapping_add(1);
+                    b.vk_search_gen = b.vk_search_gen.wrapping_add(1);
+                    b.play_request_id = b.play_request_id.wrapping_add(1);
+                    b.active_req_atomic.store(b.play_request_id, Ordering::Relaxed);
+                    b.current_generation = 0;
+                    b.audio_track_key = None;
+                    b.current_external_track = None;
+                    b.pending_resume_ms = None;
+                    b.prefetched_for_gen = 0;
+                    b.retried_current_track = false;
+                    b.consecutive_errors = 0;
+                    b.session_restored = false;
+                    b.active_playlist_idx = 0;
+                    b.status_override = None;
+                    b.status_clear_ticks = 0;
+                    b.last_time_text.clear();
+                    b.cfg.last_track_owner_id = 0;
+                    b.cfg.last_track_id = 0;
+                    b.cfg.last_position_ms = 0;
+                    config::save_config(&b.cfg);
+                    b.vk_search_pending_query.clear();
+                    b.vk_search_debounce_ticks = 0;
+                    b.vk_search_tracks.clear();
+                    b.user_library_ids.clear();
+                    b.last_playlist_sync.clear();
+                    b.cover_cache.clear();
+                    b.cover_inflight.clear();
+                    b.cover_missing.clear();
+                    b.cover_pending.clear();
+                    b.cover_pending_set.clear();
+                    b.last_discord_key = (0, 0, false);
+                    b.last_lb_now_key = (0, 0, 0);
+                    b.lb_play_gen = 0;
+                    b.lb_played_ms = 0;
+                    b.lb_last_tick = None;
+                    b.lb_scrobbled_gen = 0;
+                    b.stats_started_gen = 0;
+                    b.stats_reported_gen = 0;
+                    b.w.player_cover.set_paintable(None::<&gdk::MemoryTexture>);
+                    b.w.lbl_now_title
+                        .set_text(i18n::tr(b.cfg.english).nothing_playing);
+                    b.w.lbl_time.set_text("0:00 / 0:00");
+                    b.w.seek_scale.set_value(0.0);
+                    b.w.vk_box.set_visible(false);
+                    config::clear_session();
+                    cache::clear_all();
+                    b.session = None;
+                    b.vk_client = None;
+                    b.playlists.clear();
+                    b.all_tracks = Arc::from([]);
+                    b.filtered_indices.clear();
+                    b.filtered_cover_rows.clear();
+                    b.queue.clear_all();
+                    b.queue_filter_rows = None;
+                    b.rebuild_sidebar();
+                    b.dirty_tr_model = true;
+                    b.dirty_vk_model = true;
+                    b.rebuild_queue_filter();
+                    b.refresh_status();
+                    b.refresh_lib_button();
+                    b.refresh_play_button();
+                    b.sync_integrations(false);
+                    (b.w.edit_search.clone(), b.w.edit_q_search.clone())
+                };
+                ed_s.set_text("");
+                ed_q.set_text("");
             });
 
             let st10 = st.clone();

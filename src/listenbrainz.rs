@@ -3,12 +3,13 @@
 //! - Runs all HTTP requests on a lazy background worker thread so the Win32 UI NEVER blocks.
 //! - Uses zero hardcoded usernames or tokens: every user supplies their own token via Settings.
 
-use crate::vk_api;
-use serde_json::json;
+use crate::http;
+use serde::Serialize;
 use std::collections::VecDeque;
+use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const SUBMIT_URL: &str = "https://api.listenbrainz.org/1/submit-listens";
 const VALIDATE_URL: &str = "https://api.listenbrainz.org/1/validate-token";
@@ -45,6 +46,7 @@ struct WorkerState {
     auth_failed_ver: u64,
     pending_now: Option<NowPlayingItem>,
     pending_singles: VecDeque<ListenItem>,
+    retry_after: Option<Instant>,
     stopped: bool,
 }
 
@@ -82,10 +84,9 @@ impl ListenBrainzClient {
             if let Ok(mut st) = shared.0.lock() {
                 st.token = cleaned;
                 st.token_ver = self.token_ver;
-                if st.token.is_none() {
-                    st.pending_now = None;
-                    st.pending_singles.clear();
-                }
+                st.pending_now = None;
+                st.pending_singles.clear();
+                st.retry_after = None;
                 shared.1.notify_one();
             }
         }
@@ -104,6 +105,7 @@ impl ListenBrainzClient {
                     auth_failed_ver: u64::MAX,
                     pending_now: None,
                     pending_singles: VecDeque::new(),
+                    retry_after: None,
                     stopped: false,
                 }),
                 Condvar::new(),
@@ -130,7 +132,7 @@ impl ListenBrainzClient {
     }
 
     pub fn submit_playing_now(&mut self, artist: &str, title: &str, duration_ms: u64) {
-        if self.token.is_none() || (artist.trim().is_empty() && title.trim().is_empty()) {
+        if self.token.is_none() || artist.trim().is_empty() || title.trim().is_empty() {
             return;
         }
         let item = NowPlayingItem {
@@ -150,7 +152,7 @@ impl ListenBrainzClient {
     }
 
     pub fn submit_single(&mut self, artist: &str, title: &str, duration_ms: u64) {
-        if self.token.is_none() || (artist.trim().is_empty() && title.trim().is_empty()) {
+        if self.token.is_none() || artist.trim().is_empty() || title.trim().is_empty() {
             return;
         }
         let listened_at = SystemTime::now()
@@ -222,61 +224,76 @@ pub fn scrobble_threshold_ms(duration_ms: u64) -> Option<u64> {
     Some((duration_ms / 2).min(MAX_SCROBBLE_THRESHOLD_MS))
 }
 
-fn build_track_metadata(artist: &str, title: &str, duration_ms: u64) -> serde_json::Value {
-    let mut info = serde_json::Map::new();
-    if duration_ms > 0 {
-        info.insert("duration_ms".to_string(), json!(duration_ms));
-    }
-    info.insert("media_player".to_string(), json!(CLIENT_NAME));
-    info.insert("submission_client".to_string(), json!(CLIENT_NAME));
-    json!({
-        "artist_name": artist,
-        "track_name": title,
-        "additional_info": info,
-    })
+#[derive(Serialize)]
+struct AdditionalInfo<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    media_player: &'a str,
+    submission_client: &'a str,
 }
 
-fn build_playing_now_payload(artist: &str, title: &str, duration_ms: u64) -> serde_json::Value {
-    json!({
-        "listen_type": "playing_now",
-        "payload": [{
-            "track_metadata": build_track_metadata(artist, title, duration_ms),
-        }],
-    })
+#[derive(Serialize)]
+struct TrackMetadata<'a> {
+    artist_name: &'a str,
+    track_name: &'a str,
+    additional_info: AdditionalInfo<'a>,
 }
 
-fn build_single_payload(
-    artist: &str,
-    title: &str,
+#[derive(Serialize)]
+struct PayloadItem<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    listened_at: Option<i64>,
+    track_metadata: TrackMetadata<'a>,
+}
+
+#[derive(Serialize)]
+struct ListenPayload<'a> {
+    listen_type: &'a str,
+    payload: [PayloadItem<'a>; 1],
+}
+
+fn build_listen_payload<'a>(
+    listen_type: &'a str,
+    artist: &'a str,
+    title: &'a str,
     duration_ms: u64,
-    listened_at: i64,
-) -> serde_json::Value {
-    json!({
-        "listen_type": "single",
-        "payload": [{
-            "listened_at": listened_at,
-            "track_metadata": build_track_metadata(artist, title, duration_ms),
+    listened_at: Option<i64>,
+) -> ListenPayload<'a> {
+    ListenPayload {
+        listen_type,
+        payload: [PayloadItem {
+            listened_at,
+            track_metadata: TrackMetadata {
+                artist_name: artist,
+                track_name: title,
+                additional_info: AdditionalInfo {
+                    duration_ms: (duration_ms > 0).then_some(duration_ms),
+                    media_player: CLIENT_NAME,
+                    submission_client: CLIENT_NAME,
+                },
+            },
         }],
-    })
+    }
 }
 
 /// Validates a user token against `GET https://api.listenbrainz.org/1/validate-token`.
 /// Returns `(sanitized_token, user_name)`.
 pub fn validate_token(raw: &str) -> Result<(String, String), String> {
     let token = sanitize_token(raw)?;
-    let agent = vk_api::build_http_agent(10, false);
+    let agent = http::shared_api_agent();
     let auth = format!("Token {token}");
-    let mut resp = agent
+    let resp = agent
         .get(VALIDATE_URL)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "application/json")
         .header("Authorization", &auth)
         .call()
         .map_err(|e| format!("ListenBrainz: {e}"))?;
-    let status = resp.status().as_u16();
-    let body = resp
-        .body_mut()
-        .read_to_string()
+    let status = resp.status();
+    let mut body = String::new();
+    resp.into_reader()
+        .take(64 * 1024)
+        .read_to_string(&mut body)
         .map_err(|e| format!("ListenBrainz: {e}"))?;
     if status == 401 || status == 403 {
         return Err("Token rejected".to_string());
@@ -305,7 +322,7 @@ enum SubmitOutcome {
     Fatal(String),
 }
 
-fn post_listen(agent: &ureq::Agent, token: &str, body: &serde_json::Value) -> SubmitOutcome {
+fn post_listen(agent: &http::Agent, token: &str, body: &ListenPayload<'_>) -> SubmitOutcome {
     let payload = match serde_json::to_string(body) {
         Ok(s) => s,
         Err(e) => return SubmitOutcome::Fatal(format!("JSON: {e}")),
@@ -317,11 +334,15 @@ fn post_listen(agent: &ureq::Agent, token: &str, body: &serde_json::Value) -> Su
         .header("Accept", "application/json")
         .header("Authorization", &auth)
         .header("Content-Type", "application/json")
-        .send(payload.as_str());
+        .send_str(payload.as_str());
     match resp {
-        Ok(mut r) => {
-            let status = r.status().as_u16();
-            let body_txt = r.body_mut().read_to_string().unwrap_or_default();
+        Ok(r) => {
+            let status = r.status();
+            let mut body_txt = String::new();
+            let _ = r
+                .into_reader()
+                .take(8 * 1024)
+                .read_to_string(&mut body_txt);
             let detail = body_txt.trim();
             let short = if detail.is_empty() {
                 format!("HTTP {status}")
@@ -344,7 +365,7 @@ fn post_listen(agent: &ureq::Agent, token: &str, body: &serde_json::Value) -> Su
 }
 
 fn worker_loop(shared: Arc<(Mutex<WorkerState>, Condvar)>, on_status: Option<StatusCallback>) {
-    let agent = vk_api::build_http_agent(10, false);
+    let agent = http::shared_api_agent();
     loop {
         let job = {
             let Ok(mut st) = shared.0.lock() else {
@@ -352,8 +373,21 @@ fn worker_loop(shared: Arc<(Mutex<WorkerState>, Condvar)>, on_status: Option<Sta
             };
             while !st.stopped {
                 let auth_ok = st.token.is_some() && st.auth_failed_ver != st.token_ver;
-                if auth_ok && (st.pending_now.is_some() || !st.pending_singles.is_empty()) {
-                    break;
+                if auth_ok {
+                    if let Some(deadline) = st.retry_after {
+                        let now = Instant::now();
+                        if now < deadline {
+                            st = match shared.1.wait_timeout(st, deadline - now) {
+                                Ok((g, _)) => g,
+                                Err(_) => return,
+                            };
+                            continue;
+                        }
+                        st.retry_after = None;
+                    }
+                    if st.pending_now.is_some() || !st.pending_singles.is_empty() {
+                        break;
+                    }
                 }
                 st = match shared.1.wait(st) {
                     Ok(g) => g,
@@ -379,9 +413,14 @@ fn worker_loop(shared: Arc<(Mutex<WorkerState>, Condvar)>, on_status: Option<Sta
 
         let (token, ver, now_opt, single_opt) = job;
         if let Some(item) = single_opt {
-            let payload =
-                build_single_payload(&item.artist, &item.title, item.duration_ms, item.listened_at);
-            match post_listen(&agent, &token, &payload) {
+            let payload = build_listen_payload(
+                "single",
+                &item.artist,
+                &item.title,
+                item.duration_ms,
+                Some(item.listened_at),
+            );
+            match post_listen(agent, &token, &payload) {
                 SubmitOutcome::Ok => {
                     if let Some(ref cb) = on_status {
                         cb(Ok("single"));
@@ -408,13 +447,21 @@ fn worker_loop(shared: Arc<(Mutex<WorkerState>, Condvar)>, on_status: Option<Sta
                     if item.attempts < 2 {
                         let mut retry = item;
                         retry.attempts += 1;
+                        let mut dropped = false;
                         if let Ok(mut st) = shared.0.lock() {
                             if !st.stopped && st.token_ver == ver {
                                 if st.pending_singles.len() < MAX_PENDING_SINGLES {
                                     st.pending_singles.push_back(retry);
+                                    st.retry_after = Some(Instant::now() + Duration::from_secs(5));
+                                } else {
+                                    dropped = true;
                                 }
                             }
-                            let _ = shared.1.wait_timeout(st, Duration::from_secs(5));
+                        }
+                        if dropped {
+                            if let Some(ref cb) = on_status {
+                                cb(Err(format!("single dropped (queue full): {err}")));
+                            }
                         }
                     } else if let Some(ref cb) = on_status {
                         cb(Err(format!("single {err}")));
@@ -422,8 +469,9 @@ fn worker_loop(shared: Arc<(Mutex<WorkerState>, Condvar)>, on_status: Option<Sta
                 }
             }
         } else if let Some(item) = now_opt {
-            let payload = build_playing_now_payload(&item.artist, &item.title, item.duration_ms);
-            match post_listen(&agent, &token, &payload) {
+            let payload =
+                build_listen_payload("playing_now", &item.artist, &item.title, item.duration_ms, None);
+            match post_listen(agent, &token, &payload) {
                 SubmitOutcome::Ok => {
                     if let Some(ref cb) = on_status {
                         cb(Ok("playing_now"));
@@ -480,7 +528,8 @@ mod tests {
 
     #[test]
     fn playing_now_payload_omits_listened_at() {
-        let p = build_playing_now_payload("Artist", "Song", 180_000);
+        let raw = build_listen_payload("playing_now", "Artist", "Song", 180_000, None);
+        let p: serde_json::Value = serde_json::to_value(raw).unwrap();
         assert_eq!(p["listen_type"], "playing_now");
         assert!(p["payload"][0].get("listened_at").is_none());
         assert_eq!(p["payload"][0]["track_metadata"]["artist_name"], "Artist");
@@ -493,7 +542,8 @@ mod tests {
 
     #[test]
     fn single_payload_includes_listened_at() {
-        let p = build_single_payload("Artist", "Song", 0, 1_700_000_000);
+        let raw = build_listen_payload("single", "Artist", "Song", 0, Some(1_700_000_000));
+        let p: serde_json::Value = serde_json::to_value(raw).unwrap();
         assert_eq!(p["listen_type"], "single");
         assert_eq!(p["payload"][0]["listened_at"], 1_700_000_000);
         assert!(

@@ -1,10 +1,202 @@
 //! Native HLS (.m3u8) parser, AES-128-CBC decryptor, and MPEG-TS audio elementary stream demuxer.
 //! Zero `url` / `idna` dependency: uses a compact RFC-3986 relative URL resolver.
 
+#[cfg(not(windows))]
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use std::sync::Arc;
 
+#[cfg(not(windows))]
 type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
+
+#[cfg(windows)]
+mod win_aes {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::OnceLock;
+
+    type BcryptAlgHandle = *mut c_void;
+    type BcryptKeyHandle = *mut c_void;
+    type NTSTATUS = i32;
+
+    const BCRYPT_AES_ALG: [u16; 4] = [b'A' as u16, b'E' as u16, b'S' as u16, 0];
+    // "ChainingMode\0"
+    const BCRYPT_CHAINING_MODE: [u16; 13] = [
+        b'C' as u16, b'h' as u16, b'a' as u16, b'i' as u16, b'n' as u16, b'i' as u16,
+        b'n' as u16, b'g' as u16, b'M' as u16, b'o' as u16, b'd' as u16, b'e' as u16, 0,
+    ];
+    // "ChainingModeCBC\0"
+    const BCRYPT_CHAIN_MODE_CBC: [u16; 16] = [
+        b'C' as u16, b'h' as u16, b'a' as u16, b'i' as u16, b'n' as u16, b'i' as u16,
+        b'n' as u16, b'g' as u16, b'M' as u16, b'o' as u16, b'd' as u16, b'e' as u16,
+        b'C' as u16, b'B' as u16, b'C' as u16, 0,
+    ];
+    // "ObjectLength\0"
+    const BCRYPT_OBJECT_LENGTH: [u16; 13] = [
+        b'O' as u16, b'b' as u16, b'j' as u16, b'e' as u16, b'c' as u16, b't' as u16,
+        b'L' as u16, b'e' as u16, b'n' as u16, b'g' as u16, b't' as u16, b'h' as u16, 0,
+    ];
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptOpenAlgorithmProvider(
+            ph_algorithm: *mut BcryptAlgHandle,
+            psz_alg_id: *const u16,
+            psz_implementation: *const u16,
+            dw_flags: u32,
+        ) -> NTSTATUS;
+        fn BCryptSetProperty(
+            h_object: *mut c_void,
+            psz_property: *const u16,
+            pb_input: *const u8,
+            cb_input: u32,
+            dw_flags: u32,
+        ) -> NTSTATUS;
+        fn BCryptGetProperty(
+            h_object: *mut c_void,
+            psz_property: *const u16,
+            pb_output: *mut u8,
+            cb_output: u32,
+            pcb_result: *mut u32,
+            dw_flags: u32,
+        ) -> NTSTATUS;
+        fn BCryptCloseAlgorithmProvider(h_algorithm: BcryptAlgHandle, dw_flags: u32) -> NTSTATUS;
+        fn BCryptGenerateSymmetricKey(
+            h_algorithm: BcryptAlgHandle,
+            ph_key: *mut BcryptKeyHandle,
+            pb_key_object: *mut u8,
+            cb_key_object: u32,
+            pb_secret: *const u8,
+            cb_secret: u32,
+            dw_flags: u32,
+        ) -> NTSTATUS;
+        fn BCryptDecrypt(
+            h_key: BcryptKeyHandle,
+            pb_input: *const u8,
+            cb_input: u32,
+            p_padding_info: *const c_void,
+            pb_iv: *mut u8,
+            cb_iv: u32,
+            pb_output: *mut u8,
+            cb_output: u32,
+            pcb_result: *mut u32,
+            dw_flags: u32,
+        ) -> NTSTATUS;
+        fn BCryptDestroyKey(h_key: BcryptKeyHandle) -> NTSTATUS;
+    }
+
+    struct AlgProvider {
+        handle: usize,
+        obj_len: usize,
+    }
+
+    fn provider() -> Result<&'static AlgProvider, String> {
+        static ALG: OnceLock<Result<AlgProvider, String>> = OnceLock::new();
+        match ALG.get_or_init(|| unsafe {
+            let mut h: BcryptAlgHandle = ptr::null_mut();
+            let st = BCryptOpenAlgorithmProvider(&mut h, BCRYPT_AES_ALG.as_ptr(), ptr::null(), 0);
+            if st < 0 || h.is_null() {
+                return Err(format!("BCryptOpenAlgorithmProvider: 0x{:08X}", st as u32));
+            }
+            let st2 = BCryptSetProperty(
+                h,
+                BCRYPT_CHAINING_MODE.as_ptr(),
+                BCRYPT_CHAIN_MODE_CBC.as_ptr() as *const u8,
+                (BCRYPT_CHAIN_MODE_CBC.len() * 2) as u32,
+                0,
+            );
+            if st2 < 0 {
+                let _ = BCryptCloseAlgorithmProvider(h, 0);
+                return Err(format!("BCryptSetProperty(CBC): 0x{:08X}", st2 as u32));
+            }
+            let mut obj_len_val: u32 = 0;
+            let mut res_len: u32 = 0;
+            let st3 = BCryptGetProperty(
+                h,
+                BCRYPT_OBJECT_LENGTH.as_ptr(),
+                &mut obj_len_val as *mut u32 as *mut u8,
+                4,
+                &mut res_len,
+                0,
+            );
+            if st3 < 0 || obj_len_val == 0 {
+                let _ = BCryptCloseAlgorithmProvider(h, 0);
+                return Err(format!("BCryptGetProperty(ObjLen): 0x{:08X}", st3 as u32));
+            }
+            Ok(AlgProvider {
+                handle: h as usize,
+                obj_len: obj_len_val as usize,
+            })
+        }) {
+            Ok(p) => Ok(p),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    struct KeyGuard {
+        handle: BcryptKeyHandle,
+        _obj: Vec<u8>,
+    }
+
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = BCryptDestroyKey(self.handle);
+            }
+        }
+    }
+
+    pub struct AesKey(KeyGuard);
+
+    impl AesKey {
+        pub fn new(key16: &[u8; 16]) -> Result<Self, String> {
+            let p = provider()?;
+            let mut obj = vec![0u8; p.obj_len];
+            let mut h_key: BcryptKeyHandle = ptr::null_mut();
+            let st = unsafe {
+                BCryptGenerateSymmetricKey(
+                    p.handle as BcryptAlgHandle,
+                    &mut h_key,
+                    obj.as_mut_ptr(),
+                    obj.len() as u32,
+                    key16.as_ptr(),
+                    key16.len() as u32,
+                    0,
+                )
+            };
+            if st < 0 || h_key.is_null() {
+                return Err(format!("BCryptGenerateSymmetricKey: 0x{:08X}", st as u32));
+            }
+            Ok(Self(KeyGuard {
+                handle: h_key,
+                _obj: obj,
+            }))
+        }
+
+        pub fn decrypt_in_place(&self, iv: [u8; 16], data: &mut [u8]) -> Result<(), String> {
+            let len = u32::try_from(data.len()).map_err(|_| "Segment too large".to_string())?;
+            let mut iv_mut = iv;
+            let mut out_len: u32 = 0;
+            let st = unsafe {
+                BCryptDecrypt(
+                    self.0.handle,
+                    data.as_ptr(),
+                    len,
+                    ptr::null(),
+                    iv_mut.as_mut_ptr(),
+                    16,
+                    data.as_mut_ptr(),
+                    len,
+                    &mut out_len,
+                    0,
+                )
+            };
+            if st < 0 || out_len != len {
+                return Err(format!("BCryptDecrypt: 0x{:08X}", st as u32));
+            }
+            Ok(())
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct HlsSegment {
@@ -54,16 +246,35 @@ pub fn resolve_relative_url(base: &str, rel: &str) -> String {
     };
 
     if rel.starts_with('/') {
-        return format!("{scheme}://{authority}{rel}");
+        let (rel_path, rel_suffix) = match rel.find(['?', '#']) {
+            Some(i) => (&rel[..i], &rel[i..]),
+            None => (rel, ""),
+        };
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in rel_path.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                s => stack.push(s),
+            }
+        }
+        return format!("{scheme}://{authority}/{}{rel_suffix}", stack.join("/"));
     }
-    if rel.starts_with('?') || rel.starts_with('#') {
+    if rel.starts_with('?') {
         return format!("{scheme}://{authority}{base_path}{rel}");
+    }
+    if rel.starts_with('#') {
+        let base_with_q = base.split('#').next().unwrap_or(base);
+        return format!("{base_with_q}{rel}");
     }
 
     let (rel_path, rel_suffix) = match rel.find(['?', '#']) {
         Some(i) => (&rel[..i], &rel[i..]),
         None => (rel, ""),
     };
+    let trailing_slash = rel_path.ends_with('/') && !rel_path.is_empty();
 
     let base_dir = match base_path.rfind('/') {
         Some(i) => &base_path[..=i],
@@ -81,26 +292,45 @@ pub fn resolve_relative_url(base: &str, rel: &str) -> String {
         }
     }
 
-    let mut out = String::with_capacity(base.len() + rel.len());
+    let mut out = String::with_capacity(base.len() + rel.len() + 1);
     out.push_str(scheme);
     out.push_str("://");
     out.push_str(authority);
     out.push('/');
     out.push_str(&stack.join("/"));
+    if trailing_slash && !stack.is_empty() {
+        out.push('/');
+    }
     out.push_str(rel_suffix);
     out
+}
+
+fn check_no_https_downgrade(base_is_https: bool, target: &str) -> Result<(), String> {
+    if base_is_https
+        && target
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+    {
+        return Err("Refusing HTTPS to HTTP downgrade in HLS playlist".to_string());
+    }
+    Ok(())
 }
 
 pub fn parse_m3u8(base_url: &str, text: &str) -> Result<HlsPlaylist, String> {
     if !base_url.contains("://") {
         return Err(format!("Bad m3u8 URL: {base_url}"));
     }
+    let base_is_https = base_url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
 
     let mut media_seq: u64 = 0;
     let mut current_key_uri: Option<Arc<str>> = None;
     let mut current_iv: Option<[u8; 16]> = None;
     let mut next_duration: Option<f64> = None;
     let mut expect_variant = false;
+    let mut pending_bandwidth: u64 = 0;
+    let mut best_bandwidth: Option<u64> = None;
     let mut variant_url: Option<String> = None;
 
     let mut segments = Vec::new();
@@ -125,18 +355,30 @@ pub fn parse_m3u8(base_url: &str, text: &str) -> Result<HlsPlaylist, String> {
                 current_key_uri = None;
                 current_iv = None;
             } else if method.eq_ignore_ascii_case("AES-128") {
-                if let Some(uri_raw) = extract_attr(rest, "URI") {
-                    current_key_uri = Some(Arc::from(resolve_relative_url(base_url, &uri_raw)));
-                }
-                current_iv = extract_attr(rest, "IV").and_then(|iv| parse_hex_iv(&iv));
+                let uri_raw = extract_attr(rest, "URI")
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "HLS AES-128 key missing URI".to_string())?;
+                let resolved_key = resolve_relative_url(base_url, &uri_raw);
+                check_no_https_downgrade(base_is_https, &resolved_key)?;
+                current_key_uri = Some(Arc::from(resolved_key));
+                current_iv = match extract_attr(rest, "IV") {
+                    Some(iv_raw) => Some(
+                        parse_hex_iv(&iv_raw)
+                            .ok_or_else(|| "Invalid HLS AES-128 IV".to_string())?,
+                    ),
+                    None => None,
+                };
             } else if !method.is_empty() {
                 return Err(format!("Unsupported HLS encryption method: {method}"));
             }
             continue;
         }
 
-        if line.starts_with("#EXT-X-STREAM-INF:") {
+        if let Some(rest) = line.strip_prefix("#EXT-X-STREAM-INF:") {
             expect_variant = true;
+            pending_bandwidth = extract_attr(rest, "BANDWIDTH")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
             continue;
         }
 
@@ -148,7 +390,8 @@ pub fn parse_m3u8(base_url: &str, text: &str) -> Result<HlsPlaylist, String> {
                 .trim()
                 .parse::<f64>()
                 .ok()
-                .filter(|d| d.is_finite() && *d > 0.0);
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| d.min(86_400.0));
             continue;
         }
 
@@ -157,10 +400,14 @@ pub fn parse_m3u8(base_url: &str, text: &str) -> Result<HlsPlaylist, String> {
         }
 
         let resolved = resolve_relative_url(base_url, line);
+        check_no_https_downgrade(base_is_https, &resolved)?;
 
         if expect_variant {
             expect_variant = false;
-            if variant_url.is_none() {
+            let bw = pending_bandwidth;
+            pending_bandwidth = 0;
+            if best_bandwidth.is_none_or(|cur| bw > cur) {
+                best_bandwidth = Some(bw);
                 variant_url = Some(resolved);
             }
             continue;
@@ -253,18 +500,24 @@ fn default_seq_iv(seq: u64) -> [u8; 16] {
 
 /// Checks whether decrypted block 0 (first 16 bytes) starts with a valid MPEG-TS / ID3 / ADTS / MP3 header.
 /// In CBC mode, wrong IV corrupts ONLY block 0 (blocks 1..N decrypt identically!), so checking byte 0
-/// of block 0 is both 100% accurate and ~20,000x faster than decrypting the whole 300 KB segment per IV!
+/// of block 0 is both accurate and ~20,000x faster than decrypting the whole 300 KB segment per IV!
 fn block0_looks_valid(b0: &[u8; 16]) -> bool {
-    if b0[0] == 0x47 {
+    if b0[0] == 0x47 && (b0[1] & 0x80) == 0 && (b0[3] & 0x30) != 0 {
         return true;
     }
-    if b0.starts_with(b"ID3") {
+    if b0.starts_with(b"ID3") && b0[3] < 0xFF && b0[4] < 0xFF {
         return true;
     }
     if b0[0] == 0xFF && ((b0[1] & 0xF6) == 0xF0 || (b0[1] & 0xE6) == 0xE2) {
         return true;
     }
     false
+}
+
+/// Checks whether a 16-byte single-block plaintext has syntactically valid PKCS#7 padding.
+fn block_has_valid_pkcs7(b: &[u8; 16]) -> bool {
+    let pad = b[15] as usize;
+    pad >= 1 && pad <= 16 && b[16 - pad..].iter().all(|&x| x == pad as u8)
 }
 
 /// Smart in-place AES-128-CBC decryptor for VK HLS segments:
@@ -298,38 +551,79 @@ pub fn decrypt_aes128_cbc_smart(
         cand_len += 1;
     }
 
-    // Pick the IV whose decrypted block 0 has a valid TS/ID3/ADTS/MP3 header at offset 0.
-    let mut chosen_iv = candidates[0];
+    // Pick the IV whose decrypted block 0 passes header check (and PKCS#7 when single-block).
+    #[cfg(windows)]
+    let win_key = win_aes::AesKey::new(&key16)?;
+
+    let mut chosen_iv: Option<[u8; 16]> = None;
+    let mut fallback_iv: Option<[u8; 16]> = None;
     for &iv in &candidates[..cand_len] {
-        if let Ok(mut dec) = Aes128CbcDec::new_from_slices(&key16, &iv) {
-            let mut blk0 = [0u8; 16];
-            blk0.copy_from_slice(&data[..16]);
-            let arr = aes::cipher::generic_array::GenericArray::from_mut_slice(&mut blk0);
-            dec.decrypt_block_mut(arr);
-            if block0_looks_valid(&blk0) {
-                chosen_iv = iv;
+        let mut blk0 = [0u8; 16];
+        blk0.copy_from_slice(&data[..16]);
+        #[cfg(windows)]
+        let dec_ok = win_key.decrypt_in_place(iv, &mut blk0).is_ok();
+        #[cfg(not(windows))]
+        let dec_ok = Aes128CbcDec::new_from_slices(&key16, &iv)
+            .map(|mut dec| {
+                let arr = aes::cipher::generic_array::GenericArray::from_mut_slice(&mut blk0);
+                dec.decrypt_block_mut(arr);
+            })
+            .is_ok();
+        if dec_ok {
+            let hdr_ok = block0_looks_valid(&blk0);
+            let pad_ok = data.len() > 16 || block_has_valid_pkcs7(&blk0);
+            if hdr_ok && pad_ok {
+                chosen_iv = Some(iv);
                 break;
+            }
+            if fallback_iv.is_none() && (hdr_ok || (data.len() == 16 && pad_ok)) {
+                fallback_iv = Some(iv);
             }
         }
     }
+    let chosen_iv = chosen_iv.or(fallback_iv).unwrap_or(candidates[0]);
 
-    let dec = Aes128CbcDec::new_from_slices(&key16, &chosen_iv)
-        .map_err(|_| "AES-128-CBC init failed".to_string())?;
-    match dec.decrypt_padded_mut::<Pkcs7>(&mut data) {
-        Ok(plain) => {
-            let plain_len = plain.len();
-            data.truncate(plain_len);
-            Ok(data)
+    #[cfg(windows)]
+    {
+        win_key.decrypt_in_place(chosen_iv, &mut data)?;
+        if let Some(pad) = data.last().copied().map(|b| b as usize) {
+            if pad >= 1
+                && pad <= 16
+                && pad <= data.len()
+                && data[data.len() - pad..].iter().all(|&b| b as usize == pad)
+            {
+                data.truncate(data.len() - pad);
+                return Ok(data);
+            }
         }
-        Err(_) => {
-            // `decrypt_padded_mut` already decrypted in-place and only rejected PKCS#7 padding.
-            // Accept rare unpadded streams only with a strong TS sync or ID3 header check!
-            let looks_ts = find_ts_sync(&data) == Some(0);
-            let looks_id3 = data.starts_with(b"ID3") && data.len() >= 10;
-            if looks_ts || looks_id3 {
+        let looks_ts = find_ts_sync(&data) == Some(0);
+        let looks_id3 = data.starts_with(b"ID3") && data.len() >= 10;
+        if looks_ts || looks_id3 {
+            Ok(data)
+        } else {
+            Err("AES-128-CBC decrypt failed".to_string())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let dec = Aes128CbcDec::new_from_slices(&key16, &chosen_iv)
+            .map_err(|_| "AES-128-CBC init failed".to_string())?;
+        match dec.decrypt_padded_mut::<Pkcs7>(&mut data) {
+            Ok(plain) => {
+                let plain_len = plain.len();
+                data.truncate(plain_len);
                 Ok(data)
-            } else {
-                Err("AES-128-CBC decrypt failed".to_string())
+            }
+            Err(_) => {
+                // `decrypt_padded_mut` already decrypted in-place and only rejected PKCS#7 padding.
+                // Accept rare unpadded streams only with a strong TS sync or ID3 header check!
+                let looks_ts = find_ts_sync(&data) == Some(0);
+                let looks_id3 = data.starts_with(b"ID3") && data.len() >= 10;
+                if looks_ts || looks_id3 {
+                    Ok(data)
+                } else {
+                    Err("AES-128-CBC decrypt failed".to_string())
+                }
             }
         }
     }
@@ -495,12 +789,12 @@ fn find_ts_sync(data: &[u8]) -> Option<usize> {
     if data.len() < 188 * 2 {
         return None;
     }
-    let limit = data.len().saturating_sub(188).min(512);
+    let limit = data.len().saturating_sub(189).min(4096);
     // Require 3 consecutive 0x47 sync bytes when enough data is available (2 otherwise)
     (0..=limit).find(|&i| {
-        data[i] == 0x47
-            && data[i + 188] == 0x47
-            && (i + 376 >= data.len() || data[i + 376] == 0x47)
+        data.get(i) == Some(&0x47)
+            && data.get(i + 188) == Some(&0x47)
+            && (i + 376 >= data.len() || data.get(i + 376) == Some(&0x47))
     })
 }
 
@@ -618,5 +912,58 @@ seg-2.ts\n\
             resolve_relative_url(base, "трек.ts"),
             "https://cs1.vkuseraudio.net/p1/abc/трек.ts"
         );
+    }
+
+    #[test]
+    fn find_ts_sync_never_panics_on_short_non_ts_buffers() {
+        for len in 376..=700 {
+            let buf = vec![0xAAu8; len];
+            assert_eq!(find_ts_sync(&buf), None);
+        }
+    }
+
+    #[test]
+    fn parse_m3u8_rejects_downgrade_and_missing_key_uri() {
+        let bad_key = "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n#EXTINF:5,\nseg.ts\n";
+        assert!(parse_m3u8("https://cs1.vkuseraudio.net/p1/a.m3u8", bad_key).is_err());
+        let downgrade = "#EXTM3U\n#EXTINF:5,\nhttp://cs1.vkuseraudio.net/p1/seg.ts\n";
+        assert!(parse_m3u8("https://cs1.vkuseraudio.net/p1/a.m3u8", downgrade).is_err());
+    }
+
+    #[test]
+    fn aes128_cbc_decrypts_rfc_vector() {
+        // RFC/NIST AES-128-CBC test vector: key=2b7e..., iv=0001..0f, pt="ID3\x03\x00\x00\x00\x00\x00\x00" + 6*0x06
+        // Verify using known NIST single-block ciphertext (plain = 6bc1bee22e409f96e93d7e117393172a)
+        let key = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        ];
+        let iv = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+        ];
+        let ct = [
+            0x76, 0x49, 0xab, 0xac, 0x81, 0x19, 0xb2, 0x46,
+            0xce, 0xe9, 0x8e, 0x9b, 0x12, 0xe9, 0x19, 0x7d,
+        ];
+        let expected = [
+            0x6b, 0xc1, 0xbe, 0xe2, 0x2e, 0x40, 0x9f, 0x96,
+            0xe9, 0x3d, 0x7e, 0x11, 0x73, 0x93, 0x17, 0x2a,
+        ];
+        #[cfg(windows)]
+        {
+            let mut buf = ct;
+            let k = win_aes::AesKey::new(&key).unwrap();
+            k.decrypt_in_place(iv, &mut buf).unwrap();
+            assert_eq!(buf, expected);
+        }
+        #[cfg(not(windows))]
+        {
+            let mut buf = ct;
+            let mut dec = Aes128CbcDec::new_from_slices(&key, &iv).unwrap();
+            let arr = aes::cipher::generic_array::GenericArray::from_mut_slice(&mut buf);
+            dec.decrypt_block_mut(arr);
+            assert_eq!(buf, expected);
+        }
     }
 }

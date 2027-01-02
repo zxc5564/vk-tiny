@@ -15,6 +15,35 @@ use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    #[inline]
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Off => Self::All,
+            Self::All => Self::One,
+            Self::One => Self::Off,
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[inline]
+    pub fn mpris_loop_status(self) -> &'static str {
+        match self {
+            Self::Off => "None",
+            Self::All => "Playlist",
+            Self::One => "Track",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_volume")]
@@ -22,7 +51,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub shuffle: bool,
     #[serde(default)]
-    pub repeat_one: bool,
+    pub repeat_mode: RepeatMode,
+    /// Legacy field read only when migrating old `config.json` files without `repeat_mode`.
+    #[serde(default, skip_serializing)]
+    repeat_one: bool,
     #[serde(default)]
     pub always_on_top: bool,
     #[serde(default = "default_playlist_width")]
@@ -77,6 +109,8 @@ pub struct AppConfig {
     pub last_track_id: i64,
     #[serde(default)]
     pub last_position_ms: u64,
+    #[serde(default)]
+    pub eq: crate::eq::EqSettings,
 }
 
 fn default_volume() -> f32 {
@@ -112,6 +146,7 @@ impl Default for AppConfig {
         Self {
             volume: default_volume(),
             shuffle: false,
+            repeat_mode: RepeatMode::Off,
             repeat_one: false,
             always_on_top: false,
             playlist_width: default_playlist_width(),
@@ -139,6 +174,7 @@ impl Default for AppConfig {
             last_track_owner_id: 0,
             last_track_id: 0,
             last_position_ms: 0,
+            eq: crate::eq::EqSettings::default(),
         }
     }
 }
@@ -376,6 +412,36 @@ fn extract_quoted_at(s: &str) -> Option<String> {
     None
 }
 
+fn extract_quoted_len(s: &str) -> Option<usize> {
+    let lead_ws = s.len() - s.trim_start().len();
+    let s = &s[lead_ws..];
+    if let Some(rest) = s.strip_prefix("$'") {
+        let mut iter = rest.char_indices();
+        while let Some((idx, c)) = iter.next() {
+            if c == '\\' {
+                let _ = iter.next();
+            } else if c == '\'' {
+                return Some(lead_ws + 2 + idx + c.len_utf8());
+            }
+        }
+        return None;
+    }
+    let quote = s.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        let end = s.find(char::is_whitespace).unwrap_or(s.len());
+        return Some(lead_ws + end);
+    }
+    let mut iter = s[1..].char_indices();
+    while let Some((idx, c)) = iter.next() {
+        if c == '\\' && quote == '"' {
+            let _ = iter.next();
+        } else if c == quote {
+            return Some(lead_ws + 1 + idx + c.len_utf8());
+        }
+    }
+    None
+}
+
 /// Finds a CLI flag preceded by whitespace so `-b ` doesn't match inside a URL or header value.
 fn find_cli_flag(curl: &str, flag: &str) -> Option<usize> {
     let mut off = 0;
@@ -407,14 +473,18 @@ fn extract_curl_header(curl: &str, header_lower: &str) -> Option<String> {
             (None, None) => break,
         };
         let start = idx + rel + flag_len;
-        if let Some(val) = extract_quoted_at(&curl[start..]) {
-            if let Some((k, v)) = val.split_once(':') {
-                if k.trim().eq_ignore_ascii_case(header_lower) {
-                    return Some(v.trim().to_string());
+        if let Some(end_off) = extract_quoted_len(&curl[start..]) {
+            if let Some(val) = extract_quoted_at(&curl[start..]) {
+                if let Some((k, v)) = val.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case(header_lower) {
+                        return Some(v.trim().to_string());
+                    }
                 }
             }
+            idx = start + end_off;
+        } else {
+            idx = start;
         }
-        idx = start;
     }
     None
 }
@@ -444,6 +514,23 @@ pub fn app_data_dir() -> PathBuf {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
         }
+        // Best-effort cleanup of orphan `.tmp` files left by hard crashes.
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                if entry.file_type().is_ok_and(|ft| ft.is_file())
+                    && entry.path().extension().and_then(|e| e.to_str()) == Some("tmp")
+                {
+                    let is_stale = fs::symlink_metadata(entry.path())
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > std::time::Duration::from_secs(60));
+                    if is_stale {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
+        }
         dir
     })
     .clone()
@@ -452,6 +539,15 @@ pub fn app_data_dir() -> PathBuf {
 /// Writes `data` atomically via a unique sibling `.tmp` file + `rename` (Windows `MOVEFILE_REPLACE_EXISTING`),
 /// preventing half-written / 0-byte config, session, or cache files on crash or power loss.
 pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_inner(path, data, false, false)
+}
+
+fn atomic_write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    atomic_write_inner(path, data, true, true)
+}
+
+fn atomic_write_inner(path: &Path, data: &[u8], private_mode: bool, sync_disk: bool) -> io::Result<()> {
+    use std::io::Write;
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -461,20 +557,38 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
         .unwrap_or("file");
     let tmp_path = path.with_file_name(format!("{file_name}.{pid}.{seq}.tmp"));
 
-    if let Err(e) = fs::write(&tmp_path, data) {
-        if e.kind() == io::ErrorKind::NotFound {
+    let open_tmp = || -> io::Result<fs::File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private_mode;
+        opts.open(&tmp_path)
+    };
+
+    let mut file = match open_tmp() {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            if let Err(e2) = fs::write(&tmp_path, data) {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(e2);
-            }
-        } else {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
+            open_tmp()?
         }
+        Err(e) => return Err(e),
+    };
+    let write_res = file
+        .write_all(data)
+        .and_then(|()| if sync_disk { file.sync_all() } else { Ok(()) });
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
+
     // Brief retry loop ONLY on transient Windows sharing/access violations (AV/indexer),
     // NEVER fall back to truncating `path` directly!
     let mut last_err = None;
@@ -499,8 +613,15 @@ pub fn load_config() -> AppConfig {
     let Ok(raw) = fs::read_to_string(app_data_dir().join("config.json")) else {
         return AppConfig::default();
     };
+    let migrate_legacy_repeat = |mut cfg: AppConfig, raw: &str| -> AppConfig {
+        if !raw.contains("\"repeat_mode\"") && cfg.repeat_one {
+            cfg.repeat_mode = RepeatMode::One;
+        }
+        cfg.repeat_one = false;
+        cfg
+    };
     if let Ok(cfg) = serde_json::from_str::<AppConfig>(&raw) {
-        return cfg;
+        return migrate_legacy_repeat(cfg, &raw);
     }
     // Preserve valid fields even if one field has a bad type/schema in an older/edited config!
     if let (Ok(mut base), Ok(serde_json::Value::Object(map))) = (
@@ -523,7 +644,7 @@ pub fn load_config() -> AppConfig {
             }
         }
         if let Ok(cfg) = serde_json::from_value::<AppConfig>(base) {
-            return cfg;
+            return migrate_legacy_repeat(cfg, &raw);
         }
     }
     AppConfig::default()
@@ -531,7 +652,7 @@ pub fn load_config() -> AppConfig {
 
 pub fn save_config(cfg: &AppConfig) {
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
-        let _ = atomic_write(&app_data_dir().join("config.json"), json.as_bytes());
+        let _ = atomic_write_inner(&app_data_dir().join("config.json"), json.as_bytes(), false, true);
     }
 }
 
@@ -541,13 +662,17 @@ pub fn save_session(session: &SessionData) -> Result<(), String> {
     zeroize_bytes(&mut plain);
     let encrypted = encrypted_res?;
     let path = app_data_dir().join("session.dat");
-    atomic_write(&path, &encrypted).map_err(|e| format!("Write session: {e}"))?;
+    atomic_write_private(&path, &encrypted).map_err(|e| format!("Write session: {e}"))?;
     set_private_file_mode(&path);
     Ok(())
 }
 
 pub fn load_session() -> Option<SessionData> {
-    let bytes = fs::read(app_data_dir().join("session.dat")).ok()?;
+    let path = app_data_dir().join("session.dat");
+    if fs::metadata(&path).ok()?.len() > 256 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
     let mut plain = dpapi_unprotect(&bytes).ok()?;
     let parsed: Option<SessionData> = serde_json::from_slice(&plain).ok();
     zeroize_bytes(&mut plain);
@@ -573,17 +698,21 @@ pub fn save_listenbrainz_token(token: &str) -> Result<(), String> {
     zeroize_bytes(&mut plain);
     let encrypted = encrypted_res?;
     let path = listenbrainz_token_path();
-    atomic_write(&path, &encrypted).map_err(|e| format!("Write ListenBrainz token: {e}"))?;
+    atomic_write_private(&path, &encrypted).map_err(|e| format!("Write ListenBrainz token: {e}"))?;
     set_private_file_mode(&path);
     Ok(())
 }
 
 pub fn load_listenbrainz_token() -> Option<String> {
-    let bytes = fs::read(listenbrainz_token_path()).ok()?;
+    let path = listenbrainz_token_path();
+    if fs::metadata(&path).ok()?.len() > 16 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
     let mut plain = dpapi_unprotect(&bytes).ok()?;
-    let s = String::from_utf8(plain.clone()).ok();
+    let trimmed = std::str::from_utf8(&plain).ok().map(|s| s.trim().to_string());
     zeroize_bytes(&mut plain);
-    let trimmed = s?.trim().to_string();
+    let trimmed = trimmed?;
     (!trimmed.is_empty()).then_some(trimmed)
 }
 

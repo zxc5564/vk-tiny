@@ -2,7 +2,7 @@
 //! Zero external crates, ~0 KB RAM overhead, crisp 16x16 white vector icons.
 //! COM apartment lifetime is managed once by `run_main_player()`.
 
-use super::{i18n, to_wide};
+use super::i18n;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::CreateBitmap;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
@@ -37,6 +37,8 @@ impl TaskbarControls {
     }
 
     pub fn install(&mut self, hwnd: HWND, playing: bool, english: bool) {
+        self.added = false;
+        self.list = None;
         let s = i18n::tr(english);
         unsafe {
             let tbl: ITaskbarList3 =
@@ -114,10 +116,7 @@ fn make_button(id: u32, icon: HICON, tip: &str) -> THUMBBUTTON {
         dwFlags: THBF_ENABLED,
         ..Default::default()
     };
-    let w = to_wide(tip);
-    for (i, &c) in w.iter().take(b.szTip.len().saturating_sub(1)).enumerate() {
-        b.szTip[i] = c;
-    }
+    super::write_wide_fixed(&mut b.szTip, tip);
     b
 }
 

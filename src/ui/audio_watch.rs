@@ -90,10 +90,10 @@ unsafe extern "system" fn on_device_removed(_this: *mut c_void, _id: PCWSTR) -> 
 unsafe extern "system" fn on_default_device_changed(
     this: *mut c_void,
     flow: EDataFlow,
-    _role: ERole,
+    role: ERole,
     _default_device_id: PCWSTR,
 ) -> HRESULT {
-    if flow == eRender {
+    if flow == eRender && role == windows::Win32::Media::Audio::eConsole {
         let obj = &*(this as *const NotifyClientObj);
         let _ = PostMessageW(
             Some(HWND(obj.hwnd_raw as *mut _)),

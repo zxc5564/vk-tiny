@@ -5,7 +5,9 @@ mod cache;
 mod config;
 mod cover;
 mod discord_rpc;
+mod eq;
 mod hls;
+mod http;
 #[cfg(target_os = "linux")]
 #[path = "ui/i18n.rs"]
 mod i18n;

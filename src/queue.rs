@@ -149,6 +149,15 @@ impl PlayQueue {
         }
     }
 
+    /// Atomically shifts existing indices by `delta` and prepends newly synced auto entries.
+    pub fn prepend_synced_auto(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        self.shift_indices(count);
+        self.prepend_new_auto(count);
+    }
+
     /// Prepends newly synced track indices right before the upcoming auto items.
     pub fn prepend_new_auto(&mut self, count: usize) {
         if count == 0 {
@@ -257,10 +266,17 @@ impl PlayQueue {
         self.recompute_manual_count();
     }
 
-    /// Rebuilds the auto upcoming portion (keeping played history, current, and manual items intact).
+    /// Rebuilds the auto upcoming portion (keeping played history, current, and ALL manual items intact).
     pub fn rebuild_auto(&mut self, filtered: &[usize], shuffle: bool, exclude_current: Option<usize>) {
         let keep_end = self.upcoming_insert_pos_after_manual();
+        // Preserve any non-contiguous manual entries located after an auto item (e.g. after `step_prev`).
+        let trailing_manual: Vec<QueueEntry> = self.entries[keep_end..]
+            .iter()
+            .copied()
+            .filter(|e| e.is_manual())
+            .collect();
         self.entries.truncate(keep_end);
+        self.entries.extend(trailing_manual);
 
         if filtered.is_empty() {
             self.recompute_manual_count();
@@ -345,13 +361,13 @@ impl PlayQueue {
         &mut self,
         filtered: &[usize],
         shuffle: bool,
-        repeat_one: bool,
+        repeat_mode: crate::config::RepeatMode,
         from_auto_end: bool,
     ) -> Option<usize> {
         if self.entries.is_empty() && filtered.is_empty() {
             return None;
         }
-        if from_auto_end && repeat_one {
+        if from_auto_end && repeat_mode == crate::config::RepeatMode::One {
             if let Some(cur) = self.current() {
                 return Some(cur);
             }
@@ -368,7 +384,12 @@ impl PlayQueue {
             return Some(self.entries[next_pos].track_idx());
         }
 
-        // Reached end of queue: start a fresh cycle from filtered list
+        // Reached end of queue: stop on auto-end when Repeat is Off
+        if from_auto_end && repeat_mode == crate::config::RepeatMode::Off {
+            return None;
+        }
+
+        // Repeat All (or manual Next): start a fresh cycle from filtered list
         if filtered.is_empty() {
             return None;
         }
@@ -480,7 +501,10 @@ mod tests {
         assert_eq!(q.peek_next(), Some(3));
 
         // Next advances in-place to row 5
-        assert_eq!(q.advance_next(&filtered, false, false, false), Some(3));
+        assert_eq!(
+            q.advance_next(&filtered, false, crate::config::RepeatMode::Off, false),
+            Some(3)
+        );
         assert_eq!(q.current_display_row(), Some(5));
     }
 
@@ -520,5 +544,53 @@ mod tests {
         q.shift_indices(2);
         assert_eq!(q.current(), Some(2));
         assert_eq!(q.peek_next(), Some(6));
+    }
+
+    #[test]
+    fn prepend_synced_auto_shifts_and_rebuild_preserves_trailing_manual() {
+        let filtered = vec![0, 1, 2, 3];
+        let mut q = PlayQueue::new();
+        q.select_from_list(0, &filtered, false);
+        q.add_manual(3); // [cur(0), M(3), A(1), A(2), A(3)]
+        q.prepend_synced_auto(2);
+        // Existing cur(0) shifts to 2, manual(3) shifts to 5, new tracks 0,1 sit after manual
+        assert_eq!(q.current(), Some(2));
+        assert_eq!(q.peek_next(), Some(5));
+        assert_eq!(q.display_item_at(2), Some((0, QueueItemKind::Auto)));
+        assert_eq!(q.display_item_at(3), Some((1, QueueItemKind::Auto)));
+
+        // Non-contiguous manual item survives rebuild_auto
+        let mut q2 = PlayQueue::new();
+        q2.select_from_list(0, &filtered, false); // [cur(0), A(1), A(2), A(3)]
+        assert_eq!(
+            q2.advance_next(&filtered, false, crate::config::RepeatMode::Off, false),
+            Some(1)
+        ); // [P(0), cur(1), A(2), A(3)]
+        q2.add_manual(3); // [P(0), cur(1), M(3), A(2), A(3)]
+        assert_eq!(q2.step_prev(&filtered, false), Some(0)); // [cur(0), A(1), M(3), A(2), A(3)]
+        q2.rebuild_auto(&filtered, false, Some(0));
+        assert_eq!(q2.manual_count(), 1);
+    }
+
+    #[test]
+    fn repeat_modes_off_all_one() {
+        use crate::config::RepeatMode;
+        let filtered = vec![0, 1, 2];
+        let mut q = PlayQueue::new();
+        q.select_from_list(2, &filtered, false); // [cur(2), A(0), A(1)]
+        assert_eq!(q.advance_next(&filtered, false, RepeatMode::Off, true), Some(0));
+        assert_eq!(q.advance_next(&filtered, false, RepeatMode::Off, true), Some(1));
+        // Auto-end with RepeatMode::Off stops at end of queue
+        assert_eq!(q.advance_next(&filtered, false, RepeatMode::Off, true), None);
+        // Auto-end with RepeatMode::One repeats current track
+        assert_eq!(q.advance_next(&filtered, false, RepeatMode::One, true), Some(1));
+        // Auto-end with RepeatMode::All restarts from beginning of queue/list
+        assert_eq!(q.advance_next(&filtered, false, RepeatMode::All, true), Some(0));
+        assert_eq!(q.current_display_row(), Some(0));
+        // Manual Next wraps even when RepeatMode::Off
+        q.select_from_list(2, &filtered, false);
+        assert_eq!(q.advance_next(&filtered, false, RepeatMode::Off, false), Some(0));
+        assert_eq!(q.advance_next(&filtered, false, RepeatMode::Off, false), Some(1));
+        assert_eq!(q.advance_next(&filtered, false, RepeatMode::Off, false), Some(0));
     }
 }

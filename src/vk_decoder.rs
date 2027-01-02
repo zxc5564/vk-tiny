@@ -1,6 +1,29 @@
 //! Exact port of VK's audio URL unmasking algorithm (`audio_api_unavailable.mp3?extra=...`).
 
 const VK_STR: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN0PQRSTUVWXYZO123456789+/=";
+const VK_LUT: [i8; 128] = {
+    let bytes = VK_STR.as_bytes();
+    let mut lut = [-1i8; 128];
+    let mut i = 0;
+    while i < bytes.len() {
+        if lut[bytes[i] as usize] == -1 {
+            lut[bytes[i] as usize] = i as i8;
+        }
+        i += 1;
+    }
+    lut
+};
+
+#[inline]
+fn vk_lut_index(ch: char) -> Option<usize> {
+    if ch.is_ascii() {
+        let v = VK_LUT[ch as usize];
+        if v >= 0 {
+            return Some(v as usize);
+        }
+    }
+    None
+}
 
 pub fn decode_audio_url(raw: &str, user_id: i64) -> Result<String, String> {
     if !raw.contains("audio_api_unavailable") {
@@ -72,7 +95,7 @@ fn vk_o(input: &str) -> String {
     let mut acc: u32 = 0;
 
     for ch in input.chars() {
-        if let Some(sym_index) = VK_STR.find(ch) {
+        if let Some(sym_index) = vk_lut_index(ch) {
             if index2 % 4 != 0 {
                 index2 += 1;
                 acc = (acc << 6) + (sym_index as u32);
@@ -89,19 +112,17 @@ fn vk_o(input: &str) -> String {
     result
 }
 
-/// Zero-allocation Caesar shift over ASCII `VK_STR` (65 bytes).
+/// Caesar shift over ASCII `VK_STR` (65 bytes) using an O(1) lookup table.
 fn vk_r(input: &str, shift: i64) -> String {
     let alpha = VK_STR.as_bytes();
     let alen = alpha.len() as i64;
     let mut out = String::with_capacity(input.len());
 
     for ch in input.chars() {
-        if ch.is_ascii() {
-            if let Some(idx) = alpha.iter().position(|&b| b == ch as u8) {
-                let offset = (idx as i64 - shift).rem_euclid(alen) as usize;
-                out.push(alpha[offset] as char);
-                continue;
-            }
+        if let Some(idx) = vk_lut_index(ch) {
+            let offset = (idx as i64 - shift).rem_euclid(alen) as usize;
+            out.push(alpha[offset] as char);
+            continue;
         }
         out.push(ch);
     }

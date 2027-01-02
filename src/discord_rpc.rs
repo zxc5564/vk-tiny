@@ -3,7 +3,7 @@
 //! - Runs all pipe I/O on a lazy background worker thread with state coalescing so the Win32 UI
 //!   thread NEVER blocks even if Discord is starting, updating, or hung.
 
-use serde_json::json;
+use serde::Serialize;
 #[cfg(windows)]
 use std::fs::File;
 #[cfg(windows)]
@@ -129,6 +129,58 @@ type IpcStream = File;
 #[cfg(unix)]
 type IpcStream = UnixStream;
 
+#[derive(Serialize)]
+struct Handshake<'a> {
+    v: u8,
+    client_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct ActivityButton<'a> {
+    label: &'a str,
+    url: &'a str,
+}
+
+#[derive(Serialize)]
+struct ActivityAssets<'a> {
+    large_image: &'a str,
+    large_text: &'a str,
+}
+
+#[derive(Serialize)]
+struct ActivityTimestamps {
+    start: u64,
+    end: u64,
+}
+
+#[derive(Serialize)]
+struct Activity<'a> {
+    #[serde(rename = "type")]
+    kind: u8,
+    name: &'a str,
+    status_display_type: u8,
+    details: &'a str,
+    state: &'a str,
+    buttons: [ActivityButton<'a>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assets: Option<ActivityAssets<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timestamps: Option<ActivityTimestamps>,
+}
+
+#[derive(Serialize)]
+struct SetActivityArgs<'a> {
+    pid: u32,
+    activity: Option<Activity<'a>>,
+}
+
+#[derive(Serialize)]
+struct SetActivityFrame<'a> {
+    cmd: &'a str,
+    args: SetActivityArgs<'a>,
+    nonce: String,
+}
+
 struct PipeClient {
     pipe: Option<IpcStream>,
     client_id: String,
@@ -144,14 +196,24 @@ impl PipeClient {
         }
     }
 
-    fn disconnect(&mut self) {
+    fn disconnect(&mut self, wait_reply: bool) {
         if let Some(mut p) = self.pipe.take() {
-            let clear = json!({
-                "cmd": "SET_ACTIVITY",
-                "args": { "pid": std::process::id(), "activity": null },
-                "nonce": now_nonce(),
-            });
-            let _ = write_packet(&mut p, OP_FRAME, &clear.to_string());
+            let clear = SetActivityFrame {
+                cmd: "SET_ACTIVITY",
+                args: SetActivityArgs {
+                    pid: std::process::id(),
+                    activity: None,
+                },
+                nonce: now_nonce(),
+            };
+            if let Ok(body) = serde_json::to_string(&clear) {
+                let _ = write_packet(&mut p, OP_FRAME, &body);
+            }
+            if wait_reply {
+                let _ = read_packet_discard(&mut p, false);
+            } else {
+                let _ = write_packet(&mut p, OP_CLOSE, "{}");
+            }
         }
     }
 
@@ -163,6 +225,10 @@ impl PipeClient {
         };
         if self.pipe.is_some() && self.client_id == cid {
             return true;
+        }
+        if self.client_id != cid {
+            self.disconnect(false);
+            self.next_retry_at = None;
         }
         if self
             .next_retry_at
@@ -176,9 +242,9 @@ impl PipeClient {
             for i in 0..10 {
                 let path = format!(r"\\.\pipe\discord-ipc-{i}");
                 if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&path) {
-                    let hs = json!({ "v": 1, "client_id": cid });
-                    if write_packet(&mut f, OP_HANDSHAKE, &hs.to_string()).is_ok()
-                        && read_packet_discard(&mut f).is_ok()
+                    let hs = serde_json::to_string(&Handshake { v: 1, client_id: cid }).unwrap_or_default();
+                    if write_packet(&mut f, OP_HANDSHAKE, &hs).is_ok()
+                        && read_packet_discard(&mut f, true).is_ok()
                     {
                         self.client_id = cid.to_string();
                         self.pipe = Some(f);
@@ -190,19 +256,19 @@ impl PipeClient {
         }
         #[cfg(unix)]
         {
-            let mut dirs = Vec::new();
+            let mut dirs: Vec<String> = Vec::new();
             for var in ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"] {
                 if let Ok(val) = std::env::var(var) {
-                    if !val.is_empty() {
-                        dirs.push(val);
+                    let trimmed = val.trim_end_matches('/');
+                    if !trimmed.is_empty() && !dirs.iter().any(|d| d == trimmed) {
+                        dirs.push(trimmed.to_string());
                     }
                 }
             }
-            if dirs.is_empty() {
+            if !dirs.iter().any(|d| d == "/tmp") {
                 dirs.push("/tmp".to_string());
             }
             for base in &dirs {
-                let base = base.trim_end_matches('/');
                 for prefix in [
                     format!("{base}"),
                     format!("{base}/app/com.discordapp.Discord"),
@@ -213,9 +279,9 @@ impl PipeClient {
                         if let Ok(mut s) = UnixStream::connect(&path) {
                             let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(3)));
                             let _ = s.set_write_timeout(Some(std::time::Duration::from_secs(3)));
-                            let hs = json!({ "v": 1, "client_id": cid });
-                            if write_packet(&mut s, OP_HANDSHAKE, &hs.to_string()).is_ok()
-                                && read_packet_discard(&mut s).is_ok()
+                            let hs = serde_json::to_string(&Handshake { v: 1, client_id: cid }).unwrap_or_default();
+                            if write_packet(&mut s, OP_HANDSHAKE, &hs).is_ok()
+                                && read_packet_discard(&mut s, true).is_ok()
                             {
                                 self.client_id = cid.to_string();
                                 self.pipe = Some(s);
@@ -251,51 +317,49 @@ impl PipeClient {
         let start_sec = now_sec.saturating_sub(pos_ms / 1000);
 
         let combined = format!("{artist} — {title}");
-        let mut activity = json!({
-            "type": 2, // Listening
-            "name": "VK Tiny",
-            "status_display_type": 2, // Show `details` (Artist — Title) in compact member list
-            "details": clamp_discord_field(&combined),
-            "state": "VK Tiny",
-            "buttons": [
-                {
-                    "label": "VK Tiny on GitHub",
-                    "url": "https://github.com/zxc5564/vk-tiny"
-                }
-            ],
-        });
-        if let Some(url) = cover_url {
-            if url.starts_with("https://") {
-                activity["assets"] = json!({
-                    "large_image": url,
-                    "large_text": "VK Tiny",
-                });
-            }
-        }
-        if duration_sec > 0 {
-            activity["timestamps"] = json!({
-                "start": start_sec,
-                "end": start_sec.saturating_add(duration_sec as u64),
+        let details = clamp_discord_field(&combined);
+        let assets = cover_url
+            .filter(|url| url.starts_with("https://"))
+            .map(|url| ActivityAssets {
+                large_image: url,
+                large_text: "VK Tiny",
             });
-        }
-
-        let frame = json!({
-            "cmd": "SET_ACTIVITY",
-            "args": {
-                "pid": std::process::id(),
-                "activity": activity,
-            },
-            "nonce": now_nonce(),
+        let timestamps = (duration_sec > 0).then_some(ActivityTimestamps {
+            start: start_sec,
+            end: start_sec.saturating_add(duration_sec as u64),
         });
+        let frame = SetActivityFrame {
+            cmd: "SET_ACTIVITY",
+            args: SetActivityArgs {
+                pid: std::process::id(),
+                activity: Some(Activity {
+                    kind: 2, // Listening
+                    name: "VK Tiny",
+                    status_display_type: 2, // Show `details` (Artist — Title) in compact member list
+                    details: &details,
+                    state: "VK Tiny",
+                    buttons: [ActivityButton {
+                        label: "VK Tiny on GitHub",
+                        url: "https://github.com/zxc5564/vk-tiny",
+                    }],
+                    assets,
+                    timestamps,
+                }),
+            },
+            nonce: now_nonce(),
+        };
+        let body = serde_json::to_string(&frame).unwrap_or_default();
 
         let ok = if let Some(ref mut p) = self.pipe {
-            write_packet(p, OP_FRAME, &frame.to_string()).is_ok()
-                && read_packet_discard(p).is_ok()
+            write_packet(p, OP_FRAME, &body).is_ok()
+                && read_packet_discard(p, false).is_ok()
         } else {
             false
         };
         if !ok {
             self.pipe = None;
+            self.next_retry_at =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(20));
         }
     }
 }
@@ -333,9 +397,9 @@ fn rpc_worker_loop(shared: Arc<(Mutex<RpcSlot>, Condvar)>) {
                     pos_ms,
                 );
             }
-            Some(RpcCmd::Disconnect) => client.disconnect(),
+            Some(RpcCmd::Disconnect) => client.disconnect(true),
             Some(RpcCmd::Shutdown) | None => {
-                client.disconnect();
+                client.disconnect(false);
                 break;
             }
         }
@@ -386,9 +450,8 @@ extern "system" {
 }
 
 #[cfg(windows)]
-fn wait_pipe_readable(file: &File, need_bytes: usize, timeout_ms: u64) -> io::Result<()> {
+fn wait_pipe_readable(file: &File, need_bytes: usize, deadline: std::time::Instant) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let handle = file.as_raw_handle() as isize;
     loop {
         let mut avail: u32 = 0;
@@ -422,12 +485,17 @@ fn wait_pipe_readable(file: &File, need_bytes: usize, timeout_ms: u64) -> io::Re
 }
 
 #[cfg(not(windows))]
-fn wait_pipe_readable(_stream: &IpcStream, _need_bytes: usize, _timeout_ms: u64) -> io::Result<()> {
+fn wait_pipe_readable(
+    _stream: &IpcStream,
+    _need_bytes: usize,
+    _deadline: std::time::Instant,
+) -> io::Result<()> {
     Ok(())
 }
 
-fn read_packet_discard(file: &mut IpcStream) -> io::Result<()> {
-    wait_pipe_readable(file, 8, 1500)?;
+fn read_packet_discard(file: &mut IpcStream, check_handshake_error: bool) -> io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+    wait_pipe_readable(file, 8, deadline)?;
     let mut header = [0u8; 8];
     file.read_exact(&mut header)?;
     let op = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
@@ -440,11 +508,30 @@ fn read_packet_discard(file: &mut IpcStream) -> io::Result<()> {
     }
     let mut remaining = len;
     let mut scratch = [0u8; 1024];
+    let mut first_body = if check_handshake_error {
+        Vec::with_capacity(len.min(4096))
+    } else {
+        Vec::new()
+    };
     while remaining > 0 {
         let take = remaining.min(scratch.len());
-        wait_pipe_readable(file, take, 1500)?;
+        wait_pipe_readable(file, take, deadline)?;
         file.read_exact(&mut scratch[..take])?;
+        if check_handshake_error && first_body.len() < 4096 {
+            let room = 4096 - first_body.len();
+            first_body.extend_from_slice(&scratch[..take.min(room)]);
+        }
         remaining -= take;
+    }
+    if check_handshake_error {
+        if let Ok(txt) = std::str::from_utf8(&first_body) {
+            if txt.contains("\"evt\":\"ERROR\"") || txt.contains("\"evt\": \"ERROR\"") {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Discord IPC handshake rejected",
+                ));
+            }
+        }
     }
     Ok(())
 }

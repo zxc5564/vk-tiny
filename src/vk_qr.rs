@@ -4,7 +4,7 @@
 //! that works directly with `api.vk.ru/method/audio.*` and survives router reboots & IP changes!
 
 use crate::config::SessionData;
-use crate::vk_api::{build_http_agent, DESKTOP_UA};
+use crate::vk_api::DESKTOP_UA;
 use serde_json::Value;
 use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,11 +38,21 @@ pub enum QrPollState {
 }
 
 fn is_safe_vk_https_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+    if url.bytes().any(|b| b == b'\\' || b <= 0x20 || b == 0x7F) {
+        return false;
+    }
+    let Some(rest) = url
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .and_then(|_| url.get(8..))
+    else {
         return false;
     };
-    let host_port = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host_port
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
         .split(':')
         .next()
         .unwrap_or("")
@@ -110,10 +120,13 @@ fn gen_device_id() -> String {
     format!("{:016x}", y)
 }
 
-fn read_json(resp: ureq::http::Response<ureq::Body>) -> Result<Value, String> {
+fn read_json(resp: crate::http::Response) -> Result<Value, String> {
+    let status = resp.status();
+    if !(200..300).contains(&status) {
+        return Err(format!("HTTP {status}"));
+    }
     let mut body = String::new();
-    resp.into_body()
-        .into_reader()
+    resp.into_reader()
         .take(512 * 1024)
         .read_to_string(&mut body)
         .map_err(|e| format!("Read error: {e}"))?;
@@ -121,9 +134,8 @@ fn read_json(resp: ureq::http::Response<ureq::Body>) -> Result<Value, String> {
     serde_json::from_str(trimmed).map_err(|e| format!("JSON error: {e}"))
 }
 
-fn qr_agent() -> &'static ureq::Agent {
-    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
-    AGENT.get_or_init(|| build_http_agent(15, true))
+fn qr_agent() -> &'static crate::http::Agent {
+    crate::http::shared_api_agent()
 }
 
 pub fn start_qr_session() -> Result<QrChallenge, String> {
@@ -296,6 +308,8 @@ mod tests {
         assert_eq!(url.as_deref(), Some("https://id.vk.ru/not_robot?token=XYZ&foo=bar"));
         assert!(!is_safe_vk_https_url("https://evil.example/vk.ru"));
         assert!(!is_safe_vk_https_url("http://id.vk.ru/check"));
+        assert!(!is_safe_vk_https_url("https://id.vk.ru:443@evil.example/phish"));
+        assert!(!is_safe_vk_https_url("https://evil.example\\@id.vk.ru/"));
     }
 }
 
@@ -362,6 +376,9 @@ pub fn finalize_token_session(access_token: String, mut user_id: i64) -> Result<
     let val = read_json(resp)?;
     if let Some(msg) = val.pointer("/error/error_msg").and_then(|v| v.as_str()) {
         return Err(format!("Токен не имеет доступа к аудио: {msg}"));
+    }
+    if val.get("response").is_none() {
+        return Err("VK не подтвердил доступ к audio.get.".to_string());
     }
 
     Ok(SessionData {

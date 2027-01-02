@@ -40,6 +40,8 @@ pub struct SmtcController {
     last_dur_ms: u64,
     pending_cover: Option<((i64, i64), Box<[u8]>)>,
     cover_worker: Option<Arc<(Mutex<CoverWorkerState>, Condvar)>>,
+    cover_handle: Option<thread::JoinHandle<()>>,
+    updater_lock: Arc<Mutex<()>>,
 }
 
 impl SmtcController {
@@ -52,6 +54,8 @@ impl SmtcController {
             last_dur_ms: 0,
             pending_cover: None,
             cover_worker: None,
+            cover_handle: None,
+            updater_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -141,9 +145,11 @@ impl SmtcController {
                     }
                 }
                 let _ = smtc.SetPlaybackStatus(MediaPlaybackStatus::Stopped);
-                if let Ok(updater) = smtc.DisplayUpdater() {
-                    let _ = updater.ClearAll();
-                    let _ = updater.Update();
+                if let Ok(_u_guard) = self.updater_lock.lock() {
+                    if let Ok(updater) = smtc.DisplayUpdater() {
+                        let _ = updater.ClearAll();
+                        let _ = updater.Update();
+                    }
                 }
             }
             return;
@@ -162,15 +168,17 @@ impl SmtcController {
             // Push timeline BEFORE `updater.Update()` so listeners never read
             // the previous track's duration when `MediaPropertiesChanged` fires.
             self.update_timeline(pos_ms, dur_ms);
-            if let Ok(updater) = smtc.DisplayUpdater() {
-                // Clear old thumbnail & properties so previous track art never lingers.
-                let _ = updater.ClearAll();
-                let _ = updater.SetType(MediaPlaybackType::Music);
-                if let Ok(music) = updater.MusicProperties() {
-                    let _ = music.SetTitle(&HSTRING::from(t.title.as_ref()));
-                    let _ = music.SetArtist(&HSTRING::from(t.artist.as_ref()));
+            if let Ok(_u_guard) = self.updater_lock.lock() {
+                if let Ok(updater) = smtc.DisplayUpdater() {
+                    // Clear old thumbnail & properties so previous track art never lingers.
+                    let _ = updater.ClearAll();
+                    let _ = updater.SetType(MediaPlaybackType::Music);
+                    if let Ok(music) = updater.MusicProperties() {
+                        let _ = music.SetTitle(&HSTRING::from(t.title.as_ref()));
+                        let _ = music.SetArtist(&HSTRING::from(t.artist.as_ref()));
+                    }
+                    let _ = updater.Update();
                 }
-                let _ = updater.Update();
             }
             // Apply stashed cover immediately if `CoverLoaded` arrived before `UrlResolved`.
             if let Some((pk, bytes)) = self.pending_cover.take() {
@@ -255,6 +263,7 @@ impl SmtcController {
             ));
             let w_shared = shared.clone();
             let smtc_w = smtc.clone();
+            let upd_lock = self.updater_lock.clone();
             let spawned = thread::Builder::new()
                 .name("vk-smtc".into())
                 .spawn(move || {
@@ -299,14 +308,17 @@ impl SmtcController {
                             let _ = op.join();
                         }
                         let _ = writer.DetachStream();
-                        let still_active = w_shared
-                            .0
-                            .lock()
-                            .is_ok_and(|st| !st.stopped && st.active_key == item_key);
-                        if !still_active {
-                            continue;
-                        }
                         if let Ok(thumb) = RandomAccessStreamReference::CreateFromStream(&stream) {
+                            let Ok(_u_guard) = upd_lock.lock() else {
+                                continue;
+                            };
+                            let still_active = w_shared
+                                .0
+                                .lock()
+                                .is_ok_and(|st| !st.stopped && st.active_key == item_key);
+                            if !still_active {
+                                continue;
+                            }
                             if let Ok(updater) = smtc_w.DisplayUpdater() {
                                 let _ = updater.SetThumbnail(&thumb);
                                 let _ = updater.Update();
@@ -314,8 +326,9 @@ impl SmtcController {
                         }
                     }
                 });
-            if spawned.is_ok() {
+            if let Ok(handle) = spawned {
                 self.cover_worker = Some(shared);
+                self.cover_handle = Some(handle);
             }
         }
         if let Some(ref w) = self.cover_worker {
@@ -335,6 +348,10 @@ impl SmtcController {
                 w.1.notify_all();
             }
         }
+        if let Some(handle) = self.cover_handle.take() {
+            let _ = handle.join();
+        }
+        let _u_guard = self.updater_lock.lock();
         if let Some(smtc) = self.controls.take() {
             if self.token != 0 {
                 let _ = smtc.RemoveButtonPressed(self.token);
@@ -375,13 +392,13 @@ fn encode_bgra_bmp_into(bgra: &[u8], px: u32, out: &mut [u8; 54 + cover::THUMB_B
     out[30..34].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
     out[34..38].copy_from_slice(&data_len.to_le_bytes());
     out[38..54].fill(0);
-    // Flatten transparent rounded corners onto dark theme bg (#111116) so overlays without alpha look crisp.
+    // Flatten transparent rounded corners onto dark theme bg (#0D0E11) so overlays without alpha look crisp.
     for (p, dst) in bgra.chunks_exact(4).zip(out[54..].chunks_exact_mut(4)) {
         let a = p[3] as u32;
         let inv = 255 - a;
-        dst[0] = (p[0] as u32 + (0x16 * inv + 127) / 255).min(255) as u8;
-        dst[1] = (p[1] as u32 + (0x11 * inv + 127) / 255).min(255) as u8;
-        dst[2] = (p[2] as u32 + (0x11 * inv + 127) / 255).min(255) as u8;
+        dst[0] = (p[0] as u32 + (0x11 * inv + 127) / 255).min(255) as u8;
+        dst[1] = (p[1] as u32 + (0x0E * inv + 127) / 255).min(255) as u8;
+        dst[2] = (p[2] as u32 + (0x0D * inv + 127) / 255).min(255) as u8;
         dst[3] = 255;
     }
 }

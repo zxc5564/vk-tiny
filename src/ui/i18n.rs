@@ -122,7 +122,7 @@ const RU: Strings = Strings {
     menu_hide_to_tray: "В трей",
     menu_exit: "Выход",
     for_you: "ДЛЯ ВАС",
-    all_music: "Вся музыка",
+    all_music: "Моя музыка",
     title_topmost: "VK Tiny [Поверх]",
     audio_dev_err: "Ошибка аудиоустройства",
     added_to_queue: "+ В очередь",
@@ -151,8 +151,14 @@ const RU: Strings = Strings {
     cookie_dlg_ok: "Войти",
     cookie_dlg_cancel: "Отмена",
     lb_dlg_title: "Подключение ListenBrainz",
+    #[cfg(windows)]
     lb_dlg_help_new: "1. Откройте настройки ListenBrainz (кнопка ниже).\n2. Скопируйте User token.\n3. Вставьте токен ниже и нажмите «Сохранить».\n\nТокен хранится локально в зашифрованном виде (Windows DPAPI).",
+    #[cfg(not(windows))]
+    lb_dlg_help_new: "1. Откройте настройки ListenBrainz (кнопка ниже).\n2. Скопируйте User token.\n3. Вставьте токен ниже и нажмите «Сохранить».\n\nТокен хранится локально в ~/.config/vktiny/listenbrainz.dat (права 0600, без шифрования ОС).",
+    #[cfg(windows)]
     lb_dlg_help_edit: "Токен уже сохранён в зашифрованном виде.\nВставьте новый токен для замены или нажмите «Удалить», чтобы отключить ListenBrainz.",
+    #[cfg(not(windows))]
+    lb_dlg_help_edit: "Токен уже сохранён локально (~/.config/vktiny/listenbrainz.dat, права 0600).\nВставьте новый токен для замены или нажмите «Удалить», чтобы отключить ListenBrainz.",
     lb_dlg_open: "Открыть настройки",
     lb_dlg_ok: "Сохранить",
     lb_dlg_remove: "Удалить",
@@ -202,7 +208,7 @@ const EN: Strings = Strings {
     menu_hide_to_tray: "Minimize to tray",
     menu_exit: "Exit",
     for_you: "FOR YOU",
-    all_music: "All music",
+    all_music: "My Music",
     title_topmost: "VK Tiny [On top]",
     audio_dev_err: "Audio device error",
     added_to_queue: "+ Queued",
@@ -231,8 +237,14 @@ const EN: Strings = Strings {
     cookie_dlg_ok: "Sign in",
     cookie_dlg_cancel: "Cancel",
     lb_dlg_title: "Connect ListenBrainz",
+    #[cfg(windows)]
     lb_dlg_help_new: "1. Open your ListenBrainz settings (button below).\n2. Copy your User token.\n3. Paste it below and click \"Save\".\n\nThe token is stored locally encrypted with Windows DPAPI.",
+    #[cfg(not(windows))]
+    lb_dlg_help_new: "1. Open your ListenBrainz settings (button below).\n2. Copy your User token.\n3. Paste it below and click \"Save\".\n\nThe token is stored locally in ~/.config/vktiny/listenbrainz.dat (mode 0600, plaintext).",
+    #[cfg(windows)]
     lb_dlg_help_edit: "A token is already saved (encrypted).\nPaste a new token to replace it, or click \"Remove\" to disconnect ListenBrainz.",
+    #[cfg(not(windows))]
+    lb_dlg_help_edit: "A token is already saved locally (~/.config/vktiny/listenbrainz.dat, mode 0600).\nPaste a new token to replace it, or click \"Remove\" to disconnect ListenBrainz.",
     lb_dlg_open: "Open settings",
     lb_dlg_ok: "Save",
     lb_dlg_remove: "Remove",

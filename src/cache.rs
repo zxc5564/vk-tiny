@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const PLAYLISTS_MAGIC: &[u8; 4] = b"VKP2";
+const PLAYLISTS_MAGIC: &[u8; 4] = b"VKP3";
+const PLAYLISTS_MAGIC_V2: &[u8; 4] = b"VKP2";
 const TRACKS_MAGIC: &[u8; 4] = b"VKT2";
 const QUEUE_MAGIC: &[u8; 4] = b"VKQ1";
 const COVERS_IDX_MAGIC: &[u8; 4] = b"VKC1";
@@ -47,6 +48,68 @@ fn tracks_path(owner_id: i64, playlist_id: i64) -> PathBuf {
 fn covers_dir_path() -> &'static PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| cache_dir_path().join("covers"))
+}
+
+fn pl_covers_dir_path() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| cache_dir_path().join("pl_covers"))
+}
+
+#[inline]
+fn playlist_cover_path(owner_id: i64, playlist_id: i64) -> PathBuf {
+    pl_covers_dir_path().join(format!("{owner_id}_{playlist_id}.raw"))
+}
+
+/// Persists a `48x48` playlist cover independently of `covers.idx` so track-cover GC never deletes it.
+pub fn save_playlist_cover(owner_id: i64, playlist_id: i64, bgra: &[u8]) {
+    if bgra.len() != crate::cover::THUMB_BYTES {
+        return;
+    }
+    let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
+    let Ok(_disk_rd) = cover_disk_lock().read() else {
+        return;
+    };
+    if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
+        return;
+    }
+    let path = playlist_cover_path(owner_id, playlist_id);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = atomic_write(&path, bgra);
+}
+
+/// Loads a cached `48x48` playlist cover from disk (returns `None` on missing/corrupt files).
+pub fn load_playlist_cover(owner_id: i64, playlist_id: i64) -> Option<Box<[u8]>> {
+    let want = crate::cover::THUMB_BYTES;
+    let data = fs::read(playlist_cover_path(owner_id, playlist_id)).ok()?;
+    (data.len() == want).then(|| data.into_boxed_slice())
+}
+
+/// Removes cached playlist covers that no longer exist in the user's playlist list.
+pub fn prune_playlist_covers(playlists: &[Playlist]) {
+    let Ok(rd) = fs::read_dir(pl_covers_dir_path()) else {
+        return;
+    };
+    let live: HashSet<(i64, i64)> = playlists
+        .iter()
+        .filter(|p| p.cover_url.as_deref().is_some_and(|u| !u.is_empty()))
+        .map(|p| (p.owner_id, p.id))
+        .collect();
+    for entry in rd.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        if let Some(key) = parse_legacy_filename(s) {
+            if !live.contains(&key) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 fn covers_index_path() -> PathBuf {
@@ -213,6 +276,11 @@ fn load_cover_index_from_disk() -> HashMap<(i64, i64), u64> {
     map
 }
 
+fn flush_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn cover_index() -> &'static Mutex<CoverIndex> {
     static IDX: OnceLock<Mutex<CoverIndex>> = OnceLock::new();
     IDX.get_or_init(|| {
@@ -227,8 +295,6 @@ fn read_exact_thumb(path: &Path) -> Option<Box<[u8]>> {
     let want = crate::cover::THUMB_BYTES;
     let len = file.metadata().ok()?.len();
     if len != want as u64 {
-        drop(file);
-        let _ = fs::remove_file(path);
         return None;
     }
     let mut data = Vec::with_capacity(want);
@@ -239,22 +305,26 @@ fn read_exact_thumb(path: &Path) -> Option<Box<[u8]>> {
     Some(data.into_boxed_slice())
 }
 
-fn write_hash_file_if_missing(hash: u64, bgra: &[u8]) {
+fn write_hash_file_if_missing(hash: u64, bgra: &[u8]) -> bool {
     let want = crate::cover::THUMB_BYTES;
     if bgra.len() != want {
-        return;
+        return false;
     }
     let path = cover_hash_path(hash);
     if fs::metadata(&path).is_ok_and(|m| m.len() == want as u64) {
-        return;
+        return true;
     }
-    let _ = atomic_write(&path, bgra);
+    atomic_write(&path, bgra).is_ok()
 }
 
 /// Persists `covers.idx` atomically if modified since the last flush.
-/// Never holds `cover_index()` lock across blocking disk I/O so `WM_PAINT` is never stalled!
+/// Serialized by `flush_lock()` so concurrent flushers can never overwrite newer snapshots
+/// while still never holding `cover_index()` lock across blocking disk I/O!
 pub fn flush_cover_index() {
     let Ok(_disk_rd) = cover_disk_lock().read() else {
+        return;
+    };
+    let Ok(_flush) = flush_lock().lock() else {
         return;
     };
     let (buf, snap_gen, epoch) = {
@@ -331,8 +401,9 @@ pub fn load_cover_thumb_by_hash(hash: u64) -> Option<Box<[u8]>> {
 
 /// Removes a stale `(owner_id, track_id) -> hash` mapping if the underlying file disappeared.
 pub fn prune_stale_cover_key(owner_id: i64, track_id: i64, hash: u64) {
+    let cur_epoch = CACHE_EPOCH.load(Ordering::SeqCst);
     if let Ok(mut idx) = cover_index().lock() {
-        if idx.map.get(&(owner_id, track_id)).copied() == Some(hash) {
+        if idx.epoch == cur_epoch && idx.map.get(&(owner_id, track_id)).copied() == Some(hash) {
             let _ = idx.remove_mapping((owner_id, track_id));
         }
     }
@@ -371,7 +442,9 @@ pub fn save_cover_thumb(owner_id: i64, track_id: i64, bgra: &[u8]) {
         if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
             return;
         }
-        write_hash_file_if_missing(hash, bgra);
+        if !write_hash_file_if_missing(hash, bgra) {
+            return;
+        }
         let Ok(mut idx) = cover_index().lock() else {
             return;
         };
@@ -471,11 +544,17 @@ fn collect_live_track_keys() -> HashSet<(i64, i64)> {
         return live;
     };
     for entry in rd.flatten() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         let name = entry.file_name();
         let Some(s) = name.to_str() else {
             continue;
         };
         if !s.starts_with("pl_") || !s.ends_with(".bin") {
+            continue;
+        }
+        if entry.metadata().is_ok_and(|m| m.len() > 64 * 1024 * 1024) {
             continue;
         }
         let Ok(data) = fs::read(entry.path()) else {
@@ -528,9 +607,8 @@ fn collect_live_track_keys() -> HashSet<(i64, i64)> {
 
 fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
     let want = crate::cover::THUMB_BYTES as u64;
-    let live_keys = collect_live_track_keys();
 
-    // Exclusive disk guard prevents concurrent `save_cover_thumb`/`alias_cover_thumb`/`clear_all`
+    // Exclusive disk guard prevents concurrent `save_cover_thumb`/`save_tracks`/`clear_all`
     // from racing with directory enumeration, reconciliation, and orphan removal.
     let Ok(_disk_wr) = cover_disk_lock().write() else {
         return;
@@ -549,6 +627,9 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
             if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
                 return;
             }
+            if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                continue;
+            }
             let p = entry.path();
             let fname_os = entry.file_name();
             let Some(fname) = fname_os.to_str() else {
@@ -556,8 +637,7 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
             };
             match p.extension().and_then(|e| e.to_str()) {
                 Some("tmp") => {
-                    let is_stale = entry
-                        .metadata()
+                    let is_stale = fs::symlink_metadata(&p)
                         .and_then(|m| m.modified())
                         .ok()
                         .and_then(|t| t.elapsed().ok())
@@ -567,7 +647,7 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
                     }
                 }
                 Some("raw") => {
-                    let Ok(meta) = entry.metadata() else {
+                    let Ok(meta) = fs::symlink_metadata(&p) else {
                         continue;
                     };
                     if meta.len() != want {
@@ -589,6 +669,13 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
         }
     }
 
+    // Short-circuit scanning all `pl_*.bin` when there are no cover files or index on disk.
+    let live_keys = if disk_hashes.is_empty() && legacy_files.is_empty() && !covers_index_path().exists() {
+        HashSet::new()
+    } else {
+        collect_live_track_keys()
+    };
+
     // Only set `MIGRATING` when legacy files actually exist (avoids UI-thread legacy probes on normal boots!).
     if !legacy_files.is_empty() {
         MIGRATING.store(true, Ordering::Release);
@@ -603,7 +690,9 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
             }
             if let Some(bgra) = read_exact_thumb(&p) {
                 let hash = crate::cover::fnv1a64(&bgra);
-                write_hash_file_if_missing(hash, &bgra);
+                if !write_hash_file_if_missing(hash, &bgra) {
+                    continue;
+                }
                 if disk_hash_set.insert(hash) {
                     disk_hashes.push((hash, SystemTime::now(), cover_hash_path(hash)));
                 }
@@ -650,38 +739,49 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
         idx.refs.keys().copied().collect()
     };
 
-    // Remove unreferenced `h_*.raw` files (skip files modified < 5 min ago to avoid racing active downloads).
-    let mut kept: Vec<(u64, SystemTime, PathBuf)> = Vec::with_capacity(disk_hashes.len());
+    // Separate live covers from recent unreferenced orphans so eviction always drops orphans first.
+    let mut kept_live: Vec<(u64, SystemTime, PathBuf)> = Vec::with_capacity(disk_hashes.len());
+    let mut kept_orphans: Vec<(u64, SystemTime, PathBuf)> = Vec::new();
     for (hash, mtime, path) in disk_hashes {
         if live_hashes.contains(&hash) {
-            kept.push((hash, mtime, path));
+            kept_live.push((hash, mtime, path));
         } else {
-            let is_recent = mtime.elapsed().ok().is_some_and(|age| age < ORPHAN_GRACE);
+            // Treat clock-skew errors (`Err`) as recent so brand-new files are not deleted.
+            let is_recent = mtime.elapsed().map_or(true, |age| age < ORPHAN_GRACE);
             if is_recent {
-                kept.push((hash, mtime, path));
+                kept_orphans.push((hash, mtime, path));
             } else {
                 let _ = fs::remove_file(path);
             }
         }
     }
 
-    // Enforce hard cap on unique covers on disk.
-    if kept.len() > MAX_DISK_COVERS {
-        kept.sort_unstable_by_key(|(_, ts, _)| *ts);
-        let drop_n = kept.len() - MAX_DISK_COVERS;
-        let mut dropped: HashSet<u64> = HashSet::with_capacity(drop_n);
-        for (h, _, p) in kept.into_iter().take(drop_n) {
+    // Enforce hard cap on unique covers on disk (evict unreferenced orphans before live covers).
+    let total_kept = kept_live.len() + kept_orphans.len();
+    if total_kept > MAX_DISK_COVERS {
+        let mut drop_n = total_kept - MAX_DISK_COVERS;
+        kept_orphans.sort_unstable_by_key(|(_, ts, _)| *ts);
+        let orphan_drop = drop_n.min(kept_orphans.len());
+        for (_, _, p) in kept_orphans.into_iter().take(orphan_drop) {
             let _ = fs::remove_file(p);
-            dropped.insert(h);
         }
-        if let Ok(mut idx) = cover_index().lock() {
-            if idx.epoch == epoch {
-                let before = idx.map.len();
-                idx.map.retain(|_, h| !dropped.contains(h));
-                if idx.map.len() != before {
-                    idx.dirty = true;
-                    idx.dirty_gen = idx.dirty_gen.wrapping_add(1);
-                    idx.rebuild_refs();
+        drop_n -= orphan_drop;
+        if drop_n > 0 {
+            kept_live.sort_unstable_by_key(|(_, ts, _)| *ts);
+            let mut dropped: HashSet<u64> = HashSet::with_capacity(drop_n);
+            for (h, _, p) in kept_live.into_iter().take(drop_n) {
+                let _ = fs::remove_file(p);
+                dropped.insert(h);
+            }
+            if let Ok(mut idx) = cover_index().lock() {
+                if idx.epoch == epoch {
+                    let before = idx.map.len();
+                    idx.map.retain(|_, h| !dropped.contains(h));
+                    if idx.map.len() != before {
+                        idx.dirty = true;
+                        idx.dirty_gen = idx.dirty_gen.wrapping_add(1);
+                        idx.rebuild_refs();
+                    }
                 }
             }
         }
@@ -733,6 +833,7 @@ pub fn prune_unused_covers() {
 }
 
 pub fn save_queue(saved: &SavedQueue) {
+    let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
     let mut buf = Vec::with_capacity(28 + saved.entries.len() * 17);
     buf.extend_from_slice(QUEUE_MAGIC);
     buf.extend_from_slice(&saved.playlist_owner_id.to_le_bytes());
@@ -745,7 +846,12 @@ pub fn save_queue(saved: &SavedQueue) {
         buf.extend_from_slice(&tid.to_le_bytes());
         buf.push(u8::from(manual));
     }
-    let _ = atomic_write(&queue_path(), &buf);
+    let Ok(_disk_rd) = cover_disk_lock().read() else {
+        return;
+    };
+    if CACHE_EPOCH.load(Ordering::SeqCst) == epoch {
+        let _ = atomic_write(&queue_path(), &buf);
+    }
 }
 
 pub fn load_queue() -> Option<SavedQueue> {
@@ -782,11 +888,22 @@ pub fn load_queue() -> Option<SavedQueue> {
 
 pub fn clear_all() {
     let new_epoch = CACHE_EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
+    let Ok(_maint) = maint_lock().lock() else {
+        return;
+    };
     let _disk_wr = cover_disk_lock().write();
     if let Ok(mut idx) = cover_index().lock() {
         idx.reset(new_epoch);
     }
-    let _ = fs::remove_dir_all(cache_dir_path());
+    let dir = cache_dir_path();
+    for attempt in 0..3 {
+        match fs::remove_dir_all(dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) if attempt < 2 => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {}
+        }
+    }
 }
 
 #[inline]
@@ -841,6 +958,7 @@ fn read_opt_str(data: &[u8], pos: &mut usize) -> Option<Option<Box<str>>> {
 }
 
 pub fn save_playlists(playlists: &[Playlist]) {
+    let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
     let mut buf = Vec::with_capacity(8 + playlists.len() * 48);
     buf.extend_from_slice(PLAYLISTS_MAGIC);
     buf.extend_from_slice(&(playlists.len() as u32).to_le_bytes());
@@ -850,13 +968,20 @@ pub fn save_playlists(playlists: &[Playlist]) {
         buf.push(u8::from(pl.is_mix));
         put_str(&mut buf, &pl.access_hash);
         put_str(&mut buf, &pl.title);
+        put_opt_str(&mut buf, pl.cover_url.as_deref());
     }
-    let _ = atomic_write(&playlists_path(), &buf);
+    let Ok(_disk_rd) = cover_disk_lock().read() else {
+        return;
+    };
+    if CACHE_EPOCH.load(Ordering::SeqCst) == epoch {
+        let _ = atomic_write(&playlists_path(), &buf);
+    }
 }
 
 pub fn load_playlists() -> Option<Vec<Playlist>> {
     let data = fs::read(playlists_path()).ok()?;
-    if data.len() < 8 || &data[0..4] != PLAYLISTS_MAGIC {
+    let v3 = data.len() >= 8 && &data[0..4] == PLAYLISTS_MAGIC;
+    if !v3 && (data.len() < 8 || &data[0..4] != PLAYLISTS_MAGIC_V2) {
         return None;
     }
     let mut pos = 4;
@@ -873,18 +998,25 @@ pub fn load_playlists() -> Option<Vec<Playlist>> {
         pos += 1;
         let access_hash = read_str(&data, &mut pos)?;
         let title = read_str(&data, &mut pos)?;
+        let cover_url = if v3 {
+            read_opt_str(&data, &mut pos)?
+        } else {
+            None
+        };
         out.push(Playlist {
             id,
             owner_id,
             access_hash,
             title,
             is_mix,
+            cover_url,
         });
     }
     Some(out)
 }
 
 pub fn save_tracks(owner_id: i64, playlist_id: i64, tracks: &[Track]) {
+    let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
     let mut buf = Vec::with_capacity(8 + tracks.len() * 192);
     buf.extend_from_slice(TRACKS_MAGIC);
     buf.extend_from_slice(&(tracks.len() as u32).to_le_bytes());
@@ -898,7 +1030,12 @@ pub fn save_tracks(owner_id: i64, playlist_id: i64, tracks: &[Track]) {
         put_opt_str(&mut buf, t.add_hash.as_deref());
         put_opt_str(&mut buf, t.cover_url.as_deref());
     }
-    let _ = atomic_write(&tracks_path(owner_id, playlist_id), &buf);
+    let Ok(_disk_rd) = cover_disk_lock().read() else {
+        return;
+    };
+    if CACHE_EPOCH.load(Ordering::SeqCst) == epoch {
+        let _ = atomic_write(&tracks_path(owner_id, playlist_id), &buf);
+    }
 }
 
 pub fn load_tracks(owner_id: i64, playlist_id: i64) -> Option<Vec<Track>> {
