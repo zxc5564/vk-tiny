@@ -545,12 +545,20 @@ impl LinuxApp {
         let cache_epoch = self.cache_epoch.clone();
         let start_epoch = cache_epoch.load(Ordering::SeqCst);
         thread::spawn(move || {
-            let bgra = cache::load_cover_thumb(key.0, key.1).or_else(|| {
-                let dec = cover::fetch_and_decode_thumb(&url_owned, &ua)?;
+            let encoded = cache::load_cover_encoded(key.0, key.1).or_else(|| {
+                let raw = cover::fetch_cover_bytes_raw(&url_owned, &ua)?;
                 if cache_epoch.load(Ordering::SeqCst) == start_epoch {
-                    cache::save_cover_thumb(key.0, key.1, &dec);
+                    cache::save_cover_encoded(key.0, key.1, &raw);
                 }
-                Some(dec)
+                Some(raw)
+            });
+            let px = if for_player {
+                cover::PLAYER_PX
+            } else {
+                cover::LIST_PX
+            };
+            let bgra = encoded.and_then(|raw| {
+                cover::decode_cover_to_bgra(&raw, px, cover::corner_radius_for_px(px))
             });
             push_msg(
                 &q,
@@ -1464,7 +1472,12 @@ impl LinuxApp {
                     return;
                 }
                 if let Some(bytes) = bgra {
-                    if let Some(tex) = make_texture_from_bgra(bytes, cover::THUMB_PX as i32) {
+                    let px = if for_player {
+                        cover::PLAYER_PX as i32
+                    } else {
+                        cover::LIST_PX as i32
+                    };
+                    if let Some(tex) = make_texture_from_bgra(bytes, px) {
                         if for_player && self.active_track().is_some_and(|t| (t.owner_id, t.id) == key)
                         {
                             self.w.player_cover.set_paintable(Some(&tex));
@@ -3120,10 +3133,11 @@ fn build_ui(app: &Application) {
             let (all_ram, ram_lbl) = {
                 let b = st.borrow();
                 let on = b.cfg.all_covers_in_ram && b.cfg.two_line_lists && b.cfg.show_list_covers;
+                let list_bytes = (cover::LIST_PX * cover::LIST_PX * 4) as f64;
                 let mb = if on {
-                    (b.cover_cache.len() as f64 * cover::THUMB_BYTES as f64) / (1024.0 * 1024.0)
+                    (b.cover_cache.len() as f64 * list_bytes) / (1024.0 * 1024.0)
                 } else {
-                    (b.all_tracks.len() as f64 * cover::THUMB_BYTES as f64) / (1024.0 * 1024.0)
+                    (b.all_tracks.len() as f64 * list_bytes) / (1024.0 * 1024.0)
                 };
                 let lbl = if b.cfg.english {
                     if on {

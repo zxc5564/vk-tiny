@@ -14,9 +14,16 @@
 
 ## Скриншоты
 
-### Современный вид (двухстрочный с обложками)
-
 ![Полный режим с обложками](screenshots/full.png)
+
+<details>
+<summary><b>Другие скриншоты</b> (эквалайзер, компактные режимы и классический вид)</summary>
+
+### Эквалайзер и DSP
+
+![Эквалайзер VK Tiny](screenshots/eq.png)
+
+### Компактные и мини-режимы
 
 | Компактный с очередью | Мини с очередью | Ультра-мини |
 | :---: | :---: | :---: |
@@ -30,6 +37,8 @@
 | :---: |
 | ![Классический компактный режим с очередью](screenshots/classic_queue.png) |
 
+</details>
+
 ## Возможности
 
 ### Управление мышью и ПКМ
@@ -40,7 +49,7 @@
 
 ### Интерфейс и адаптивность
 - **4 режима окна без тумблеров** — тянете край: полный 3-панельный → компактный с очередью → мини с очередью → ультра-мини карточка с обложкой.
-- **Два стиля списков** — современный двухстрочный с округлыми обложками **40×40** (как в VK) и кэшируемыми обложками плейлистов (или векторными SDF-иконками) либо классический однострочный.
+- **Два стиля списков** — современный двухстрочный с чёткими `1:1` округлыми обложками **36×36** (сжатый `.img`-кэш, подшарпивание без мыла на любом DPI) и кэшируемыми обложками плейлистов (`22×22` или векторные SDF-иконки), либо классический однострочный.
 - **Удобный сайдбар** — крупная кнопка **«Моя музыка»** сверху, двойной клик по плейлисту сразу запускает воспроизведение.
 - **Чёткая векторная графика** — аналитический SDF-антиалиасинг кнопок, иконок и ползунков без мыла на любом DPI.
 - **Трёхрежимный повтор** — Выкл / Вся очередь / Один трек (подсветка с `1` и без `1`), плюс кнопка `+`/удалить прямо рядом с громкостью.
@@ -119,7 +128,7 @@ cargo build --release
 
 - **~10 MB RAM** on Windows even with 3,200+ tracks loaded (**50× lighter** than a browser tab), **~1.2 MB executable**, practically invisible CPU usage in the background of games and apps.
 - **Built-in 10-band EQ & DSP (Windows):** `f64` biquads with live FR curve, preamp, optional auto-headroom, multi-stage bass boost, treble shelf, **AutoEQ** import (`ParametricEQ`/`GraphicEQ`), **BS2B crossfeed**, compressor (`Speech`/`Night`/`Loud`), transparent post-volume limiter, per-device & custom named profiles, and custom saved presets.
-- **Crisp SDF vector UI & 40×40 covers (Windows):** anti-aliased vector icons and sliders at any DPI, **40×40** list covers, persistently cached playlist covers with SDF fallback icons, prominent **My Music** button, double-click playlist to play, 3-state Repeat (**Off / Queue / One**), and `+`/delete right next to the volume slider.
+- **Crisp SDF vector UI & 1:1 covers (Windows):** anti-aliased vector icons and sliders at any DPI, single-pass decoded **36×36** list covers (compressed `.img` cache, adaptive unsharp, zero double-resize blur), persistently cached **22×22** playlist covers with SDF fallback icons, prominent **My Music** button, double-click playlist to play, 3-state Repeat (**Off / Queue / One**), `+`/delete right next to the volume slider, single-instance guard, and flicker-free tray restore.
 - **Native Linux (GTK4, Wayland + X11):** full port with **MPRIS2** (GNOME/KDE/Waybar media widgets, `playerctl`, media keys), virtualized lists, rounded covers, QR login, dual search, queue drag-and-drop, MP3/AAC export, ListenBrainz, and Discord Rich Presence over Unix sockets. *(Note: the Linux build has not been updated with the new EQ and latest Windows UI changes yet.)*
 - **Right-click & mouse power:** right-click a track to play next, right-click a queue item to remove, drag-and-drop queue reordering, right-click headers to toggle `#` / `Time`, right-click the player for MP3/AAC export, shuffle all, always-on-top, mini mode, and hide-to-tray, plus `+` / delete right in the bar to manage My Music.
 - **4 window modes, zero toggles:** drag to morph between full 3-panel, compact queue, mini queue, and ultra-mini cover card; switch between modern two-line view with rounded covers (plus *All covers in RAM* showing exact MB) and classic one-line view with all 3 column dividers resizable.

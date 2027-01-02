@@ -623,7 +623,6 @@ pub unsafe fn paint_rounded_playlist_row(
             iy,
             icon_px,
             false,
-            false,
             g.br_btn,
             g.pen_btn_border,
             th.font_normal,
@@ -2034,7 +2033,14 @@ pub unsafe extern "system" fn cover_wnd_proc(
                 if !mem.is_invalid() {
                     let hbmp = HBITMAP(theme.cover_bmp as *mut _);
                     let old = SelectObject(mem, hbmp.into());
-                    super::thumbs::alpha_blend_48(hdc, mem, 0, 0);
+                    let dst_w = rc.right - rc.left;
+                    let dst_h = rc.bottom - rc.top;
+                    let src_px = if theme.cover_bmp_px > 0 {
+                        theme.cover_bmp_px as i32
+                    } else {
+                        dst_w
+                    };
+                    super::thumbs::alpha_blend_cover(hdc, mem, dst_w, dst_h, src_px);
                     SelectObject(mem, old);
                 }
             } else {

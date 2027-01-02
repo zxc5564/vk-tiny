@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -17,7 +17,7 @@ const PLAYLISTS_MAGIC: &[u8; 4] = b"VKP3";
 const PLAYLISTS_MAGIC_V2: &[u8; 4] = b"VKP2";
 const TRACKS_MAGIC: &[u8; 4] = b"VKT2";
 const QUEUE_MAGIC: &[u8; 4] = b"VKQ1";
-const COVERS_IDX_MAGIC: &[u8; 4] = b"VKC1";
+const COVERS_IDX_MAGIC: &[u8; 4] = b"VKC2";
 const ORPHAN_GRACE: Duration = Duration::from_secs(300); // 5 min grace for active downloads
 
 pub struct SavedQueue {
@@ -57,12 +57,12 @@ fn pl_covers_dir_path() -> &'static PathBuf {
 
 #[inline]
 fn playlist_cover_path(owner_id: i64, playlist_id: i64) -> PathBuf {
-    pl_covers_dir_path().join(format!("{owner_id}_{playlist_id}.raw"))
+    pl_covers_dir_path().join(format!("{owner_id}_{playlist_id}.img"))
 }
 
-/// Persists a `48x48` playlist cover independently of `covers.idx` so track-cover GC never deletes it.
-pub fn save_playlist_cover(owner_id: i64, playlist_id: i64, bgra: &[u8]) {
-    if bgra.len() != crate::cover::THUMB_BYTES {
+/// Persists compressed playlist cover bytes independently of `covers.idx` so track-cover GC never deletes it.
+pub fn save_playlist_cover_encoded(owner_id: i64, playlist_id: i64, encoded: &[u8]) {
+    if !crate::cover::looks_like_image(encoded) {
         return;
     }
     let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
@@ -76,17 +76,15 @@ pub fn save_playlist_cover(owner_id: i64, playlist_id: i64, bgra: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = atomic_write(&path, bgra);
+    let _ = atomic_write(&path, encoded);
 }
 
-/// Loads a cached `48x48` playlist cover from disk (returns `None` on missing/corrupt files).
-pub fn load_playlist_cover(owner_id: i64, playlist_id: i64) -> Option<Box<[u8]>> {
-    let want = crate::cover::THUMB_BYTES;
-    let data = fs::read(playlist_cover_path(owner_id, playlist_id)).ok()?;
-    (data.len() == want).then(|| data.into_boxed_slice())
+/// Loads cached compressed playlist cover bytes from disk (returns `None` on missing/corrupt files).
+pub fn load_playlist_cover_encoded(owner_id: i64, playlist_id: i64) -> Option<Box<[u8]>> {
+    read_encoded_image(&playlist_cover_path(owner_id, playlist_id))
 }
 
-/// Removes cached playlist covers that no longer exist in the user's playlist list.
+/// Removes obsolete `.raw` files and cached playlist covers no longer in the user's playlist list.
 pub fn prune_playlist_covers(playlists: &[Playlist]) {
     let Ok(rd) = fs::read_dir(pl_covers_dir_path()) else {
         return;
@@ -104,7 +102,11 @@ pub fn prune_playlist_covers(playlists: &[Playlist]) {
         let Some(s) = name.to_str() else {
             continue;
         };
-        if let Some(key) = parse_legacy_filename(s) {
+        if s.ends_with(".raw") {
+            let _ = fs::remove_file(entry.path());
+            continue;
+        }
+        if let Some(key) = parse_playlist_filename(s) {
             if !live.contains(&key) {
                 let _ = fs::remove_file(entry.path());
             }
@@ -117,25 +119,20 @@ fn covers_index_path() -> PathBuf {
 }
 
 #[inline]
-fn legacy_cover_thumb_path(owner_id: i64, track_id: i64) -> PathBuf {
-    covers_dir_path().join(format!("{owner_id}_{track_id}.raw"))
-}
-
-#[inline]
 fn cover_hash_path(hash: u64) -> PathBuf {
-    covers_dir_path().join(format!("h_{hash:016x}.raw"))
+    covers_dir_path().join(format!("h_{hash:016x}.img"))
 }
 
 fn parse_hash_filename(name: &str) -> Option<u64> {
-    let hex = name.strip_prefix("h_")?.strip_suffix(".raw")?;
+    let hex = name.strip_prefix("h_")?.strip_suffix(".img")?;
     if hex.len() != 16 {
         return None;
     }
     u64::from_str_radix(hex, 16).ok()
 }
 
-fn parse_legacy_filename(name: &str) -> Option<(i64, i64)> {
-    let stem = name.strip_suffix(".raw")?;
+fn parse_playlist_filename(name: &str) -> Option<(i64, i64)> {
+    let stem = name.strip_suffix(".img")?;
     if stem.starts_with("h_") {
         return None;
     }
@@ -143,7 +140,7 @@ fn parse_legacy_filename(name: &str) -> Option<(i64, i64)> {
     Some((oid_s.parse::<i64>().ok()?, tid_s.parse::<i64>().ok()?))
 }
 
-const MAX_DISK_COVERS: usize = 5_000; // 5,000 UNIQUE covers (~45 MB max on disk)
+const MAX_DISK_COVERS: usize = 5_000; // 5,000 UNIQUE compressed covers (~25 MB max on disk)
 
 struct CoverIndex {
     /// `(owner_id, track_id) -> content_hash (FNV-1a 64-bit)`
@@ -221,7 +218,6 @@ impl CoverIndex {
 }
 
 static CACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
-static MIGRATING: AtomicBool = AtomicBool::new(false);
 
 fn maint_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -290,31 +286,28 @@ fn cover_index() -> &'static Mutex<CoverIndex> {
     })
 }
 
-fn read_exact_thumb(path: &Path) -> Option<Box<[u8]>> {
+fn read_encoded_image(path: &Path) -> Option<Box<[u8]>> {
     let file = File::open(path).ok()?;
-    let want = crate::cover::THUMB_BYTES;
     let len = file.metadata().ok()?.len();
-    if len != want as u64 {
+    if len < crate::cover::MIN_ENCODED_BYTES as u64 || len > crate::cover::MAX_ENCODED_BYTES as u64 {
         return None;
     }
-    let mut data = Vec::with_capacity(want);
-    file.take((want + 1) as u64).read_to_end(&mut data).ok()?;
-    if data.len() != want {
-        return None;
-    }
-    Some(data.into_boxed_slice())
+    let mut data = Vec::with_capacity(len as usize);
+    file.take((crate::cover::MAX_ENCODED_BYTES + 1) as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    crate::cover::looks_like_image(&data).then(|| data.into_boxed_slice())
 }
 
-fn write_hash_file_if_missing(hash: u64, bgra: &[u8]) -> bool {
-    let want = crate::cover::THUMB_BYTES;
-    if bgra.len() != want {
+fn write_hash_file_if_missing(hash: u64, encoded: &[u8]) -> bool {
+    if !crate::cover::looks_like_image(encoded) {
         return false;
     }
     let path = cover_hash_path(hash);
-    if fs::metadata(&path).is_ok_and(|m| m.len() == want as u64) {
+    if fs::metadata(&path).is_ok_and(|m| m.len() == encoded.len() as u64) {
         return true;
     }
-    atomic_write(&path, bgra).is_ok()
+    atomic_write(&path, encoded).is_ok()
 }
 
 /// Persists `covers.idx` atomically if modified since the last flush.
@@ -394,9 +387,9 @@ pub fn has_uncached_tracks(tracks: &[Track]) -> bool {
     })
 }
 
-/// Reads a `48x48` thumbnail directly by its content hash (skips extra index lookup).
-pub fn load_cover_thumb_by_hash(hash: u64) -> Option<Box<[u8]>> {
-    read_exact_thumb(&cover_hash_path(hash))
+/// Reads compressed cover bytes directly by content hash (skips extra index lookup).
+pub fn load_cover_encoded_by_hash(hash: u64) -> Option<Box<[u8]>> {
+    read_encoded_image(&cover_hash_path(hash))
 }
 
 /// Removes a stale `(owner_id, track_id) -> hash` mapping if the underlying file disappeared.
@@ -409,32 +402,22 @@ pub fn prune_stale_cover_key(owner_id: i64, track_id: i64, hash: u64) {
     }
 }
 
-/// Brief check whether one-time legacy migration is currently in progress.
-pub fn is_cover_migrating() -> bool {
-    MIGRATING.load(Ordering::Acquire)
-}
-
-pub fn load_cover_thumb(owner_id: i64, track_id: i64) -> Option<Box<[u8]>> {
+pub fn load_cover_encoded(owner_id: i64, track_id: i64) -> Option<Box<[u8]>> {
     if let Some(hash) = cover_thumb_hash(owner_id, track_id) {
-        if let Some(data) = load_cover_thumb_by_hash(hash) {
+        if let Some(data) = load_cover_encoded_by_hash(hash) {
             return Some(data);
         }
         prune_stale_cover_key(owner_id, track_id, hash);
-        return None;
-    }
-    // Brief fallback while the one-time legacy migration runs at first startup.
-    if MIGRATING.load(Ordering::Acquire) {
-        return read_exact_thumb(&legacy_cover_thumb_path(owner_id, track_id));
     }
     None
 }
 
-pub fn save_cover_thumb(owner_id: i64, track_id: i64, bgra: &[u8]) {
-    if bgra.len() != crate::cover::THUMB_BYTES {
+pub fn save_cover_encoded(owner_id: i64, track_id: i64, encoded: &[u8]) {
+    if !crate::cover::looks_like_image(encoded) {
         return;
     }
     let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
-    let hash = crate::cover::fnv1a64(bgra);
+    let hash = crate::cover::fnv1a64(encoded);
     let orphan_hash = {
         let Ok(_disk_rd) = cover_disk_lock().read() else {
             return;
@@ -442,7 +425,7 @@ pub fn save_cover_thumb(owner_id: i64, track_id: i64, bgra: &[u8]) {
         if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
             return;
         }
-        if !write_hash_file_if_missing(hash, bgra) {
+        if !write_hash_file_if_missing(hash, encoded) {
             return;
         }
         let Ok(mut idx) = cover_index().lock() else {
@@ -470,8 +453,9 @@ pub fn save_cover_thumb(owner_id: i64, track_id: i64, bgra: &[u8]) {
 
 /// Associates `(dst_oid, dst_tid)` with an already-cached cover hash from `(src_oid, src_tid)`.
 /// Zero bytes copied on disk!
-pub fn alias_cover_thumb(src_oid: i64, src_tid: i64, dst_oid: i64, dst_tid: i64) -> bool {
-    let want = crate::cover::THUMB_BYTES as u64;
+pub fn alias_cover(src_oid: i64, src_tid: i64, dst_oid: i64, dst_tid: i64) -> bool {
+    let min_b = crate::cover::MIN_ENCODED_BYTES as u64;
+    let max_b = crate::cover::MAX_ENCODED_BYTES as u64;
     let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
     let Ok(_disk_rd) = cover_disk_lock().read() else {
         return false;
@@ -491,7 +475,7 @@ pub fn alias_cover_thumb(src_oid: i64, src_tid: i64, dst_oid: i64, dst_tid: i64)
         };
         h
     };
-    if !fs::metadata(cover_hash_path(hash)).is_ok_and(|m| m.len() == want) {
+    if !fs::metadata(cover_hash_path(hash)).is_ok_and(|m| m.len() >= min_b && m.len() <= max_b) {
         prune_stale_cover_key(src_oid, src_tid, hash);
         return false;
     }
@@ -534,7 +518,6 @@ pub fn delete_cover_thumb(owner_id: i64, track_id: i64) {
     if let Some(old) = orphan_hash {
         let _ = fs::remove_file(cover_hash_path(old));
     }
-    let _ = fs::remove_file(legacy_cover_thumb_path(owner_id, track_id));
 }
 
 /// Scans all cached `pl_*.bin` playlists and returns `(owner_id, track_id)` for every live track.
@@ -605,11 +588,11 @@ fn collect_live_track_keys() -> HashSet<(i64, i64)> {
     live
 }
 
-fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
-    let want = crate::cover::THUMB_BYTES as u64;
+fn prune_covers_inner(epoch: u64) {
+    let min_b = crate::cover::MIN_ENCODED_BYTES as u64;
+    let max_b = crate::cover::MAX_ENCODED_BYTES as u64;
 
-    // Exclusive disk guard prevents concurrent `save_cover_thumb`/`save_tracks`/`clear_all`
-    // from racing with directory enumeration, reconciliation, and orphan removal.
+    // Exclusive disk guard prevents concurrent saves/prunes/clear_all races.
     let Ok(_disk_wr) = cover_disk_lock().write() else {
         return;
     };
@@ -617,11 +600,33 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
         return;
     }
 
-    // Single `read_dir` pass: clean stale `.tmp`/corrupt `.raw`, collect valid `h_*.raw`,
-    // and collect any legacy `{oid}_{tid}.raw` files for one-time migration.
+    // Remove obsolete `covers.idx` if it uses an older magic (e.g. `VKC1`).
+    let idx_path = covers_index_path();
+    if let Ok(mut f) = File::open(&idx_path) {
+        let mut hdr = [0u8; 4];
+        let old_magic = f.read_exact(&mut hdr).is_err() || &hdr != COVERS_IDX_MAGIC;
+        drop(f);
+        if old_magic {
+            let _ = fs::remove_file(&idx_path);
+        }
+    }
+
+    // Remove obsolete `.raw` playlist covers once when upgrading from old RAW cache format.
+    if let Ok(rd) = fs::read_dir(pl_covers_dir_path()) {
+        for entry in rd.flatten() {
+            if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("raw") {
+                    let _ = fs::remove_file(p);
+                }
+            }
+        }
+    }
+
+    // Single `read_dir` pass: delete obsolete `.raw` / stale `.tmp` / corrupt `.img` files
+    // and collect valid `h_*.img` entries.
     let mut disk_hashes: Vec<(u64, SystemTime, PathBuf)> = Vec::new();
     let mut disk_hash_set: HashSet<u64> = HashSet::new();
-    let mut legacy_files: Vec<((i64, i64), PathBuf)> = Vec::new();
     if let Ok(rd) = fs::read_dir(covers_dir_path()) {
         for entry in rd.flatten() {
             if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
@@ -647,10 +652,14 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
                     }
                 }
                 Some("raw") => {
+                    // Old uncompressed RAW cache format replaced by compressed `.img`.
+                    let _ = fs::remove_file(p);
+                }
+                Some("img") => {
                     let Ok(meta) = fs::symlink_metadata(&p) else {
                         continue;
                     };
-                    if meta.len() != want {
+                    if meta.len() < min_b || meta.len() > max_b {
                         let _ = fs::remove_file(p);
                         continue;
                     }
@@ -658,10 +667,8 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
                         let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
                         disk_hash_set.insert(hash);
                         disk_hashes.push((hash, mtime, p));
-                    } else if migrate_legacy {
-                        if let Some(key) = parse_legacy_filename(fname) {
-                            legacy_files.push((key, p));
-                        }
+                    } else {
+                        let _ = fs::remove_file(p);
                     }
                 }
                 _ => {}
@@ -670,47 +677,11 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
     }
 
     // Short-circuit scanning all `pl_*.bin` when there are no cover files or index on disk.
-    let live_keys = if disk_hashes.is_empty() && legacy_files.is_empty() && !covers_index_path().exists() {
+    let live_keys = if disk_hashes.is_empty() && !covers_index_path().exists() {
         HashSet::new()
     } else {
         collect_live_track_keys()
     };
-
-    // Only set `MIGRATING` when legacy files actually exist (avoids UI-thread legacy probes on normal boots!).
-    if !legacy_files.is_empty() {
-        MIGRATING.store(true, Ordering::Release);
-        for (key, p) in legacy_files {
-            if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
-                MIGRATING.store(false, Ordering::Release);
-                return;
-            }
-            if !live_keys.is_empty() && !live_keys.contains(&key) {
-                let _ = fs::remove_file(p);
-                continue;
-            }
-            if let Some(bgra) = read_exact_thumb(&p) {
-                let hash = crate::cover::fnv1a64(&bgra);
-                if !write_hash_file_if_missing(hash, &bgra) {
-                    continue;
-                }
-                if disk_hash_set.insert(hash) {
-                    disk_hashes.push((hash, SystemTime::now(), cover_hash_path(hash)));
-                }
-                if let Ok(mut idx) = cover_index().lock() {
-                    if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
-                        MIGRATING.store(false, Ordering::Release);
-                        return;
-                    }
-                    if idx.epoch != epoch {
-                        idx.reset(epoch);
-                    }
-                    let _ = idx.set_mapping(key, hash);
-                }
-                let _ = fs::remove_file(p);
-            }
-        }
-        MIGRATING.store(false, Ordering::Release);
-    }
 
     if CACHE_EPOCH.load(Ordering::SeqCst) != epoch {
         return;
@@ -813,14 +784,14 @@ fn prune_covers_inner(epoch: u64, migrate_legacy: bool) {
     }
 }
 
-/// Migrates legacy per-track `.raw` files into deduplicated hash files, removes corrupt/stale `.tmp`
-/// files, prunes covers of deleted tracks, and enforces `MAX_DISK_COVERS`.
+/// Removes obsolete `.raw` cache files, corrupt/stale `.tmp` files, covers of deleted tracks,
+/// and enforces `MAX_DISK_COVERS`.
 pub fn clear_legacy_covers() {
     let Ok(_guard) = maint_lock().lock() else {
         return;
     };
     let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
-    prune_covers_inner(epoch, true);
+    prune_covers_inner(epoch);
 }
 
 /// Removes unreferenced cover files after playlists sync/change.
@@ -829,7 +800,7 @@ pub fn prune_unused_covers() {
         return;
     };
     let epoch = CACHE_EPOCH.load(Ordering::SeqCst);
-    prune_covers_inner(epoch, false);
+    prune_covers_inner(epoch);
 }
 
 pub fn save_queue(saved: &SavedQueue) {
@@ -1081,12 +1052,13 @@ mod tests {
 
     #[test]
     fn parses_cover_filenames() {
-        assert_eq!(parse_hash_filename("h_0123456789abcdef.raw"), Some(0x0123_4567_89ab_cdef));
-        assert_eq!(parse_hash_filename("123_456.raw"), None);
-        assert_eq!(parse_hash_filename("h_short.raw"), None);
-        assert_eq!(parse_legacy_filename("123_456.raw"), Some((123, 456)));
-        assert_eq!(parse_legacy_filename("-123_456.raw"), Some((-123, 456)));
-        assert_eq!(parse_legacy_filename("h_0123456789abcdef.raw"), None);
+        assert_eq!(parse_hash_filename("h_0123456789abcdef.img"), Some(0x0123_4567_89ab_cdef));
+        assert_eq!(parse_hash_filename("123_456.img"), None);
+        assert_eq!(parse_hash_filename("h_0123456789abcdef.raw"), None);
+        assert_eq!(parse_hash_filename("h_short.img"), None);
+        assert_eq!(parse_playlist_filename("123_456.img"), Some((123, 456)));
+        assert_eq!(parse_playlist_filename("-123_456.img"), Some((-123, 456)));
+        assert_eq!(parse_playlist_filename("h_0123456789abcdef.img"), None);
     }
 
     #[test]

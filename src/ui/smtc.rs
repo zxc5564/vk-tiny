@@ -3,7 +3,6 @@
 //! - Works with Bluetooth headsets, hardware media keys, Rainmeter, and Wallpaper Engine.
 //! - Zero external crates, zero API keys, ~0 MB extra RAM.
 
-use crate::cover;
 use crate::vk_api::Track;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -27,7 +26,7 @@ pub const IDM_SMTC_PAUSE: usize = 227;
 pub const IDM_SMTC_STOP: usize = 228;
 
 struct CoverWorkerState {
-    pending: Option<((i64, i64), Box<[u8]>)>,
+    pending: Option<((i64, i64), u32, Box<[u8]>)>,
     active_key: (i64, i64),
     stopped: bool,
 }
@@ -38,7 +37,7 @@ pub struct SmtcController {
     last_meta_key: (i64, i64),
     last_status: Option<bool>, // None = stopped, Some(true) = playing, Some(false) = paused
     last_dur_ms: u64,
-    pending_cover: Option<((i64, i64), Box<[u8]>)>,
+    pending_cover: Option<((i64, i64), u32, Box<[u8]>)>,
     cover_worker: Option<Arc<(Mutex<CoverWorkerState>, Condvar)>>,
     cover_handle: Option<thread::JoinHandle<()>>,
     updater_lock: Arc<Mutex<()>>,
@@ -181,9 +180,9 @@ impl SmtcController {
                 }
             }
             // Apply stashed cover immediately if `CoverLoaded` arrived before `UrlResolved`.
-            if let Some((pk, bytes)) = self.pending_cover.take() {
+            if let Some((pk, px, bytes)) = self.pending_cover.take() {
                 if pk == key {
-                    self.enqueue_cover_bytes(&smtc, key, bytes);
+                    self.enqueue_cover_bytes(&smtc, key, px, bytes);
                 }
             }
         } else if dur_ms > 0 && dur_ms != self.last_dur_ms {
@@ -228,21 +227,22 @@ impl SmtcController {
         let _ = smtc.UpdateTimelineProperties(&tl);
     }
 
-    /// Attaches the current track's `48x48` cover (as a tiny 9.2 KB uncompressed BMP stream).
+    /// Attaches the current track's cover (as a compact uncompressed BMP stream of size `px x px`).
     /// If metadata hasn't switched to `key` yet (e.g. disk-cache cover beat `UrlResolved`),
     /// stashes it until `update()` switches to `key` so the cover is never dropped.
-    pub fn set_cover_bgra(&mut self, key: (i64, i64), bgra: &[u8]) {
-        if self.controls.is_none() || bgra.len() != cover::THUMB_BYTES {
+    pub fn set_cover_bgra(&mut self, key: (i64, i64), bgra: &[u8], px: u32) {
+        let expected = (px as usize).saturating_mul(px as usize).saturating_mul(4);
+        if self.controls.is_none() || px == 0 || bgra.len() != expected {
             return;
         }
         if key != self.last_meta_key {
-            self.pending_cover = Some((key, bgra.to_vec().into_boxed_slice()));
+            self.pending_cover = Some((key, px, bgra.to_vec().into_boxed_slice()));
             return;
         }
         self.pending_cover = None;
         if let Some(ref smtc) = self.controls {
             let smtc_cl = smtc.clone();
-            self.enqueue_cover_bytes(&smtc_cl, key, Box::from(bgra));
+            self.enqueue_cover_bytes(&smtc_cl, key, px, Box::from(bgra));
         }
     }
 
@@ -250,6 +250,7 @@ impl SmtcController {
         &mut self,
         smtc: &SystemMediaTransportControls,
         key: (i64, i64),
+        px: u32,
         bgra: Box<[u8]>,
     ) {
         if self.cover_worker.is_none() {
@@ -268,7 +269,7 @@ impl SmtcController {
                 .name("vk-smtc".into())
                 .spawn(move || {
                     loop {
-                        let (item_key, bytes) = {
+                        let (item_key, item_px, bytes) = {
                             let (lock, cv) = &*w_shared;
                             let Ok(mut st) = lock.lock() else {
                                 return;
@@ -290,8 +291,7 @@ impl SmtcController {
                             }
                             pair
                         };
-                        let mut bmp = [0u8; 54 + cover::THUMB_BYTES];
-                        encode_bgra_bmp_into(&bytes, cover::THUMB_PX, &mut bmp);
+                        let bmp = encode_bgra_bmp(&bytes, item_px);
                         let Ok(stream) = InMemoryRandomAccessStream::new() else {
                             continue;
                         };
@@ -334,7 +334,7 @@ impl SmtcController {
         if let Some(ref w) = self.cover_worker {
             if let Ok(mut st) = w.0.lock() {
                 st.active_key = self.last_meta_key;
-                st.pending = Some((key, bgra));
+                st.pending = Some((key, px, bgra));
                 w.1.notify_one();
             }
         }
@@ -373,11 +373,11 @@ impl Drop for SmtcController {
     }
 }
 
-/// Encodes premultiplied BGRA pixels into a tiny standard 32-bit top-down BMP
-/// (54-byte header + pixel data) into a caller-supplied stack buffer (zero heap alloc).
-fn encode_bgra_bmp_into(bgra: &[u8], px: u32, out: &mut [u8; 54 + cover::THUMB_BYTES]) {
+/// Encodes premultiplied BGRA pixels into a tiny standard 32-bit top-down BMP (54-byte header + pixels).
+fn encode_bgra_bmp(bgra: &[u8], px: u32) -> Vec<u8> {
     let data_len = bgra.len() as u32;
     let file_size = 54u32 + data_len;
+    let mut out = vec![0u8; 54 + bgra.len()];
     // BITMAPFILEHEADER (14 bytes)
     out[0..2].copy_from_slice(b"BM");
     out[2..6].copy_from_slice(&file_size.to_le_bytes());
@@ -391,7 +391,6 @@ fn encode_bgra_bmp_into(bgra: &[u8], px: u32, out: &mut [u8; 54 + cover::THUMB_B
     out[28..30].copy_from_slice(&32u16.to_le_bytes()); // bpp
     out[30..34].copy_from_slice(&0u32.to_le_bytes()); // BI_RGB
     out[34..38].copy_from_slice(&data_len.to_le_bytes());
-    out[38..54].fill(0);
     // Flatten transparent rounded corners onto dark theme bg (#0D0E11) so overlays without alpha look crisp.
     for (p, dst) in bgra.chunks_exact(4).zip(out[54..].chunks_exact_mut(4)) {
         let a = p[3] as u32;
@@ -401,4 +400,5 @@ fn encode_bgra_bmp_into(bgra: &[u8], px: u32, out: &mut [u8; 54 + cover::THUMB_B
         dst[2] = (p[2] as u32 + (0x0D * inv + 127) / 255).min(255) as u8;
         dst[3] = 255;
     }
+    out
 }

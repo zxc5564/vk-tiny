@@ -180,7 +180,7 @@ const LVM_SETIMAGELIST_VAL: u32 = 0x1003;
 const LVM_GETTOPINDEX_VAL: u32 = 0x1027;
 const LVSIL_SMALL_VAL: usize = 1;
 const ONE_LINE_ROW_H: i32 = 23;
-const TWO_LINE_ROW_H: i32 = 48;
+const TWO_LINE_ROW_H: i32 = 44;
 const PLAYLIST_ROW_H: i32 = 28;
 
 #[link(name = "comctl32")]
@@ -274,6 +274,7 @@ pub(super) struct ThemeHandles {
     pub lv_queue: HWND,
     pub hdr_tracks: HWND,
     pub cover_bmp: isize,
+    pub cover_bmp_px: u32,
     pub palette: AccentPalette,
     pub main_hwnd: HWND,
 }
@@ -367,16 +368,21 @@ enum UiMsg {
     CoverLoaded {
         request_id: u64,
         key: (i64, i64),
+        content_hash: u64,
         bmp: OwnedBitmap,
-        bgra: Box<[u8]>,
-        also_thumb: bool,
+        player_bgra: Box<[u8]>,
+        player_px: u32,
+        list_bgra: Option<Box<[u8]>>,
+        list_px: u32,
     },
     ThumbLoaded {
         key: (i64, i64),
+        content_hash: u64,
+        px: u32,
         bgra: Option<Box<[u8]>>,
     },
     ThumbsBatchLoaded {
-        items: Vec<((i64, i64), u64, Option<Box<[u8]>>)>,
+        items: Vec<((i64, i64), u64, u32, Option<Box<[u8]>>)>,
     },
     CoverCacheProgress {
         done: usize,
@@ -949,6 +955,7 @@ pub fn run_main_player() {
             lv_queue: ctrl.lv_queue,
             hdr_tracks: ctrl.hdr_tracks,
             cover_bmp: 0,
+            cover_bmp_px: 0,
             palette: init_pal,
             main_hwnd: hwnd,
         });
@@ -1655,11 +1662,12 @@ impl AppState {
         }
     }
 
-    fn set_cover_bitmap(&self, new_hbmp: isize) {
+    fn set_cover_bitmap(&self, new_hbmp: isize, px: u32) {
         let old = THEME.with(|th| {
             let mut t = th.get();
             let prev = t.cover_bmp;
             t.cover_bmp = new_hbmp;
+            t.cover_bmp_px = if new_hbmp != 0 { px } else { 0 };
             th.set(t);
             prev
         });
@@ -2332,7 +2340,7 @@ impl AppState {
         set_text(self.ctrl.lbl_now_playing, &display);
         self.set_time_label(format!("0:00 / {}:{:02}", track.duration / 60, track.duration % 60));
         self.update_tray_tip(&format!("VK Tiny: {display}"));
-        self.set_cover_bitmap(0);
+        self.set_cover_bitmap(0, 0);
         self.refresh_playing_highlight();
 
         if let Some(ref cover_url) = track.cover_url {
@@ -2515,7 +2523,7 @@ impl AppState {
         set_text(self.ctrl.lbl_now_playing, &display);
         self.set_time_label(format!("0:00 / {}:{:02}", track.duration / 60, track.duration % 60));
         self.update_tray_tip(&format!("VK Tiny: {display}"));
-        self.set_cover_bitmap(0);
+        self.set_cover_bitmap(0, 0);
         unsafe {
             let _ = InvalidateRect(Some(self.ctrl.btn_lib_action), None, false);
         }
@@ -3273,38 +3281,47 @@ impl AppState {
                 UiMsg::CoverLoaded {
                     request_id,
                     key,
+                    content_hash,
                     bmp,
-                    bgra,
-                    also_thumb,
+                    player_bgra,
+                    player_px,
+                    list_bgra,
+                    list_px,
                 } => {
                     if self.session.is_none() {
                         continue;
                     }
                     if request_id == self.play_request_id {
-                        self.set_cover_bitmap(bmp.into_raw());
-                        self.smtc.set_cover_bgra(key, &bgra);
+                        self.set_cover_bitmap(bmp.into_raw(), player_px);
+                        self.smtc.set_cover_bgra(key, &player_bgra, player_px);
                     }
-                    if also_thumb
-                        && self.cfg.two_line_lists
-                        && self.cfg.show_list_covers
-                        && thumbs::insert_loaded(key, Some(bgra))
-                    {
-                        self.invalidate_visible_list_views();
+                    if let Some(lb) = list_bgra {
+                        if self.cfg.two_line_lists
+                            && self.cfg.show_list_covers
+                            && thumbs::insert_loaded(key, content_hash, list_px, Some(lb))
+                        {
+                            self.invalidate_visible_list_views();
+                        }
                     }
                     // Otherwise `OwnedBitmap::drop` frees the HBITMAP automatically!
                 }
-                UiMsg::ThumbLoaded { key, bgra } => {
+                UiMsg::ThumbLoaded {
+                    key,
+                    content_hash,
+                    px,
+                    bgra,
+                } => {
                     if self.session.is_some() {
                         if thumbs::is_playlist_thumb_key(key) {
-                            if thumbs::insert_loaded(key, bgra) {
+                            if thumbs::insert_loaded(key, content_hash, px, bgra) {
                                 unsafe {
                                     let _ = InvalidateRect(Some(self.ctrl.btn_my_music), None, false);
-            let _ = InvalidateRect(Some(self.ctrl.lv_playlists), None, false);
+                                    let _ = InvalidateRect(Some(self.ctrl.lv_playlists), None, false);
                                 }
                             }
                         } else if self.cfg.two_line_lists
                             && self.cfg.show_list_covers
-                            && thumbs::insert_loaded(key, bgra)
+                            && thumbs::insert_loaded(key, content_hash, px, bgra)
                         {
                             self.invalidate_visible_list_views();
                         }
@@ -3328,7 +3345,6 @@ impl AppState {
                     if self.session.is_none() {
                         continue;
                     }
-                    thumbs::clear_disk_miss();
                     if !self.is_loading_tracks {
                         if finished {
                             self.status_override = Some(if self.cfg.english {
@@ -3823,8 +3839,8 @@ impl AppState {
         }
     }
 
-    /// Fetches or reads from the shared `48x48` disk cache ONCE so the bottom player,
-    /// track list, queue, and VK search all reuse the exact same image without duplicate downloads.
+    /// Fetches or reads compressed cover bytes from disk cache ONCE, decoding directly into
+    /// exact physical DPI size for the bottom player (`48 px` logical) and lists (`36 px` logical).
     fn spawn_shared_player_cover_fetch(
         &self,
         key: (i64, i64),
@@ -3836,6 +3852,9 @@ impl AppState {
         let hwnd_raw = self.ctrl.hwnd.0 as isize;
         let q = self.ui_queue.clone();
         let active_req = self.active_req_atomic.clone();
+        let dpi = current_dpi();
+        let player_px = dpi_scale(cover::PLAYER_PX as i32, dpi).max(16) as u32;
+        let list_px = dpi_scale(cover::LIST_PX as i32, dpi).max(16) as u32;
         // Check UI-thread `RAM_CACHE` BEFORE spawning worker (it is `thread_local!`).
         let need_list_thumb =
             self.cfg.two_line_lists && self.cfg.show_list_covers && thumbs::needs_fetch(key);
@@ -3845,52 +3864,73 @@ impl AppState {
             if active_req.load(Ordering::Relaxed) != req_id {
                 return;
             }
-            let bgra = if let Some(cached) = cache::load_cover_thumb(key.0, key.1) {
+            let encoded = if let Some(cached) = cache::load_cover_encoded(key.0, key.1) {
                 thumbs::register_cached_url(&cover_url, key);
                 Some(cached)
             } else {
                 if active_req.load(Ordering::Relaxed) != req_id {
                     return;
                 }
-                let fetched = cover::fetch_and_decode_thumb(&cover_url, &ua);
+                let fetched = cover::fetch_cover_bytes_raw(&cover_url, &ua);
                 if let (Some(ref bytes), true) = (&fetched, save_to_disk) {
                     if cache_epoch.load(Ordering::SeqCst) == start_epoch
                         && active_req.load(Ordering::Relaxed) == req_id
                     {
-                        cache::save_cover_thumb(key.0, key.1, bytes);
+                        cache::save_cover_encoded(key.0, key.1, bytes);
                         cache::flush_cover_index();
                         thumbs::register_cached_url(&cover_url, key);
                     }
                 }
                 fetched
             };
-            if let Some(bytes) = bgra {
+            if let Some(raw) = encoded {
                 if cache_epoch.load(Ordering::SeqCst) != start_epoch {
                     return;
                 }
+                let content_hash = cover::fnv1a64(&raw);
+                let list_bgra = need_list_thumb
+                    .then(|| {
+                        cover::decode_cover_to_bgra(
+                            &raw,
+                            list_px,
+                            cover::corner_radius_for_px(list_px),
+                        )
+                    })
+                    .flatten();
                 if active_req.load(Ordering::Relaxed) == req_id {
-                    if let Some(hbmp) = cover::create_thumb_hbitmap(&bytes) {
-                        post_ui_msg(
-                            hwnd_raw,
-                            &q,
-                            UiMsg::CoverLoaded {
-                                request_id: req_id,
-                                key,
-                                bmp: OwnedBitmap(hbmp),
-                                bgra: bytes,
-                                also_thumb: need_list_thumb,
-                            },
-                        );
-                        return;
+                    if let Some(player_bgra) = cover::decode_cover_to_bgra(
+                        &raw,
+                        player_px,
+                        cover::corner_radius_for_px(player_px),
+                    ) {
+                        if let Some(hbmp) = cover::create_dib_hbitmap(&player_bgra, player_px) {
+                            post_ui_msg(
+                                hwnd_raw,
+                                &q,
+                                UiMsg::CoverLoaded {
+                                    request_id: req_id,
+                                    key,
+                                    content_hash,
+                                    bmp: OwnedBitmap(hbmp),
+                                    player_bgra,
+                                    player_px,
+                                    list_bgra,
+                                    list_px,
+                                },
+                            );
+                            return;
+                        }
                     }
                 }
-                if need_list_thumb {
+                if need_list_thumb && list_bgra.is_some() {
                     post_ui_msg(
                         hwnd_raw,
                         &q,
                         UiMsg::ThumbLoaded {
                             key,
-                            bgra: Some(bytes),
+                            content_hash,
+                            px: list_px,
+                            bgra: list_bgra,
                         },
                     );
                 }
@@ -3963,6 +4003,7 @@ impl AppState {
         let mut jobs = Vec::with_capacity(64);
         let mut seen = HashSet::new();
 
+        let list_px = dpi_scale(cover::LIST_PX as i32, current_dpi()).max(16) as u32;
         let mut push_track = |t: &Track, urgent: bool, save_to_disk: bool| {
             let Some(ref url) = t.cover_url else {
                 return;
@@ -3977,6 +4018,7 @@ impl AppState {
             jobs.push(thumbs::ThumbJob {
                 key,
                 url: url.clone(),
+                dst_px: list_px,
                 save_to_disk,
                 urgent,
             });
@@ -4067,10 +4109,11 @@ impl AppState {
             && self.cfg.all_covers_in_ram
             && !self.all_tracks.is_empty()
         {
+            let list_px = dpi_scale(cover::LIST_PX as i32, current_dpi()).max(16) as u32;
             let hwnd_raw = self.ctrl.hwnd.0 as isize;
             let q = self.ui_queue.clone();
             self.thumb_sched
-                .start_preload_all_ram(self.all_tracks.clone(), hwnd_raw, q);
+                .start_preload_all_ram(self.all_tracks.clone(), list_px, hwnd_raw, q);
         }
     }
 
@@ -4083,7 +4126,7 @@ impl AppState {
             return;
         }
         // Skip spawning `vk-thumb-cache` completely when every track is already indexed on disk!
-        if !cache::is_cover_migrating() && !cache::has_uncached_tracks(&self.all_tracks) {
+        if !cache::has_uncached_tracks(&self.all_tracks) {
             return;
         }
         let hwnd_raw = self.ctrl.hwnd.0 as isize;
@@ -4095,6 +4138,7 @@ impl AppState {
     }
 
     fn schedule_playlist_thumbs(&mut self) {
+        let pl_px = dpi_scale(cover::PLAYLIST_PX as i32, current_dpi()).max(12) as u32;
         let mut jobs = Vec::new();
         let mut seen = HashSet::new();
         for pl in &self.playlists {
@@ -4111,6 +4155,7 @@ impl AppState {
             jobs.push(thumbs::ThumbJob {
                 key,
                 url: url.clone(),
+                dst_px: pl_px,
                 save_to_disk: true,
                 urgent: true,
             });
@@ -4118,7 +4163,7 @@ impl AppState {
         if !jobs.is_empty() {
             let hwnd_raw = self.ctrl.hwnd.0 as isize;
             let q = self.ui_queue.clone();
-            self.thumb_sched.submit_batch(jobs, hwnd_raw, q);
+            self.thumb_sched.submit_playlist_batch(jobs, hwnd_raw, q);
         }
     }
 
@@ -4182,10 +4227,11 @@ impl AppState {
             self.schedule_visible_thumbs(true);
             self.maybe_start_cover_precache();
             if all_ram {
+                let list_px = dpi_scale(cover::LIST_PX as i32, current_dpi()).max(16) as u32;
                 let hwnd_raw = self.ctrl.hwnd.0 as isize;
                 let q = self.ui_queue.clone();
                 self.thumb_sched
-                    .start_preload_all_ram(self.all_tracks.clone(), hwnd_raw, q);
+                    .start_preload_all_ram(self.all_tracks.clone(), list_px, hwnd_raw, q);
             }
         }
     }
@@ -4295,11 +4341,38 @@ impl AppState {
             );
             let _ = InvalidateRect(Some(self.ctrl.lv_playlists), None, true);
         }
+        // Re-decode covers at exact 1:1 physical size for the new monitor DPI from local `.img` cache.
+        self.thumb_sched.cancel_all();
+        thumbs::clear_ram_cache();
+        self.last_thumb_sig = 0;
+        self.schedule_playlist_thumbs();
+        if self.cfg.two_line_lists && self.cfg.show_list_covers {
+            self.schedule_visible_thumbs(true);
+            self.maybe_start_ram_preload();
+        }
+        if let Some(t) = self.active_track().cloned() {
+            if let Some(ref cover_url) = t.cover_url {
+                let ua = self
+                    .vk_client
+                    .as_ref()
+                    .map(|c| c.user_agent().to_string())
+                    .unwrap_or_default();
+                let save = !self.active_playlist_is_mix();
+                self.spawn_shared_player_cover_fetch(
+                    (t.owner_id, t.id),
+                    cover_url.to_string(),
+                    ua,
+                    self.play_request_id,
+                    save,
+                );
+            }
+        }
     }
 
     fn estimate_all_covers_ram_mb(&self) -> f64 {
+        let px = dpi_scale(cover::LIST_PX as i32, current_dpi()).max(16) as usize;
         let (cv, clen, cmb) = self.ram_est_cache.get();
-        if cv == self.tracks_ver && clen == self.all_tracks.len() {
+        if cv == self.tracks_ver.wrapping_add(px as u64) && clen == self.all_tracks.len() {
             return cmb;
         }
         let mut uniq: HashSet<&str> = HashSet::new();
@@ -4314,8 +4387,10 @@ impl AppState {
                 }
             }
         }
-        let mb = (uniq.len() as f64 * cover::LIST_RAM_BYTES as f64) / (1024.0 * 1024.0);
-        self.ram_est_cache.set((self.tracks_ver, self.all_tracks.len(), mb));
+        let bytes_per = (px * px * 4) as f64;
+        let mb = (uniq.len() as f64 * bytes_per) / (1024.0 * 1024.0);
+        self.ram_est_cache
+            .set((self.tracks_ver.wrapping_add(px as u64), self.all_tracks.len(), mb));
         mb
     }
 
@@ -5041,7 +5116,7 @@ unsafe extern "system" fn main_wnd_proc(
                         rx_out = Some(rx);
                     }
                 }
-                app.set_cover_bitmap(0);
+                app.set_cover_bitmap(0, 0);
                 // Detach shared image lists from all 3 ListViews before destroying handles
                 // (prevents double-free / dangling handles on exit).
                 for lv in [app.ctrl.listview, app.ctrl.lv_vk_search, app.ctrl.lv_queue] {
@@ -5496,7 +5571,7 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
                 app.current_external_track = None;
                 app.session_restored = false;
                 app.pending_resume_ms = None;
-                app.set_cover_bitmap(0);
+                app.set_cover_bitmap(0, 0);
                 app.all_tracks = Arc::from([]);
                 app.filtered_indices = Vec::new();
                 app.vk_search_tracks = Vec::new();

@@ -1,5 +1,6 @@
-//! Tiny album cover loader using built-in Windows WIC (`Win32_Graphics_Imaging`).
-//! Zero external image crates (~15 KB binary impact), exactly one 48x48 BGRA bitmap in RAM (~9 KB).
+//! Zero external image crates on Windows (~15 KB binary impact).
+//! Stores compressed VK cover bytes on disk and decodes directly into exact physical DPI size
+//! (`1:1`, single-pass WIC HighQualityCubic + gentle unsharp mask + post-resize rounded corners).
 
 use crate::http;
 use crate::vk_api::DESKTOP_UA;
@@ -21,15 +22,18 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
-pub const COVER_PX: u32 = 48;
-/// Unified thumbnail resolution matching the bottom player (`48x48` BGRA = 9,216 bytes).
-/// One download & cache file serves Track List, Queue, VK Search, AND the bottom player!
-pub const THUMB_PX: u32 = COVER_PX;
-pub const THUMB_BYTES: usize = (THUMB_PX * THUMB_PX * 4) as usize;
-pub const LIST_RAM_PX: u32 = 40;
-pub const LIST_RAM_BYTES: usize = (LIST_RAM_PX * LIST_RAM_PX * 4) as usize;
+/// Logical on-screen size of the bottom player album cover (`48x48`).
+pub const PLAYER_PX: u32 = 48;
+/// Logical on-screen size of track / queue covers (`36x36` inside `44 px` rows).
+pub const LIST_PX: u32 = 36;
+/// Logical on-screen size of sidebar playlist covers (`22x22` inside `28 px` rows).
+pub const PLAYLIST_PX: u32 = 22;
+/// Maximum allowed compressed cover size downloaded or read from disk (384 KB).
+pub const MAX_ENCODED_BYTES: usize = 384 * 1024;
+/// Minimum allowed compressed cover size (128 bytes).
+pub const MIN_ENCODED_BYTES: usize = 128;
 
-/// Fast 64-bit FNV-1a content hash for deduplicating identical album covers in RAM.
+/// Fast 64-bit FNV-1a content hash for deduplicating identical album covers.
 #[inline]
 pub fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -40,47 +44,99 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-/// Exact integer area-average downscale `48x48 -> 40x40` premultiplied BGRA (zero WIC, crisp!).
-pub fn downscale_48_to_40(src: &[u8]) -> Option<Box<[u8]>> {
-    if src.len() != THUMB_BYTES {
+/// Validates basic image magic headers (JPEG, PNG, WebP, GIF) so corrupt/HTML junk is never cached.
+#[inline]
+pub fn looks_like_image(bytes: &[u8]) -> bool {
+    if bytes.len() < MIN_ENCODED_BYTES || bytes.len() > MAX_ENCODED_BYTES {
+        return false;
+    }
+    bytes.starts_with(&[0xFF, 0xD8, 0xFF])
+        || bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || (bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        || bytes.starts_with(b"GIF8")
+}
+
+/// Smooth DPI-proportional corner radius for square covers.
+#[inline]
+pub fn corner_radius_for_px(px: u32) -> f32 {
+    (px as f32 * 0.165).clamp(4.0, 12.0)
+}
+
+/// Downloads raw compressed cover bytes (JPEG/PNG/WebP) from VK/CDN without decoding or resizing.
+pub fn fetch_cover_bytes_raw(url: &str, user_agent: &str) -> Option<Box<[u8]>> {
+    let bytes = fetch_cover_bytes(url, user_agent, MAX_ENCODED_BYTES as u64)?;
+    looks_like_image(&bytes).then(|| bytes.into_boxed_slice())
+}
+
+/// Decodes compressed cover bytes directly into exact `dst_px x dst_px` premultiplied BGRA
+/// in one pass (no double resampling), applies mild adaptive unsharp masking for small sizes,
+/// and applies anti-aliased rounded corners last so edges stay crisp and bleed-free.
+pub fn decode_cover_to_bgra(encoded: &[u8], dst_px: u32, radius: f32) -> Option<Box<[u8]>> {
+    if dst_px == 0 || dst_px > 512 || !looks_like_image(encoded) {
         return None;
     }
-    let mut dst = vec![0u8; LIST_RAM_BYTES].into_boxed_slice();
-    // Exact 6:5 ratio in sub-pixel units (domain 0..240):
-    // each output pixel spans 6 units, each input pixel spans 5 units -> total weight 6*6 = 36.
-    for dy in 0..40usize {
-        let oy0 = dy * 6;
-        let oy1 = oy0 + 6;
-        let sy_start = oy0 / 5;
-        let sy_end = (oy1 + 4) / 5;
-        for dx in 0..40usize {
-            let ox0 = dx * 6;
-            let ox1 = ox0 + 6;
-            let sx_start = ox0 / 5;
-            let sx_end = (ox1 + 4) / 5;
-            let mut acc = [0u32; 4];
-            for sy in sy_start..sy_end.min(48) {
-                let iy0 = sy * 5;
-                let wy = (oy1.min(iy0 + 5) - oy0.max(iy0)) as u32;
-                for sx in sx_start..sx_end.min(48) {
-                    let ix0 = sx * 5;
-                    let wx = (ox1.min(ix0 + 5) - ox0.max(ix0)) as u32;
-                    let w = wy * wx;
-                    let si = (sy * 48 + sx) * 4;
-                    acc[0] += src[si] as u32 * w;
-                    acc[1] += src[si + 1] as u32 * w;
-                    acc[2] += src[si + 2] as u32 * w;
-                    acc[3] += src[si + 3] as u32 * w;
-                }
+    #[cfg(windows)]
+    let mut bgra = decode_with_wic_to_bgra(encoded, dst_px, dst_px)?;
+    #[cfg(target_os = "linux")]
+    let mut bgra = decode_with_image_to_bgra(encoded, dst_px, dst_px)?;
+    #[cfg(not(any(windows, target_os = "linux")))]
+    let mut bgra: Box<[u8]> = {
+        let _ = (encoded, radius);
+        return None;
+    };
+    let amount = if dst_px <= 40 {
+        0.28
+    } else if dst_px <= 64 {
+        0.22
+    } else if dst_px <= 96 {
+        0.16
+    } else {
+        0.0
+    };
+    if amount > 0.0 {
+        apply_unsharp_mask_pbgra(&mut bgra, dst_px as usize, amount);
+    }
+    if radius > 0.0 {
+        apply_rounded_corner_alpha(&mut bgra, dst_px as usize, radius);
+    }
+    Some(bgra)
+}
+
+/// Gentle 3x3 unsharp mask in premultiplied BGRA space (`0..=alpha` clamped to avoid halos).
+pub fn apply_unsharp_mask_pbgra(buf: &mut [u8], size: usize, amount: f32) {
+    if size < 3 || buf.len() != size * size * 4 || amount <= 0.0 {
+        return;
+    }
+    let src = buf.to_vec();
+    let stride = size * 4;
+    for y in 0..size {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(size - 1);
+        for x in 0..size {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(size - 1);
+            let idx = y * stride + x * 4;
+            let a = src[idx + 3] as f32;
+            if a < 1.0 {
+                continue;
             }
-            let di = (dy * 40 + dx) * 4;
-            dst[di] = ((acc[0] + 18) / 36) as u8;
-            dst[di + 1] = ((acc[1] + 18) / 36) as u8;
-            dst[di + 2] = ((acc[2] + 18) / 36) as u8;
-            dst[di + 3] = ((acc[3] + 18) / 36) as u8;
+            for ch in 0..3 {
+                // Weighted 3x3 Gaussian-like blur kernel: [1 2 1; 2 4 2; 1 2 1] / 16
+                let tl = src[y0 * stride + x0 * 4 + ch] as f32;
+                let tc = src[y0 * stride + x * 4 + ch] as f32;
+                let tr = src[y0 * stride + x1 * 4 + ch] as f32;
+                let ml = src[y * stride + x0 * 4 + ch] as f32;
+                let mc = src[idx + ch] as f32;
+                let mr = src[y * stride + x1 * 4 + ch] as f32;
+                let bl = src[y1 * stride + x0 * 4 + ch] as f32;
+                let bc = src[y1 * stride + x * 4 + ch] as f32;
+                let br = src[y1 * stride + x1 * 4 + ch] as f32;
+                let blur = (tl + tr + bl + br + 2.0 * (tc + ml + mr + bc) + 4.0 * mc) * (1.0 / 16.0);
+                let out = (mc + amount * (mc - blur)).clamp(0.0, a);
+                buf[idx + ch] = out.round() as u8;
+            }
         }
     }
-    Some(dst)
 }
 
 fn fetch_cover_bytes(url: &str, user_agent: &str, max_bytes: u64) -> Option<Vec<u8>> {
@@ -120,30 +176,7 @@ fn fetch_cover_bytes(url: &str, user_agent: &str, max_bytes: u64) -> Option<Vec<
     Some(bytes)
 }
 
-/// Downloads and decodes a crisp `48x48` premultiplied BGRA cover (9,216 bytes)
-/// with anti-aliased rounded corners so `AlphaBlend` composites cleanly over any background.
-pub fn fetch_and_decode_thumb(url: &str, user_agent: &str) -> Option<Box<[u8]>> {
-    let bytes = fetch_cover_bytes(url, user_agent, 384 * 1024)?;
-    #[cfg(windows)]
-    let mut bgra = decode_with_wic_to_bgra(&bytes, THUMB_PX, THUMB_PX)?;
-    #[cfg(target_os = "linux")]
-    let mut bgra = decode_with_image_to_bgra(&bytes, THUMB_PX, THUMB_PX)?;
-    #[cfg(not(any(windows, target_os = "linux")))]
-    let mut bgra: Box<[u8]> = {
-        let _ = bytes;
-        return None;
-    };
-    apply_rounded_corner_alpha(&mut bgra, THUMB_PX as usize, 7.0);
-    Some(bgra)
-}
-
-/// Creates a top-down 32-bit BGRA `HBITMAP` directly from a `THUMB_BYTES` buffer (no WIC needed!).
-#[cfg(windows)]
-pub fn create_thumb_hbitmap(bgra: &[u8]) -> Option<isize> {
-    create_dib_hbitmap(bgra, THUMB_PX)
-}
-
-/// Creates a top-down 32-bit BGRA `HBITMAP` of arbitrary square size `px` (used for `48x48` and `32x32`).
+/// Creates a top-down 32-bit BGRA `HBITMAP` of arbitrary square size `px`.
 #[cfg(windows)]
 pub fn create_dib_hbitmap(bgra: &[u8], px: u32) -> Option<isize> {
     let expected = (px as usize).checked_mul(px as usize)?.checked_mul(4)?;
@@ -367,26 +400,44 @@ mod tests {
 
     #[test]
     fn rounded_corner_alpha_clears_outer_corners_and_keeps_center() {
-        let mut buf = vec![200u8; THUMB_BYTES];
-        apply_rounded_corner_alpha(&mut buf, THUMB_PX as usize, 7.0);
+        let px = LIST_PX as usize;
+        let mut buf = vec![200u8; px * px * 4];
+        apply_rounded_corner_alpha(&mut buf, px, corner_radius_for_px(LIST_PX));
         // Far corners must be transparent
         assert_eq!(buf[3], 0);
-        assert_eq!(buf[((THUMB_PX - 1) * 4 + 3) as usize], 0);
+        assert_eq!(buf[(px - 1) * 4 + 3], 0);
         // Center pixel preserves its original alpha and color
-        let mid = ((THUMB_PX / 2) * THUMB_PX + (THUMB_PX / 2)) as usize * 4;
+        let mid = ((px / 2) * px + (px / 2)) * 4;
         assert_eq!(buf[mid + 3], 200);
         assert_eq!(buf[mid], 200);
     }
 
     #[test]
-    fn downscale_48_to_40_preserves_solid_color_and_size() {
-        let mut src = vec![0u8; THUMB_BYTES];
-        for px in src.chunks_exact_mut(4) {
-            px.copy_from_slice(&[30, 120, 210, 255]);
+    fn unsharp_mask_preserves_solid_color_and_premultiplied_alpha() {
+        let px = 16usize;
+        let mut solid = vec![0u8; px * px * 4];
+        for p in solid.chunks_exact_mut(4) {
+            p.copy_from_slice(&[30, 120, 180, 200]);
         }
-        let dst = downscale_48_to_40(&src).unwrap();
-        assert_eq!(dst.len(), LIST_RAM_BYTES);
-        assert_eq!(&dst[..4], &[30, 120, 210, 255]);
-        assert_eq!(&dst[dst.len() - 4..], &[30, 120, 210, 255]);
+        apply_unsharp_mask_pbgra(&mut solid, px, 0.3);
+        assert!(solid.chunks_exact(4).all(|p| p == [30, 120, 180, 200]));
+
+        // High-contrast edge stays strictly clamped to premultiplied alpha (`ch <= a`).
+        let mut edge = vec![0u8; px * px * 4];
+        for (i, p) in edge.chunks_exact_mut(4).enumerate() {
+            let v = if (i % px) < px / 2 { 0 } else { 180 };
+            p.copy_from_slice(&[v, v, v, 180]);
+        }
+        apply_unsharp_mask_pbgra(&mut edge, px, 0.4);
+        assert!(edge
+            .chunks_exact(4)
+            .all(|p| p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3]));
+    }
+
+    #[test]
+    fn corner_radius_scales_cleanly() {
+        assert!((corner_radius_for_px(36) - 5.94).abs() < 0.05);
+        assert!((corner_radius_for_px(48) - 7.92).abs() < 0.05);
+        assert_eq!(corner_radius_for_px(22), 4.0);
     }
 }
