@@ -70,11 +70,12 @@ use windows::Win32::UI::Shell::{
     NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallWindowProcW, CheckMenuItem, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetDlgItem, GetMessageW, GetSystemMenu, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    IsDialogMessageW, IsIconic, IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
-    MessageBoxW, ModifyMenuW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    AppendMenuW, BringWindowToTop, CallWindowProcW, CheckMenuItem, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW,
+    GetClientRect, GetCursorPos, GetDlgItem, GetMessageW, GetSystemMenu, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsDialogMessageW, IsIconic,
+    IsWindow, IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
+    ModifyMenuW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW, BS_OWNERDRAW,
     BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, EN_CHANGE, ES_AUTOHSCROLL, ES_MULTILINE,
@@ -101,6 +102,7 @@ const WM_APP_SCROLL_QUEUE: u32 = WM_APP + 4;
 const WM_APP_AUDIO_CHANGED: u32 = WM_APP + 5;
 const WM_APP_REPAINT_LISTS: u32 = WM_APP + 6;
 const WM_APP_LB_VALIDATED: u32 = WM_APP + 7;
+const WM_APP_SHOW_INSTANCE: u32 = WM_APP + 8;
 const TIMER_UI_TICK: usize = 1;
 const TIMER_WAKE_RETRY: usize = 2;
 
@@ -468,6 +470,7 @@ pub(super) struct AppState {
     one_line_himl: isize,
     two_line_himl: isize,
     playlist_himl: isize,
+    last_tray_show: Option<std::time::Instant>,
     thumb_sched: thumbs::ThumbScheduler,
     last_thumb_sig: u64,
     ui_queue: Arc<Mutex<VecDeque<UiMsg>>>,
@@ -738,6 +741,49 @@ pub(super) fn clamp_dialog_pos(owner: HWND, dlg_w: i32, dlg_h: i32) -> (i32, i32
 }
 
 pub fn run_main_player() {
+    // Single-instance guard: if VK Tiny is already running, restore/focus its window and exit.
+    struct InstanceMutex(windows::Win32::Foundation::HANDLE);
+    impl Drop for InstanceMutex {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+    let _instance_mutex = unsafe {
+        match windows::Win32::System::Threading::CreateMutexW(
+            None,
+            false,
+            w!("Local\\VkTiny_SingleInstance_Mutex"),
+        ) {
+            Ok(h) => {
+                let already = windows::Win32::Foundation::GetLastError()
+                    == windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
+                if already {
+                    let _ = windows::Win32::Foundation::CloseHandle(h);
+                    if let Ok(existing) = FindWindowW(w!("VkMusicLiteMainWindow"), None) {
+                        if !existing.is_invalid() {
+                            let mut pid: u32 = 0;
+                            let _ = GetWindowThreadProcessId(existing, Some(&mut pid));
+                            if pid != 0 {
+                                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+                            }
+                            let _ = PostMessageW(
+                                Some(existing),
+                                WM_APP_SHOW_INSTANCE,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
+                    return;
+                }
+                Some(InstanceMutex(h))
+            }
+            Err(_) => None,
+        }
+    };
+
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
@@ -1092,6 +1138,7 @@ pub fn run_main_player() {
         one_line_himl: 0,
         two_line_himl: 0,
         playlist_himl: 0,
+        last_tray_show: None,
         thumb_sched: thumbs::ThumbScheduler::new(),
         last_thumb_sig: 0,
         ui_queue,
@@ -1866,10 +1913,16 @@ impl AppState {
     }
 
     fn show_from_tray(&mut self) {
+        self.last_tray_show = Some(std::time::Instant::now());
         unsafe {
-            let _ = ShowWindow(self.ctrl.hwnd, SW_RESTORE);
-            let _ = ShowWindow(self.ctrl.hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(self.ctrl.hwnd);
+            let hwnd = self.ctrl.hwnd;
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
             theme::sync_marquee_timer(self.ctrl.lbl_now_playing);
         }
         self.sync_timer();
@@ -4846,16 +4899,42 @@ unsafe extern "system" fn main_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_SHOW_INSTANCE => {
+            APP.with(|a| {
+                if let Ok(mut b) = a.try_borrow_mut() {
+                    if let Some(app) = b.as_mut() {
+                        app.show_from_tray();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_TRAY_ICON => {
             match (lparam.0 & 0xFFFF) as u32 {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => APP.with(|a| {
+                WM_LBUTTONUP => APP.with(|a| {
                     if let Ok(mut b) = a.try_borrow_mut() {
                         if let Some(app) = b.as_mut() {
-                            if IsWindowVisible(app.ctrl.hwnd).as_bool() {
-                                app.hide_to_tray();
-                            } else {
+                            let hwnd = app.ctrl.hwnd;
+                            let visible = IsWindowVisible(hwnd).as_bool()
+                                && !IsIconic(hwnd).as_bool();
+                            if !visible {
                                 app.show_from_tray();
+                            } else if app.last_tray_show.is_some_and(|t| {
+                                t.elapsed() < std::time::Duration::from_millis(500)
+                            }) {
+                                // Ignore the second click-up from a fast double-click so it never blinks shut.
+                                let _ = BringWindowToTop(hwnd);
+                                let _ = SetForegroundWindow(hwnd);
+                            } else {
+                                app.hide_to_tray();
                             }
+                        }
+                    }
+                }),
+                WM_LBUTTONDBLCLK => APP.with(|a| {
+                    if let Ok(mut b) = a.try_borrow_mut() {
+                        if let Some(app) = b.as_mut() {
+                            app.show_from_tray();
                         }
                     }
                 }),
@@ -5769,7 +5848,9 @@ unsafe fn handle_command(hwnd: HWND, wparam: WPARAM) -> LRESULT {
         IDM_TRAY_SHOW => APP.with(|a| {
             if let Ok(mut b) = a.try_borrow_mut() {
                 if let Some(app) = b.as_mut() {
-                    if IsWindowVisible(app.ctrl.hwnd).as_bool() {
+                    if IsWindowVisible(app.ctrl.hwnd).as_bool()
+                        && !IsIconic(app.ctrl.hwnd).as_bool()
+                    {
                         app.hide_to_tray();
                     } else {
                         app.show_from_tray();
